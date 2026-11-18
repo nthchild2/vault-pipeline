@@ -17,7 +17,7 @@ HD = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # health-data
 REC = os.environ.get('VAULT_RECORD') or os.path.join(HD, 'record')
 SRC = json.load(open(os.path.join(REC, 'sources.json'), encoding='utf-8'))   # where this person's originals are, and their home time zone
 HOME = os.path.expanduser(SRC['originals'])
-in_originals = lambda k: os.path.join(HOME, SRC[k])
+in_originals = lambda k: os.path.join(HOME, SRC[k]) if SRC.get(k) else None   # None: this person has no such source
 DB = os.path.join(HD, 'health.sqlite')
 PIPE = os.path.join(HD, 'pipeline')
 AH = in_originals('apple_health')
@@ -25,6 +25,8 @@ AH_ZIP = in_originals('apple_health_zip')   # the archived export; route files c
 AH_EARLIER = in_originals('apple_health_earlier')   # records an earlier export held and the latest one no longer does, as small export-format files
 CPAP = in_originals('cpap')
 FIT_ZIP = in_originals('google_fit_zip')   # the Fit folder of a Google Takeout; read straight from the archive, never unpacked
+def work(*path, empty):   # a file the pipeline worked out; one that isn't there gives its empty form, since not everyone has every source
+    p = os.path.join(PIPE, *path); return json.load(open(p, encoding='utf-8')) if os.path.exists(p) else empty
 HOME_TZ = SRC['home_time_zone']   # the home time zone: local clock times are in it, and sources that keep clock time only (CPAP, photos) are read with it
 IMPORTED = in_originals('personal_database_import')   # the checked copy of what the personal database prepared
 CPAP_EARLIER = in_originals('cpap_earlier')   # older copies of the card's daily summary file, named STR-<date copied>.edf
@@ -412,10 +414,10 @@ def load_record():
             R.append((p['d'], a.get('group'), a['name'], a.get('es'), a['key'], 'calculated' if calc else 'numeric', v, None, a.get('unit'),
                       None if lo is None and hi is None else f"{lo if lo is not None else ''} - {hi if hi is not None else ''}".strip(' -'), lo, hi, flag, None, None,
                       'calculated' if calc else 'document', p.get('src'), a.get('how') if calc else None, None, p.get('raw'), 1 if calc else ok(p.get('src'), p.get('raw'))))
-    for q in json.load(open(os.path.join(PIPE, 'labs', 'qualitative.json'))):
+    for q in work('labs', 'qualitative.json', empty=[]):
         R.append((q['date'], q.get('section'), q['test'], q['test'], None, 'qualitative' if q.get('value_text') else 'numeric', q.get('value_num'), q.get('value_text'), q.get('unit'), q.get('ref'), None, None,
                   q.get('flag'), q.get('specimen'), q.get('method'), 'document', q['file'], None, json.dumps(q.get('copies') or []), q['raw'], ok(q['file'], q['raw'])))
-    for q in json.load(open(os.path.join(PIPE, 'labs', 'manual_results.json')))['results']:
+    for q in work('labs', 'manual_results.json', empty={}).get('results', []):
         src = q.get('source', 'document')
         R.append((q['date'], q.get('panel'), q['test'], q.get('test_es'), q.get('test_key'), 'qualitative' if q.get('value_text') and q.get('value_num') is None else 'numeric', q.get('value_num'), q.get('value_text'),
                   q.get('unit'), q.get('ref'), q.get('ref_low'), q.get('ref_high'), q.get('flag'), q.get('specimen'), q.get('method'), src, q.get('file'), q.get('source_note') or q.get('note'),
@@ -458,7 +460,7 @@ def load_record():
     con.executemany('INSERT INTO catecholamines VALUES (?,?,?,?,?,?)', [(c['name'], c.get('apr'), c.get('aprRange'), c.get('sep'), c.get('sepRange'), 1 if c.get('high') else 0) for c in C['catechol']])
     # documents with full extracted text (the list already leaves out ID, bank and payment files)
     con.execute('CREATE TABLE documents (file TEXT PRIMARY KEY, kind TEXT, date TEXT, title TEXT, pages INTEGER, duplicates INTEGER, text TEXT, text_source TEXT)')
-    for d in json.load(open(os.path.join(PIPE, 'docs_list.json'), encoding='utf-8')):
+    for d in work('docs_list.json', empty=[]):
         txt = ''
         for sub in ('txt', 'txt2'):
             p = os.path.join(PIPE, sub, d['f'] + '.txt')
@@ -522,7 +524,7 @@ def load_kept():
     was saved as files in pipeline/kept: the contacts of clinicians (name, role, phone), the dates of therapy sessions, the readings taken from
     photos, and the description of the one image that did not come from a chat. Running this stage also drops the old chat tables."""
     drop('shared_contacts', 'messages', 'voice_notes', 'therapy_payments', 'images', 'vital_signs', 'contacts', 'therapy_sessions')
-    kept = lambda name: json.load(open(os.path.join(PIPE, 'kept', name), encoding='utf-8'))
+    kept = lambda name: work('kept', name, empty=[])
     # card: the contact card as it was shared (its own label, organisation and title), as JSON; the other columns are the cleaned-up reading of it
     con.execute('CREATE TABLE contacts (name TEXT, role TEXT, phones TEXT, emails TEXT, organization TEXT, title TEXT, links TEXT, care_team TEXT, shared_by TEXT, shared_on TEXT, basis TEXT, card TEXT)')
     for x in kept('contacts.json'):
@@ -604,7 +606,7 @@ def load_imported():
 # ---------------------------------------------------------------- archive of originals
 def load_archive():
     drop('archive_files', 'archives')
-    man = json.load(open(os.path.join(HOME, 'archive', 'manifest.json')))
+    mp = os.path.join(HOME, 'archive', 'manifest.json'); man = json.load(open(mp)) if os.path.exists(mp) else {'collections': {}}   # nothing archived yet
     con.execute('CREATE TABLE archives (collection TEXT PRIMARY KEY, what TEXT, archive TEXT, files INTEGER, bytes INTEGER, archive_bytes INTEGER, created TEXT, verified TEXT)')
     con.execute('CREATE TABLE archive_files (collection TEXT, path TEXT, bytes INTEGER, sha256 TEXT, modified TEXT)')
     for name, c in man['collections'].items():
@@ -625,7 +627,8 @@ def load_docfacts():
             text[N(os.path.basename(p)[:-4])] += '\n' + open(p, errors='replace').read()
     forms = collections.defaultdict(str)         # values typed into fillable PDF fields
     cur = None
-    for line in open(os.path.join(PIPE, 'forms', 'fields.txt'), errors='replace'):
+    ff = os.path.join(PIPE, 'forms', 'fields.txt')
+    for line in (open(ff, errors='replace') if os.path.exists(ff) else ()):
         m = re.match(r'##### (.+?) fields=\d+', line)
         if m: cur = N(m.group(1)); continue
         if cur and '=' in line: forms[cur] += ' ' + line.split('=', 1)[1]
@@ -646,7 +649,7 @@ def load_docfacts():
                             (f, d['kind'], x.get('date') or d.get('date'), x['type'], x['text'], json.dumps(x.get('fields') or {}, ensure_ascii=False), raw, where, 1 if where else 0))
                 nf += 1; nv += 1 if where else 0
     # documents with no hand extract: say where their content lives instead
-    RC = {N(k): N(v) for k, v in json.load(open(os.path.join(PIPE, 'labs', 'report_copies.json')))['copies'].items()}
+    RC = {N(k): N(v) for k, v in work('labs', 'report_copies.json', empty={}).get('copies', {}).items()}
     lab = set()
     for sf, cp in con.execute('SELECT DISTINCT source_file, copies FROM results WHERE source_file IS NOT NULL'):
         lab.add(N(sf)); lab.update(N(c) for c in json.loads(cp or '[]'))
@@ -1140,7 +1143,7 @@ def load_times():
 NEEDS = {'apple': AH, 'cpap': CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
 meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
 for st_ in STAGES:
-    if st_ in NEEDS and not os.path.exists(NEEDS[st_]):
+    if st_ in NEEDS and not (NEEDS[st_] and os.path.exists(NEEDS[st_])):
         log('skip', st_, '- originals not here (see archive/); keeping the tables already loaded'); continue
     log('stage', st_); globals()['load_' + st_](); con.commit()
 if 'times' not in STAGES: log('stage', 'times'); load_times(); con.commit()   # every build ends by giving each time its universal form

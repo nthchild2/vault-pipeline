@@ -29,13 +29,20 @@ Nothing about the person is written in the code. The scripts read it from `recor
 | `sources.json` | The folder of originals, the home time zone, where each source is inside that folder, and what goes into each archive |
 | `person.json` | The profile, each fact with where it comes from |
 | `labs.json` | The lab reports on file with their sample dates, values read by hand, corrections, and the calculated labs with their limits |
-| `record.json` | Edits to the earlier record file, in order, and the list that compares the person's own history with the documents |
+| `base.json` | The record as it first stood: follow-ups, timeline, conditions, studies and curated lab values. Optional: a new record has none |
+| `record.json` | Edits applied on top of `base.json`, in order, and the list that compares the person's own history with the documents. With no base, its `add` edits build each section from nothing |
 | `treatments.json` | Courses, single doses, effects and open questions |
 | `documents.json` | File names that stay out of the record, and the names that mark invoices, insurance forms and clinical notes |
 | `imaging.json` | Each scan's folder, title, date, report and summary, and how its previews are made |
 | `readings/` | One script per batch of new material, saying which document says what. Each checks every fact against the document's recognised text |
 
 Text in the record can carry numbers worked out at build time, written as `{what arguments|format}`: for example `{month rhr 2026-01|.0f}` is that month's mean resting heart rate as a whole number. A template that names something unknown stops the build.
+
+## Nothing is required
+
+Every file of the record is optional, and so is every source. With no record and no data, both builders still run and write an empty record file and an empty vault. A person with no CPAP, no scans or no lab reports gets those parts empty. `sources.json` needs only `originals` and `home_time_zone`; a source it doesn't name is skipped.
+
+If text in the record quotes a number from a source that has no data, the build stops and names the text, so a blank can't slip through.
 
 ## Build
 

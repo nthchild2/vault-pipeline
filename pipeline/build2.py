@@ -5,12 +5,25 @@ HOME=os.path.expanduser('~/Desktop/laboratorios')
 # It used to write a single-file dashboard as well; that was retired on 11 Nov 2026 and is kept in archive/old-dashboard.zip.
 # Everything personal is read from the record folder (health-data/record/*.json); this file holds only the method.
 REC=os.environ.get('VAULT_RECORD') or os.path.join(os.path.dirname(SP),'record')
-def rec(name): return json.load(open(os.path.join(REC,name+'.json'),encoding='utf-8'))
-PERSON,LABCFG,RECORD,DOCCFG,IMGCFG=rec('person'),rec('labs'),rec('record'),rec('documents'),rec('imaging')
-O=json.load(open(SP+'/old.json'))
-ALL=json.load(open(SP+'/ah/all.json')); DAILY=ALL['daily']
-NI=json.load(open(SP+'/cpap/nights2.json')); LB=json.load(open(SP+'/labs/all.json'))
-STR=json.load(open(SP+'/cpap/str.json'))
+# Nothing here is required. A file of the record that isn't there counts as empty, and so does a source the person doesn't have:
+# its part of the record file is then left empty, and text in the record that quotes a number from it stops the build by name.
+def rec(name,empty):
+    p=os.path.join(REC,name+'.json'); got=json.load(open(p,encoding='utf-8')) if os.path.exists(p) else {}
+    return {**empty,**got} if isinstance(empty,dict) else (got or empty)
+def work(path,empty):   # a file worked out from the originals by the scripts beside this one
+    p=os.path.join(SP,path); return json.load(open(p,encoding='utf-8')) if os.path.exists(p) else empty
+div=lambda a,b:a/b if b else None                    # None where there is nothing to divide by
+rnd=lambda v,n=None:None if v is None else round(v,n)
+PERSON=rec('person',dict(today=dt.date.today().isoformat(),profile={},sleep_study=None,cpap_settings_row=-1))
+LABCFG=rec('labs',dict(add_results=[],curated_only=[],homa_glucose={},derived=[]))
+RECORD=rec('record',dict(edits=[],reconcile=[],answers_mark_reported=[]))
+DOCCFG=rec('documents',dict(exclude=[],invoice_names=[],insurance_names=[],clinical_note_names=[]))
+IMGCFG=rec('imaging',dict(studies=[],show=[],single=[],sliced=[]))
+# the record as it first stood; record.json's edits are applied on top of it. A new record has none and builds everything from its edits
+O=rec('base',dict(analytes=[],single=[],catechol=[],serology=[],followup=[],timeline=[],studies=[],conditions=[],meds=[],confirm=[],sources=dict(included=[],excluded=[],imaging=[])))
+ALL={**dict(daily={},bp=[],workouts=[]),**work('ah/all.json',{})}; DAILY=collections.defaultdict(dict,ALL['daily'])
+NI=work('cpap/nights2.json',{}); LB={**dict(meta={},res={}),**work('labs/all.json',{})}
+STR=work('cpap/str.json',None)
 # ---------- labs: curated values win, every other extracted test is added
 UNIT={'rbc':'10⁶/µL','plt':'10³/µL','wbc':'10³/µL','neut':'10³/µL','lymph':'10³/µL','mono':'10³/µL','eos':'10³/µL','baso':'10³/µL','pt':'s','ptt':'s','amylase':'U/L','egfr':'mL/min/1.73m²','homa':'','ldlhdl':'','tghdlr':'','athero':'','ag':'','buncr':'','astalt':'','inr':'','tpo':'UI/mL','na':'mmol/L','k':'mmol/L','cl':'mmol/L','uibc':'µg/dL','tibc':'µg/dL'}
 cur={a['key']:a for a in O['analytes']}
@@ -55,8 +68,10 @@ for a in labs:
 print('lab tests',len(labs),'values',sum(len(a['pts']) for a in labs),'unverified',miss[:10])
 A={a['key']:{p['d']:p for p in a['pts']} for a in labs}
 # ---------- derived labs (calculated, not on the report)
-dob=dt.date.fromisoformat(PERSON['profile']['dob']); male=PERSON['profile']['sex'].lower().startswith('m')
+dob=dt.date.fromisoformat(PERSON['profile']['dob']) if PERSON['profile'].get('dob') else None
+male=PERSON['profile']['sex'].lower().startswith('m') if PERSON['profile'].get('sex') else None
 def age(d): 
+    if dob is None: return None
     x=dt.date.fromisoformat(d); return x.year-dob.year-((x.month,x.day)<(dob.month,dob.day))
 der=[]
 def add(key,name,unit,group,fn,dates,lo=None,hi=None,how=''):
@@ -73,10 +88,10 @@ def homa(d):   # a report can print a different glucose beside the insulin than 
     return i*gl/405 if i and gl else None
 def fib(d):
     x,y,z=g('ast',d),g('alt',d),g('plt',d)
-    return age(d)*x/(z*math.sqrt(y)) if x and y and z else None
+    return age(d)*x/(z*math.sqrt(y)) if x and y and z and age(d) is not None else None
 def egfr(d):   # CKD-EPI 2021, creatinine only
     s=g('creat',d)
-    if not s: return None
+    if not s or age(d) is None or male is None: return None
     k,a=(.9,-.302) if male else (.7,-.241)
     return 142*min(s/k,1)**a*max(s/k,1)**-1.2*.9938**age(d)*(1 if male else 1.012)
 FORMULA=dict(homa=homa,tg_hdl=lambda d:(g('tg',d)/g('hdl',d)) if g('tg',d) and g('hdl',d) else None,non_hdl=lambda d:(g('chol',d)-g('hdl',d)) if g('chol',d) and g('hdl',d) else None,fib4=fib,egfr=egfr)
@@ -87,35 +102,35 @@ N=NI
 def hours(ns): return sum(N[d]['mins'] for d in ns)/60
 nd=sorted(N); tot=hours(nd)
 T=lambda k,ns=nd:sum(N[d][k] for d in ns)
-ahi=(T('O')+T('C')+T('H')+T('A'))/tot; cai=T('C')/tot; oai=(T('O')+T('A'))/tot; hi=T('H')/tot
-span=(dt.date.fromisoformat(nd[-1])-dt.date.fromisoformat(nd[0])).days+1
+ahi=div(T('O')+T('C')+T('H')+T('A'),tot); cai=div(T('C'),tot); oai=div(T('O')+T('A'),tot); hi=div(T('H'),tot)
+span=(dt.date.fromisoformat(nd[-1])-dt.date.fromisoformat(nd[0])).days+1 if nd else 0
 cov=[(d,N[d]['mins']/60,DAILY['sleep'][d]) for d in nd if d in DAILY['sleep']]
-covr=sum(c[1] for c in cov)/sum(c[2] for c in cov)
-slN=[d for d in DAILY['sleep'] if nd[0]<=d<=nd[-1]]; noMask=sum(d not in N for d in slN)
-covAll=sum(N[d]['mins']/60 for d in slN if d in N)/sum(DAILY['sleep'][d] for d in slN)
+covr=div(sum(c[1] for c in cov),sum(c[2] for c in cov))
+slN=[d for d in DAILY['sleep'] if nd[0]<=d<=nd[-1]] if nd else []; noMask=sum(d not in N for d in slN)
+covAll=div(sum(N[d]['mins']/60 for d in slN if d in N),sum(DAILY['sleep'][d] for d in slN))
 ge4=sum(N[d]['mins']>=240 for d in nd)
-S={k:(lambda q:q)(STR[PERSON['cpap_settings_row']][k][0]) for k in('Mode','S.AS.MinPress','S.AS.MaxPress','S.EPR.Level','S.RampTime','S.HumLevel')}
-pm=st.median(N[d]['p50'] for d in nd); p95m=st.median(N[d]['p95'] for d in nd); plow=sum(N[d]['p50']<5 for d in nd)/len(nd)*100
+S={k:(lambda q:q)(STR[PERSON['cpap_settings_row']][k][0]) for k in('Mode','S.AS.MinPress','S.AS.MaxPress','S.EPR.Level','S.RampTime','S.HumLevel')} if STR else None
+pm=st.median(N[d]['p50'] for d in nd) if nd else None; p95m=st.median(N[d]['p95'] for d in nd) if nd else None; plow=sum(N[d]['p50']<5 for d in nd)/len(nd)*100 if nd else None
 def mcai(m):
     x=[d for d in nd if d[:7]==m]; return round(T('C',x)/hours(x),1) if x else None
 def mean(k,a,b):
     v=[x for d,x in DAILY[k].items() if a<=d<=b]; return sum(v)/len(v) if v else None
 def yr(k,y): return mean(k,f'{y}-01-01',f'{y}-12-31')
-B=ALL['bp']; bpn=len(B); bps=sum(b[1] for b in B)/bpn; bpd=sum(b[2] for b in B)/bpn
+B=ALL['bp']; bpn=len(B); bps=div(sum(b[1] for b in B),bpn); bpd=div(sum(b[2] for b in B),bpn)
 bp130=sum(b[1]>=130 or b[2]>=80 for b in B); bp140=sum(b[1]>=140 or b[2]>=90 for b in B)
-EC=json.load(open(SP+'/ah/ecg.json')); ecgC=collections.Counter(e['c'] for e in EC)
+EC=work('ah/ecg.json',[]); ecgC=collections.Counter(e['c'] for e in EC)
 wd=collections.Counter(w['t'][:4] for w in ALL['workouts'])
-print('facts',dict(ahi=round(ahi,2),cai=round(cai,2),covr=round(covr,3),ge4=ge4,span=span,used=len(nd),S=S,pm=pm,p95m=p95m,plow=round(plow),bp=(bpn,round(bps,1),round(bpd,1),bp130,bp140)))
+print('facts',dict(ahi=rnd(ahi,2),cai=rnd(cai,2),covr=rnd(covr,3),ge4=ge4,span=span,used=len(nd),S=S,pm=pm,p95m=p95m,plow=rnd(plow),bp=(bpn,rnd(bps,1),rnd(bpd,1),bp130,bp140)))
 fu=O['followup']
-SPO=json.load(open(SP+'/spo2/agg.json'))
+SPO=work('spo2/agg.json',None)
 def _cai(m):
     g=[N[d] for d in N if d.startswith(m) and N[d]['mins']>=120]; h=sum(n['mins'] for n in g)/60; return sum(n['C'] for n in g)/h if h else 0
 hc=sum(1 for d in N if N[d]['mins']>=120 and N[d]['C']/(N[d]['mins']/60)>=5); n2=sum(1 for d in N if N[d]['mins']>=120)
 # ---------- the record's own text, with live numbers filled in
 # A template is ordinary text with {what args|format} in it, for example {month rhr 2026-01|.0f} or {fact ahi|.1f}.
-FACT=dict(ahi=ahi,cai=cai,cov_pct=covAll*100,nights=len(nd),mask_hours=tot,mask_hours_avg=tot/len(nd),watch_nights=len(slN),no_mask=noMask,
+FACT=dict(ahi=ahi,cai=cai,cov_pct=covAll*100 if covAll is not None else None,nights=len(nd),mask_hours=tot,mask_hours_avg=div(tot,len(nd)),watch_nights=len(slN),no_mask=noMask,
           bp_n=bpn,bp_sys=bps,bp_dia=bpd,bp_130=bp130,bp_140=bp140,central_high_nights=hc,nights_2h=n2,
-          workouts=len(ALL['workouts']),routes=len(json.load(open(SP+'/ah/routes.json'))),ecgs=len(EC))
+          workouts=len(ALL['workouts']),routes=len(work('ah/routes.json',[])),ecgs=len(EC))
 def _spo2(path):
     v=SPO
     for k in path.split('.'): v=v[k]
@@ -129,7 +144,10 @@ _TPL=re.compile(r'\{([a-z_0-9]+)((?: [^{}| ]+)*)(?:\|([^{}]*))?\}')
 def fill(x):
     if isinstance(x,str):
         def one(m):
-            v=LOOKUP[m.group(1)](*m.group(2).split())
+            try: v=LOOKUP[m.group(1)](*m.group(2).split())
+            except Exception as e: v=None; why=f'{type(e).__name__}: {e}'
+            else: why='there is no data for it'
+            if v is None: raise SystemExit(f'The record quotes {m.group(0)}, but {why}. It is in this text: {x[:90]!r}')
             return format(v,m.group(3)) if m.group(3) else str(v)
         return _TPL.sub(one,x)
     if isinstance(x,list): return [fill(v) for v in x]
@@ -162,10 +180,11 @@ tl=O['timeline']; st_=O['studies']; cond=O['conditions']; conf=O['confirm']; src
 for e in RECORD['edits']: apply(e)
 order={'priority':0,'follow':1,'track':2}; fu.sort(key=lambda x:order[x['level']])
 # what came from the personal database on 12 Nov 2026: its reading is in record/readings/personal-database-2026-11-12.py, which writes imported/record.json
-IMPR=json.load(open(SP+'/imported/record.json',encoding='utf-8'))
-IMPP=json.load(open(SP+'/imported/paper.json',encoding='utf-8'))   # paper documents photographed and sent: record/readings/paper-photos-2026-11-12.py
+_IMP=dict(source=None,prepared=None,imported=None,items=[],events=[],spans=[],points=[],filled={},add_note={},changed={},now_dated=[],no_longer_unknown=[],studies=[],appointments=[],purchases=[],own_words=[],conflicts=[],corrected=[])
+IMPR={**_IMP,**work('imported/record.json',{})}
+IMPP={**_IMP,**work('imported/paper.json',{})}   # paper documents photographed and sent: record/readings/paper-photos-2026-11-12.py
 tl+=[dict(d=e['d'],cat=e['cat'],title=e['title'],text=e['text'],file=e.get('file'),reported=bool(e.get('reported'))) for I in (IMPR,IMPP) for e in I['events']]
-ANS=json.load(open(SP+'/imported/answers.json',encoding='utf-8'))   # your answers to the open questions; they are applied last
+ANS={**dict(events_changed={},changed={},points_renamed={},spans=[],settled={}),**work('imported/answers.json',{})}   # your answers to the open questions; they are applied last
 _seen=set()
 for x in tl:
     k=f"{x['d']}|{x['title']}"
@@ -175,7 +194,7 @@ tl.sort(key=lambda x:x['d'])
 st_+=IMPR['studies']+IMPP['studies']
 reconcile=fill(RECORD['reconcile'])
 # ---------- treatments
-TX=rec('treatments')
+TX=rec('treatments',dict(spans=[],points=[],undated=[],cols=[],matrix=[],symptoms=[],goals=[],hypotheses=[],discussed=[],wanted=[],unknowns=[]))
 # the import: starts that were unknown are filled in, earlier courses and single points are added, and the four undated medicines now have dates.
 # A date the record already stated is never replaced here; where the import disagrees with one, both are kept and the pair is listed in IMPR['conflicts'].
 _names={s['name'] for s in TX['spans']}
@@ -227,8 +246,9 @@ for a in keys:
         row.append([1,len(c)] if a==b else ([sp([DET[a][d] for d in c],[DET[b][d] for d in c]),len(c)] if len(c)>=60 else None))
     CM.append(row)
 # ---------- docs
-rows=json.load(open(SP+'/docs_unique.json'))
-EXC=re.compile('^('+'|'.join(DOCCFG['exclude'])+')',re.I)
+rows=work('docs_unique.json',[])
+starts=lambda names:re.compile('^('+'|'.join(names)+')' if names else r'(?!)',re.I)   # no names: matches nothing
+EXC=starts(DOCCFG['exclude']); INVOICE=re.compile(starts(DOCCFG['invoice_names']).pattern); INSURANCE=re.compile(starts(DOCCFG['insurance_names']).pattern)
 stud={s['file']:s for s in st_}; srcD={}
 for a in labs:
     for p in a['pts']:
@@ -244,9 +264,9 @@ def text(f):
 docs=[]; excl=0
 def classify(f,t):
     n=unicodedata.normalize('NFC',f)
-    if re.match('('+'|'.join(DOCCFG['invoice_names'])+')',n) or 'Comprobante Fiscal' in t[:400] or 'Folio Fiscal' in t[:300] or 'Tipo: I-Ingreso' in t[:200]: return 'Invoice'
-    if re.match('('+'|'.join(DOCCFG['insurance_names'])+')',n): return 'Insurance form'
-    if n.startswith(tuple(DOCCFG['clinical_note_names'])): return 'Clinical note'
+    if INVOICE.match(n) or 'Comprobante Fiscal' in t[:400] or 'Folio Fiscal' in t[:300] or 'Tipo: I-Ingreso' in t[:200]: return 'Invoice'
+    if INSURANCE.match(n): return 'Insurance form'
+    if DOCCFG['clinical_note_names'] and n.startswith(tuple(DOCCFG['clinical_note_names'])): return 'Clinical note'
     if n in srcD or 'Análisis Clínicos' in t or re.search(r'Nº Cliente',t[:80]): return 'Lab report'
     return 'Report'
 for f,cnt,pg,ch,first in rows:
@@ -265,7 +285,7 @@ for f,cnt,pg,ch,first in rows:
     if k in('Lab report','Report','Clinical note'):
         body='\n'.join(l for l in t.splitlines() if l.strip() and not re.search(r'(?i)cliente|folio|fecha de nacimiento|r\.?f\.?c|tel[eé]fono|correo|--- page|c[eé]dula|^\d{6,}$',l))
     docs.append(dict(f=f,k=k,d=d,t=title,p=pg,dup=cnt-1,x=re.sub(r'\s+',' ',body)[:9000]))
-for x in [y for f in ('docs.json','docs_paper.json') for y in json.load(open(SP+'/imported/'+f,encoding='utf-8'))]:   # the imported and photographed documents: kind, date and title were set by hand, and 'w' says why a text is withheld
+for x in [y for f in ('docs.json','docs_paper.json') for y in work('imported/'+f,[])]:   # the imported and photographed documents: kind, date and title were set by hand, and 'w' says why a text is withheld
     docs.append(dict(f=x['f'],k=x['k'],d=x['d'],t=x['t'],p=x['p'],dup=0,x='',**({'w':x['w']} if x.get('w') else {})))
 docs.sort(key=lambda x:x['d'] or '0',reverse=True)
 # what was read from each document, so the dashboard can show it without the original PDF
@@ -275,16 +295,16 @@ for _p in sorted(glob.glob(SP+'/extract/docs/*.json')):
     for _e in json.load(open(_p,encoding='utf-8')):
         EXD[_N(_e['file'])]=_e
         for _c in _e.get('copies',[]): ALIAS[_N(_c)]=_N(_e['file'])
-for _c,_o in json.load(open(SP+'/labs/report_copies.json'))['copies'].items(): ALIAS[_N(_c)]=_N(_o)
+for _c,_o in work('labs/report_copies.json',{}).get('copies',{}).items(): ALIAS[_N(_c)]=_N(_o)
 RES=collections.defaultdict(list)
 def _flag(v,lo,hi): return 'high' if v is not None and hi is not None and v>hi else 'low' if v is not None and lo is not None and v<lo else ''
 for _a in labs:
     for _q in _a['pts']:
         if _q.get('src') and not _a.get('calc') and not _q.get('calc'): RES[_N(_q['src'])].append([_a['name'],_q['v'],_a.get('unit') or '',_flag(_q['v'],_q.get('lo'),_q.get('hi'))])
-for _q in json.load(open(SP+'/labs/qualitative.json')):
+for _q in work('labs/qualitative.json',[]):
     RES[_N(_q['file'])].append([_q['test'].capitalize(),_q.get('value_text') if _q.get('value_text') else _q.get('value_num'),_q.get('unit') or '',_q.get('flag') or ''])
     for _c in _q.get('copies') or []: ALIAS.setdefault(_N(_c),_N(_q['file']))
-for _q in json.load(open(SP+'/labs/manual_results.json'))['results']:
+for _q in work('labs/manual_results.json',{}).get('results',[]):
     if _q.get('file'): RES[_N(_q['file'])].append([_q['test'],_q.get('value_text') or _q.get('value_num'),_q.get('unit') or '',_q.get('flag') or ''])
     for _c in (_q.get('copies') or []) if _q.get('file') else []: ALIAS.setdefault(_N(_c),_N(_q['file']))
 for x in docs:
@@ -301,7 +321,7 @@ for x in docs:
 DOCALIAS={k:v for k,v in ALIAS.items() if k!=v}
 print('docs',len(docs),'excluded',excl,collections.Counter(x['k'] for x in docs),'undated',sum(1 for x in docs if not x['d']))
 # ---------- imaging manifest
-meta_=json.load(open(SP+'/img/p_all.json.meta.json'))
+meta_=work('img/p_all.json.meta.json',[])
 def lab(desc,study):
     d=desc.upper()
     M=[('FLAIR','FLAIR','Water-sensitive, with fluid dark'),('DWI','Diffusion','Sensitive to recent injury'),('ADC','ADC map','Companion to the diffusion images'),('TOF','Arteries (3D TOF)','Blood flow in arteries'),('PJN','Arteries (projection)','Arteries seen as a projection'),('ANGIO','Arteries (rotating)','Projection of the arteries from different angles'),('VENOSA','Veins (rotating)','Projection of the veins from different angles'),('SWAN','Blood-sensitive (SWAN)','Sensitive to blood products and iron'),('FIESTA','High detail fluid (FIESTA)','Thin slices with bright fluid'),('T1 SE AR+C','T1 with contrast','Anatomy after contrast'),('T1','T1','Anatomy, with fluid dark'),('T2','T2','Fluid bright'),('STIR','STIR','Fluid bright, fat dark'),('PD','Proton density, fat suppressed','Joint detail, with fat dark')]
@@ -353,10 +373,10 @@ if os.path.exists(SP+'/img/slices_meta.json'):
         ser+=[dict(dir=k,name=m['desc'] or k,what=None,plane=m['plane'],n=m['n'],orig=m['orig'],thick=m['thick']) for k,m in got.items() if k not in known]   # a series not named above still shows, under its own name
         SL.append(dict(id=sid,title=c['title'],d=f"{d[:4]}-{d[4:6]}-{d[6:8]}",mod=c['mod'],file=c['file'],summary=c['summary'],report=c['report'],series=ser))
 IMG=dict(studies=[ST[k] for k in IMGCFG['show']]+US+SL)
-DENTAL=rec('dental')
+DENTAL=rec('dental',None)
 # ---------- corrections shown in the app
-core=dict(today=PERSON['today'],spo2=SPO,bystage=json.load(open(SP+'/watch/bystage.json')),profile=PERSON['profile'],
-labs=labs,single=O['single'],catechol=O['catechol'],serology=O['serology'],followup=fu,timeline=tl,studies=st_,conditions=cond,meds=O['meds'],confirm=conf,sources=src,sleepStudy=PERSON['sleep_study'],tx=TX,reconcile=reconcile,imported=dict({k:IMPR[k] for k in ('source','prepared','imported','items','purchases','own_words','corrected')},conflicts=[dict(c,settled=ANS['settled'].get(c['topic'],c.get('settled'))) for c in IMPR['conflicts']+IMPP.get('conflicts',[])],appointments=IMPR['appointments']+IMPP.get('appointments',[])),img=IMG,dental=DENTAL,corr=dict(keys=keys,m=CM),cpapS=dict(min=S['S.AS.MinPress'],max=S['S.AS.MaxPress'],epr=S['S.EPR.Level'],ramp=S['S.RampTime'],hum=S['S.HumLevel'],pm=pm,p95=p95m,plow=round(plow)),excluded=excl,facts=dict(ahi=round(ahi,2),cai=round(cai,2),oai=round(oai,2),hi=round(hi,2),nights=len(nd),span=span,tot=round(tot),ge4=ge4,cov=round(covAll*100),covUsed=round(covr*100),covN=len(cov),covMask=round(sum(c[1] for c in cov)/len(cov),2),covSleep=round(sum(c[2] for c in cov)/len(cov),2),noMask=noMask,slN=len(slN),ecg=dict(ecgC),bp=dict(n=bpn,s=round(bps,1),d=round(bpd,1),hi=bp130,hi2=bp140),work={k:wd[k] for k in wd}))
+core=dict(today=PERSON['today'],spo2=SPO,bystage=work('watch/bystage.json',None),profile=PERSON['profile'],
+labs=labs,single=O['single'],catechol=O['catechol'],serology=O['serology'],followup=fu,timeline=tl,studies=st_,conditions=cond,meds=O['meds'],confirm=conf,sources=src,sleepStudy=PERSON['sleep_study'],tx=TX,reconcile=reconcile,imported=dict({k:IMPR[k] for k in ('source','prepared','imported','items','purchases','own_words','corrected')},conflicts=[dict(c,settled=ANS['settled'].get(c['topic'],c.get('settled'))) for c in IMPR['conflicts']+IMPP.get('conflicts',[])],appointments=IMPR['appointments']+IMPP.get('appointments',[])),img=IMG,dental=DENTAL,corr=dict(keys=keys,m=CM),cpapS=dict(min=S['S.AS.MinPress'],max=S['S.AS.MaxPress'],epr=S['S.EPR.Level'],ramp=S['S.RampTime'],hum=S['S.HumLevel'],pm=pm,p95=p95m,plow=rnd(plow)) if S else None,excluded=excl,facts=dict(ahi=rnd(ahi,2),cai=rnd(cai,2),oai=rnd(oai,2),hi=rnd(hi,2),nights=len(nd),span=span,tot=round(tot),ge4=ge4,cov=rnd(FACT['cov_pct']),covUsed=rnd(covr*100 if covr is not None else None),covN=len(cov),covMask=rnd(div(sum(c[1] for c in cov),len(cov)),2),covSleep=rnd(div(sum(c[2] for c in cov),len(cov)),2),noMask=noMask,slN=len(slN),ecg=dict(ecgC),bp=dict(n=bpn,s=rnd(bps,1),d=rnd(bpd,1),hi=bp130,hi2=bp140),work={k:wd[k] for k in wd}))
 json.dump(core,open(SP+'/core.json','w'),ensure_ascii=False,separators=(',',':'))
 json.dump(docs,open(SP+'/docs_list.json','w'),ensure_ascii=False,separators=(',',':'))   # every document on file: name, kind, date, title, pages
 json.dump(core,open(SP+'/core_built.json','w'),ensure_ascii=False)
