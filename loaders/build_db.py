@@ -373,9 +373,9 @@ def load_record():
         con.execute('INSERT INTO imaging_studies VALUES (?,?,?,?,?,?,?,?,?,?)', (st['id'], st['title'], st['d'], st['mod'], st.get('file'), st.get('summary'), 1 if st.get('report') else 0, r.get('dir'), r.get('n'), r.get('label')))
         for i, se in enumerate(st['series']):
             con.execute('INSERT INTO imaging_series VALUES (?,?,?,?,?,?,?,?,?)', (st['id'], i, se['dir'], se['name'], se.get('what'), se.get('plane'), se['n'], se.get('orig'), se.get('thick')))
-    con.executemany('INSERT INTO imaging_extras VALUES (?,?,?,?,?)', [
-        ('unknown', 'panoramic', 'unknown/mip/panoramic.jpg', 'Panoramic view of the jaws and teeth', 'Rebuilt by sampling the head and neck CT along the curve of the jaw. Not a dental X-ray. Your right side is on the left of the image.'),
-        (None, 'xray', 'xray/chest.jpg', 'Chest X-ray (screenshot)', 'Undated screenshot. No report is linked to it.')])
+    # pictures that belong with the scans and are not a series of slices: a view rebuilt from one, or a loose image. The record lists them
+    ip = os.path.join(REC, 'imaging.json'); extras = json.load(open(ip, encoding='utf-8')).get('extras', []) if os.path.exists(ip) else []
+    con.executemany('INSERT INTO imaging_extras VALUES (?,?,?,?,?)', [(x.get('study'), x['kind'], x['path'], x['title'], x.get('note')) for x in extras])
     meta('imaging_previews', os.path.join(HD, 'previews', 'imaging'))
     dn = C.get('dental') or {}
     con.execute('CREATE TABLE dental (tooth TEXT, finding TEXT, treatment TEXT, kind TEXT, source_file TEXT, source_title TEXT)')
