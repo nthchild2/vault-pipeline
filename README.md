@@ -1,0 +1,67 @@
+# Vault pipeline
+
+The code that builds a personal health vault: one SQLite file, `health.sqlite`, made from a person's original files. [Bitácora](https://github.com/nthchild2/bitacora) reads that file and never writes to it.
+
+This repository holds code only. The vault, the originals, the text read from documents and the person's record all stay on their computer. `.gitignore` allows a short list of code files and ignores everything else, so a personal file can't be committed by accident.
+
+## Layout
+
+The repository is the `health-data` folder, which sits inside the folder of originals.
+
+| Path | What it is | In the repository |
+|---|---|---|
+| `loaders/build_db.py` | Builds `health.sqlite` in stages, one per source | Yes |
+| `loaders/archive.py` | Packs the originals into zip files and verifies every file by SHA-256 | Yes |
+| `pipeline/build2.py` | Writes the record file (`core.json`) and the document list that `build_db.py` loads | Yes |
+| `pipeline/ah`, `cpap`, `spo2`, `watch` | Read the Apple Health export and the CPAP card into the files `build2.py` uses | Scripts only |
+| `pipeline/labs`, `extract` | Read lab values and facts out of document text | Scripts only |
+| `pipeline/img` | Read scan headers and make slice previews | Scripts only |
+| `pipeline/*.swift`, `pipeline/tools` | Text recognition and PDF tools for macOS (Vision, PDFKit) | Source only, not the built tools |
+| `record/` | The person: profile, treatments, timeline edits, where their originals are, and how each batch of documents was read | No |
+| `health.sqlite`, `previews/`, `pipeline/**/*.json`, `pipeline/txt*`, `pipeline/ocr` | The vault and everything worked out from the originals | No |
+
+## The record
+
+Nothing about the person is written in the code. The scripts read it from `record/`, or from the folder named in `VAULT_RECORD`:
+
+| File | Holds |
+|---|---|
+| `sources.json` | The folder of originals, the home time zone, where each source is inside that folder, and what goes into each archive |
+| `person.json` | The profile, each fact with where it comes from |
+| `labs.json` | The lab reports on file with their sample dates, values read by hand, corrections, and the calculated labs with their limits |
+| `record.json` | Edits to the earlier record file, in order, and the list that compares the person's own history with the documents |
+| `treatments.json` | Courses, single doses, effects and open questions |
+| `documents.json` | File names that stay out of the record, and the names that mark invoices, insurance forms and clinical notes |
+| `imaging.json` | Each scan's folder, title, date, report and summary, and how its previews are made |
+| `readings/` | One script per batch of new material, saying which document says what. Each checks every fact against the document's recognised text |
+
+Text in the record can carry numbers worked out at build time, written as `{what arguments|format}`: for example `{month rhr 2026-01|.0f}` is that month's mean resting heart rate as a whole number. A template that names something unknown stops the build.
+
+## Build
+
+You need Python 3 (the vault is built with 3.14), and macOS for the Swift tools.
+
+```bash
+python3 -I pipeline/build2.py
+```
+
+```bash
+python3 -I loaders/build_db.py
+```
+
+`build_db.py` takes stage names to rebuild one source on its own, for example `python3 -I loaders/build_db.py cpap`. Every build ends with the `times` stage, which gives each time of day a universal time and puts trips on the clock of the place where they happened.
+
+```bash
+python3 -I loaders/archive.py verify
+```
+
+## Rules the code keeps
+
+- Originals are only read. Nothing is changed or deleted.
+- Every value keeps its source file, and a fact from a document keeps the exact words it rests on. A fact is marked verified only if those words are in the document's text.
+- ID documents, bank and payment details, and amounts are left out.
+- Where two sources disagree, both are kept.
+
+## Not yet moved to the record
+
+A few scripts in `pipeline/ah` and `pipeline/cpap` still name the folder of originals and the export folder directly. They hold no data about the person, and they should read `sources.json` like the rest.

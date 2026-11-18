@@ -1,0 +1,19 @@
+# This folder holds one person's vault and record next to the code that builds them.
+# Everything is ignored unless it is allowed below, so a personal file can't be added by accident.
+*
+!*/
+
+# the code
+!/.gitignore
+!/README.md
+!/loaders/*.py
+!/pipeline/*.py
+!/pipeline/*.swift
+!/pipeline/*/*.py
+!/pipeline/*/*.swift
+!/pipeline/*/*.js
+
+# never: the record (profile, treatments, timeline, readings), the vault, previews, and anything Python caches
+/record/
+/previews/
+__pycache__/

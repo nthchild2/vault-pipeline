@@ -1,0 +1,1149 @@
+#!/usr/bin/env python3
+"""Build health.sqlite from the original files in ~/Desktop/laboratorios.
+
+Usage:  python3 -I build_db.py [stage ...]
+Stages: apple cpap fit record docfacts chats archive sources fts   (default: all, in that order)
+        cpap_earlier   merges older copies of the CPAP daily summary and settings; runs with cpap, or on its own
+        apple_earlier  loads records only an earlier Apple Health export has; runs with apple, or on its own
+
+Every stage drops and recreates only its own tables, so one source can be
+reloaded on its own. Originals are only read, never changed.
+Left out on purpose: ID documents, bank/utility/payment documents and amounts,
+account numbers, and the CT viewer link file in any .meta folder.
+"""
+import os, re, sys, json, glob, zlib, struct, sqlite3, unicodedata, datetime as dt, collections, xml.etree.ElementTree as ET
+
+HD = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # health-data, the folder this one sits in
+REC = os.environ.get('VAULT_RECORD') or os.path.join(HD, 'record')
+SRC = json.load(open(os.path.join(REC, 'sources.json'), encoding='utf-8'))   # where this person's originals are, and their home time zone
+HOME = os.path.expanduser(SRC['originals'])
+in_originals = lambda k: os.path.join(HOME, SRC[k])
+DB = os.path.join(HD, 'health.sqlite')
+PIPE = os.path.join(HD, 'pipeline')
+AH = in_originals('apple_health')
+AH_ZIP = in_originals('apple_health_zip')   # the archived export; route files can be read straight from it
+AH_EARLIER = in_originals('apple_health_earlier')   # records an earlier export held and the latest one no longer does, as small export-format files
+CPAP = in_originals('cpap')
+FIT_ZIP = in_originals('google_fit_zip')   # the Fit folder of a Google Takeout; read straight from the archive, never unpacked
+HOME_TZ = SRC['home_time_zone']   # the home time zone: local clock times are in it, and sources that keep clock time only (CPAP, photos) are read with it
+IMPORTED = in_originals('personal_database_import')   # the checked copy of what the personal database prepared
+CPAP_EARLIER = in_originals('cpap_earlier')   # older copies of the card's daily summary file, named STR-<date copied>.edf
+STAGES = sys.argv[1:] or ['apple', 'cpap', 'fit', 'record', 'docfacts', 'kept', 'imported', 'archive', 'sources', 'fts']
+
+con = sqlite3.connect(DB)
+con.execute('PRAGMA journal_mode=WAL'); con.execute('PRAGMA synchronous=OFF')
+def log(*a): print(dt.datetime.now().strftime('%H:%M:%S'), *a, flush=True)
+def drop(*names):
+    for n in names:
+        r = con.execute('SELECT type FROM sqlite_master WHERE name=?', (n,)).fetchone()
+        if r: con.execute(f'DROP {r[0].upper()} {n}')
+def meta(k, v): con.execute('INSERT OR REPLACE INTO _about VALUES (?,?)', (k, str(v)))
+con.execute('CREATE TABLE IF NOT EXISTS _about (key TEXT PRIMARY KEY, value TEXT)')
+
+# ---------------------------------------------------------------- Apple Health
+def strip(t):
+    for p in ('HKQuantityTypeIdentifier', 'HKCategoryTypeIdentifier', 'HKCorrelationTypeIdentifier', 'HKDataType', 'HKWorkoutActivityType', 'HKCategoryValue'):
+        if t and t.startswith(p): return t[len(p):]
+    return t
+def ts(s):
+    """'2024-06-21 15:32:40 -0600' -> ('2024-06-21 15:32:40', '-0600', unix seconds)"""
+    if not s: return None, None, None
+    d = dt.datetime.strptime(s, '%Y-%m-%d %H:%M:%S %z')
+    return s[:19], s[20:], int(d.timestamp())
+DEV = re.compile(r'name:([^,>]+).*?(?:hardware:([^,>]+))?')
+def device(s):
+    if not s: return None
+    n = re.search(r'name:([^,>]+)', s); h = re.search(r'hardware:([^,>]+)', s)
+    return ' '.join(x.group(1).strip() for x in (n, h) if x)
+
+def load_apple():
+    drop('records', 'record_meta', 'hrv_beats', 'correlations', 'workouts', 'workout_stats', 'workout_events', 'workout_meta', 'workout_zones', 'activity_summaries', 'me', 'ecg', 'route_points', 'daily_quantity', 'blood_pressure', 'sleep_stages')
+    con.executescript('''
+    CREATE TABLE records (id INTEGER PRIMARY KEY, type TEXT, source TEXT, source_version TEXT, device TEXT, unit TEXT,
+      value REAL, value_text TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER, created TEXT, corr_id INTEGER);
+    CREATE TABLE record_meta (record_id INTEGER, key TEXT, value TEXT);
+    CREATE TABLE hrv_beats (record_id INTEGER, time TEXT, bpm REAL);
+    CREATE TABLE correlations (id INTEGER PRIMARY KEY, type TEXT, source TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER);
+    CREATE TABLE workouts (id INTEGER PRIMARY KEY, activity TEXT, source TEXT, device TEXT, duration_min REAL, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, route_file TEXT);
+    CREATE TABLE workout_stats (workout_id INTEGER, type TEXT, unit TEXT, sum REAL, average REAL, minimum REAL, maximum REAL);
+    CREATE TABLE workout_events (workout_id INTEGER, type TEXT, start TEXT, duration_min REAL);
+    CREATE TABLE workout_meta (workout_id INTEGER, key TEXT, value TEXT);
+    CREATE TABLE workout_zones (workout_id INTEGER, zone_type TEXT, zone_source TEXT, unit TEXT, zone_index INTEGER, minimum REAL, maximum REAL, duration_min REAL);
+    CREATE TABLE activity_summaries (date TEXT PRIMARY KEY, energy REAL, energy_goal REAL, move_min REAL, move_min_goal REAL, exercise_min REAL, exercise_goal REAL, stand_hours REAL, stand_goal REAL);
+    CREATE TABLE me (key TEXT PRIMARY KEY, value TEXT);
+    ''')
+    rec_rows, meta_rows, beat_rows = [], [], []
+    rid = 0; corr = None; wk = None; cur = None; n_corr = 0; n_wk = 0
+    def flush():
+        con.executemany('INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rec_rows); rec_rows.clear()
+        con.executemany('INSERT INTO record_meta VALUES (?,?,?)', meta_rows); meta_rows.clear()
+        con.executemany('INSERT INTO hrv_beats VALUES (?,?,?)', beat_rows); beat_rows.clear()
+    stack = []; root = None; zg = None; zi = 0
+    for ev, el in ET.iterparse(os.path.join(AH, 'export.xml'), events=('start', 'end')):
+        tag = el.tag
+        if root is None: root = el
+        if ev == 'start':
+            stack.append(tag)
+            a = el.attrib
+            if tag == 'Record':
+                rid += 1; cur = rid
+                s, tz, su = ts(a.get('startDate')); e, _, eu = ts(a.get('endDate'))
+                v = a.get('value'); vn = None
+                try: vn = float(v)
+                except (TypeError, ValueError): pass
+                rec_rows.append((rid, strip(a.get('type')), a.get('sourceName'), a.get('sourceVersion'), device(a.get('device')), a.get('unit'),
+                                 vn, None if vn is not None else strip(v), s, e, tz, su, eu, (a.get('creationDate') or '')[:19] or None, corr))
+            elif tag == 'Correlation':
+                n_corr += 1; corr = n_corr; s, tz, su = ts(a.get('startDate')); e, _, _ = ts(a.get('endDate'))
+                con.execute('INSERT INTO correlations VALUES (?,?,?,?,?,?,?)', (corr, strip(a.get('type')), a.get('sourceName'), s, e, tz, su))
+            elif tag == 'Workout':
+                n_wk += 1; wk = n_wk; s, tz, su = ts(a.get('startDate')); e, _, _ = ts(a.get('endDate'))
+                d = a.get('duration'); d = float(d) if d else None
+                if d is not None and a.get('durationUnit') == 's': d /= 60
+                con.execute('INSERT INTO workouts VALUES (?,?,?,?,?,?,?,?,?,?)', (wk, strip(a.get('workoutActivityType')), a.get('sourceName'), device(a.get('device')), d, s, e, tz, su, None))
+            elif tag == 'MetadataEntry':
+                parent = stack[-2] if len(stack) > 1 else None
+                if parent == 'Record' and cur: meta_rows.append((cur, a.get('key'), a.get('value')))
+                elif parent == 'Workout' and wk: con.execute('INSERT INTO workout_meta VALUES (?,?,?)', (wk, a.get('key'), a.get('value')))
+            elif tag == 'InstantaneousBeatsPerMinute' and cur:
+                try: beat_rows.append((cur, a.get('time'), float(a.get('bpm'))))
+                except (TypeError, ValueError): pass
+            elif tag == 'WorkoutStatistics' and wk:
+                f = lambda k: float(a[k]) if a.get(k) else None
+                con.execute('INSERT INTO workout_stats VALUES (?,?,?,?,?,?,?)', (wk, strip(a.get('type')), a.get('unit'), f('sum'), f('average'), f('minimum'), f('maximum')))
+            elif tag == 'WorkoutEvent' and wk:
+                d = a.get('duration'); d = float(d) if d else None
+                if d is not None and a.get('durationUnit') == 's': d /= 60
+                con.execute('INSERT INTO workout_events VALUES (?,?,?,?)', (wk, (a.get('type') or '').replace('HKWorkoutEventType', ''), (a.get('date') or '')[:19], d))
+            elif tag == 'WorkoutZoneGroup' and wk:
+                zg = (strip(a.get('type')), a.get('source'), a.get('unit')); zi = 0
+            elif tag == 'WorkoutZone' and wk and zg:
+                zi += 1; f = lambda k: float(a[k]) if a.get(k) else None
+                d = f('duration'); d = d / 60 if d is not None and a.get('durationUnit') == 's' else d
+                con.execute('INSERT INTO workout_zones VALUES (?,?,?,?,?,?,?,?)', (wk, zg[0], zg[1], zg[2], zi, f('minimum'), f('maximum'), d))
+            elif tag == 'FileReference' and wk and 'WorkoutRoute' in stack:
+                con.execute('UPDATE workouts SET route_file=? WHERE id=?', (os.path.basename(a.get('path', '')), wk))
+            elif tag == 'ActivitySummary':
+                f = lambda k: float(a[k]) if a.get(k) else None
+                con.execute('INSERT OR REPLACE INTO activity_summaries VALUES (?,?,?,?,?,?,?,?,?)', (a.get('dateComponents'), f('activeEnergyBurned'), f('activeEnergyBurnedGoal'), f('appleMoveTime'), f('appleMoveTimeGoal'), f('appleExerciseTime'), f('appleExerciseTimeGoal'), f('appleStandHours'), f('appleStandHoursGoal')))
+            elif tag == 'Me':
+                for k, v in a.items(): con.execute('INSERT OR REPLACE INTO me VALUES (?,?)', (k.replace('HKCharacteristicTypeIdentifier', ''), strip(v.replace('HKBiologicalSex', '').replace('HKBloodType', '').replace('HKFitzpatrickSkinType', ''))))
+        else:
+            stack.pop()
+            if tag == 'Record': cur = None
+            elif tag == 'Correlation': corr = None
+            elif tag == 'Workout': wk = None
+            if len(stack) == 1: root.clear()   # free each finished top-level element
+            if len(rec_rows) >= 50000: flush(); log('records', rid)
+    flush()
+    log('records done', rid, 'correlations', n_corr, 'workouts', n_wk)
+    # ECG
+    con.execute('CREATE TABLE ecg (id INTEGER PRIMARY KEY, file TEXT, recorded TEXT, classification TEXT, symptoms TEXT, software TEXT, device TEXT, sample_rate_hz REAL, lead TEXT, unit TEXT, n_samples INTEGER, samples BLOB)')
+    for i, p in enumerate(sorted(glob.glob(os.path.join(AH, 'electrocardiograms', '*.csv'))), 1):
+        m = {}; vals = []
+        for line in open(p, encoding='utf-8-sig', errors='replace'):
+            line = line.strip()
+            if not line: continue
+            parts = [x.strip().strip('"') for x in line.split(',', 1)]
+            try: vals.append(float(parts[0])); continue
+            except ValueError: pass
+            if len(parts) == 2: m[parts[0]] = parts[1]
+        rate = re.match(r'([\d.]+)', m.get('Sample Rate', '') or '')
+        con.execute('INSERT INTO ecg VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (i, os.path.basename(p), m.get('Recorded Date'), m.get('Classification'), m.get('Symptoms'), m.get('Software Version'), m.get('Device'),
+                    float(rate.group(1)) if rate else None, m.get('Lead'), m.get('Unit'), len(vals), zlib.compress(struct.pack('<%df' % len(vals), *vals))))
+    log('ecg', i)
+    load_apple_routes()
+    con.executescript('''
+    CREATE INDEX ix_rec_type_start ON records(type, start);
+    CREATE INDEX ix_meta_rec ON record_meta(record_id);
+    CREATE INDEX ix_beats_rec ON hrv_beats(record_id);
+    CREATE VIEW daily_quantity AS
+      SELECT type, substr(start,1,10) AS day, unit, count(*) AS n, sum(value) AS total, avg(value) AS mean, min(value) AS min, max(value) AS max
+      FROM records WHERE value IS NOT NULL AND corr_id IS NULL GROUP BY type, day, unit;
+    ''')
+    con.execute(VIEW_BLOOD_PRESSURE); con.execute(VIEW_SLEEP_STAGES)   # defined with the universal-time stage, below
+    meta('apple_export', AH); meta('apple_records', rid)
+    load_apple_earlier()
+
+def load_apple_routes():
+    """GPS routes of workouts: every point of every route file, with every field a point has. v_acc is the altitude's accuracy in metres;
+    -1 means the watch had no altitude for that point, and its ele is then 0. Reads the export folder, or the archived export when the folder is not here."""
+    import zipfile
+    drop('route_points')
+    con.execute('CREATE TABLE route_points (route_file TEXT, time TEXT, lat REAL, lon REAL, ele REAL, speed REAL, course REAL, h_acc REAL, v_acc REAL)')
+    folder = os.path.join(AH, 'workout-routes')
+    if os.path.isdir(folder): files = ((os.path.basename(p), open(p, encoding='utf-8', errors='replace').read()) for p in sorted(glob.glob(os.path.join(folder, '*.gpx'))))
+    elif os.path.exists(AH_ZIP):
+        z = zipfile.ZipFile(AH_ZIP); files = ((os.path.basename(n), z.read(n).decode('utf-8', 'replace')) for n in sorted(z.namelist()) if '/workout-routes/' in n and n.endswith('.gpx'))
+    else: raise SystemExit('routes: neither the export folder nor its archive is here')
+    g = lambda t, s: (lambda m: float(m.group(1)) if m else None)(re.search(r'<%s>([-\d.]+)</%s>' % (t, t), s))
+    n = k = 0; other = collections.Counter()
+    for name, txt in files:
+        rows = []; k += 1
+        for m in re.finditer(r'<trkpt ([^>]*)>(.*?)</trkpt>', txt, re.S):
+            at = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1))); body = m.group(2)
+            other.update(set(re.findall(r'<(\w+)>', body)) - {'ele', 'time', 'extensions', 'speed', 'course', 'hAcc', 'vAcc'}); other.update(set(at) - {'lat', 'lon'})
+            tm = re.search(r'<time>([^<]+)</time>', body)
+            rows.append((name, tm.group(1) if tm else None, float(at['lat']), float(at['lon']), g('ele', body), g('speed', body), g('course', body), g('hAcc', body), g('vAcc', body)))
+        con.executemany('INSERT INTO route_points VALUES (?,?,?,?,?,?,?,?,?)', rows); n += len(rows)
+    con.execute('CREATE INDEX ix_route ON route_points(route_file, time)')
+    log('route points', n, 'in', k, 'files' + (f'; fields not loaded: {dict(other)}' if other else ''))
+
+def load_apple_earlier():
+    """Apple replaces second-by-second workout heart-rate samples with averages over several minutes once they are a few months old.
+    Samples an earlier export still held are kept in their own table, records_earlier: the averages that replaced them are already
+    in records, so adding them there would count those minutes twice. Needs no export folder: build_db.py apple_earlier"""
+    drop('records_earlier')
+    con.execute('''CREATE TABLE records_earlier (id INTEGER PRIMARY KEY, type TEXT, source TEXT, source_version TEXT, device TEXT, unit TEXT,
+      value REAL, value_text TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER, created TEXT, meta TEXT, file TEXT)''')
+    for p in sorted(glob.glob(os.path.join(AH_EARLIER, '*.xml'))):
+        rows = []
+        for el in ET.parse(p).getroot().iter('Record'):
+            a = el.attrib; s, tz, su = ts(a.get('startDate')); e, _, eu = ts(a.get('endDate'))
+            v = a.get('value'); vn = None
+            try: vn = float(v)
+            except (TypeError, ValueError): pass
+            m = {x.get('key'): x.get('value') for x in el.iter('MetadataEntry')}
+            rows.append((strip(a.get('type')), a.get('sourceName'), a.get('sourceVersion'), device(a.get('device')), a.get('unit'), vn, None if vn is not None else strip(v),
+                         s, e, tz, su, eu, (a.get('creationDate') or '')[:19] or None, json.dumps(m, ensure_ascii=False) if m else None, os.path.basename(p)))
+        con.executemany('INSERT INTO records_earlier (type,source,source_version,device,unit,value,value_text,start,end,tz,start_utc,end_utc,created,meta,file) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+        log('apple earlier', os.path.basename(p), len(rows), 'records')
+    con.execute('CREATE INDEX ix_rec_earlier ON records_earlier(type, start)')
+
+# ---------------------------------------------------------------- CPAP (ResMed SD card)
+def edf_head(b):
+    h = b[:256]; ns = int(h[252:256]); nrec = int(h[236:244]); drec = float(h[244:252]); start = h[168:184].decode()
+    def f(o, w, n): return [b[o + i * w:o + (i + 1) * w].decode('latin1').strip() for i in range(n)]
+    o = 256; lab = f(o, 16, ns); o += 96 * ns; dim = f(o, 8, ns); o += 8 * ns
+    pmin = [float(x) for x in f(o, 8, ns)]; o += 8 * ns; pmax = [float(x) for x in f(o, 8, ns)]; o += 8 * ns
+    dmin = [float(x) for x in f(o, 8, ns)]; o += 8 * ns; dmax = [float(x) for x in f(o, 8, ns)]; o += 8 * ns
+    o += 80 * ns; spr = [int(x) for x in f(o, 8, ns)]; o += 8 * ns; o += 32 * ns
+    return dict(ns=ns, nrec=nrec, drec=drec, t=dt.datetime.strptime(start, '%d.%m.%y%H.%M.%S'), lab=lab, dim=dim, pmin=pmin, pmax=pmax, dmin=dmin, dmax=dmax, spr=spr, o=o)
+def edf_digital(b, h):
+    """Per signal: list of raw int16 samples, record by record."""
+    out = [[] for _ in range(h['ns'])]; o = h['o']; rec = sum(h['spr']) * 2
+    n = min(h['nrec'], (len(b) - o) // rec) if rec else 0
+    for r in range(n):
+        for i in range(h['ns']):
+            c = h['spr'][i]; out[i].extend(struct.unpack_from('<%dh' % c, b, o)); o += 2 * c
+    return out, n
+def gain(h, i):
+    g = (h['pmax'][i] - h['pmin'][i]) / (h['dmax'][i] - h['dmin'][i]) if h['dmax'][i] != h['dmin'][i] else 1.0
+    return g, h['pmin'][i] - h['dmin'][i] * g
+TAL = re.compile(r'\+(\d+(?:\.\d+)?)(?:\x15(\d+(?:\.\d+)?))?\x14([^\x14\x00]*)\x14')
+
+def str_rows(path):
+    """STR.edf: one record per day. Returns (date, signal, unit, idx, value) for every summary and setting signal."""
+    b = open(path, 'rb').read(); h = edf_head(b); sig, nr = edf_digital(b, h); rows = []
+    for i, l in enumerate(h['lab']):
+        if l.startswith('Crc'): continue
+        g, off = gain(h, i); c = h['spr'][i]
+        for r in range(nr):
+            date = (h['t'] + dt.timedelta(days=r)).strftime('%Y-%m-%d')
+            for j in range(c):
+                rows.append((date, l, h['dim'][i], j, sig[i][r * c + j] * g + off))
+    return rows
+
+def load_cpap_earlier():
+    """The machine's daily summary keeps about 13 months, so an older copy of STR.edf holds days the latest one has dropped.
+    Adds only the days cpap_str doesn't have yet. Needs no card folder, so it also runs on its own: build_db.py cpap_earlier"""
+    cols = [r[1] for r in con.execute('PRAGMA table_info(cpap_str)')]
+    if not cols: return
+    if 'file' not in cols:
+        con.execute('ALTER TABLE cpap_str ADD COLUMN file TEXT'); con.execute("UPDATE cpap_str SET file='STR.edf'")
+    con.execute("DELETE FROM cpap_str WHERE file <> 'STR.edf'")
+    for p in sorted(glob.glob(os.path.join(CPAP_EARLIER, 'STR*.edf')), reverse=True):   # newest copy first
+        have = {r[0] for r in con.execute('SELECT DISTINCT date FROM cpap_str')}
+        rows = str_rows(p); last = max(r[0] for r in rows)   # a copy's last day was still in progress when the card was read
+        add = [r + (os.path.basename(p),) for r in rows if r[0] not in have and r[0] != last]
+        con.executemany('INSERT INTO cpap_str VALUES (?,?,?,?,?,?)', add)
+        days = sorted({r[0] for r in add})
+        log('cpap earlier', os.path.basename(p), len(days), 'days added', (days[0] + ' to ' + days[-1]) if days else '')
+    # settings files and logs as they stood when an earlier copy was made (only the ones that differ from the latest card copy are kept)
+    if con.execute("SELECT 1 FROM sqlite_master WHERE name='cpap_files'").fetchone():
+        con.execute("DELETE FROM cpap_files WHERE path LIKE 'cpap-earlier/%'")
+        for p in sorted(glob.glob(os.path.join(CPAP_EARLIER, 'SETTINGS-*', '*'))):
+            b = open(p, 'rb').read(); rel = os.path.relpath(p, HOME)
+            try: txt = b.decode('ascii')
+            except UnicodeDecodeError: txt = None
+            kind = 'log' if rel.endswith('.log') else 'checksum' if rel.endswith('.crc') else 'settings'
+            con.execute('INSERT INTO cpap_files VALUES (?,?,?,?,?)', (rel, kind, len(b), txt, None if txt is not None else b))
+
+def load_cpap():
+    drop('cpap_sessions', 'cpap_pld', 'cpap_waveforms', 'cpap_events', 'cpap_str', 'cpap_nights', 'cpap_files')
+    PLDCOLS = ['MaskPress', 'Press', 'EprPress', 'Leak', 'RespRate', 'TidVol', 'MinVent', 'Snore', 'FlowLim']
+    con.executescript(f'''
+    CREATE TABLE cpap_sessions (id INTEGER PRIMARY KEY, night TEXT, file TEXT, kind TEXT, start TEXT, duration_s REAL);
+    CREATE TABLE cpap_pld (session_id INTEGER, t REAL, time TEXT, {', '.join(c + ' REAL' for c in PLDCOLS)});
+    CREATE TABLE cpap_waveforms (session_id INTEGER, signal TEXT, unit TEXT, start TEXT, rate_hz REAL, n INTEGER, gain REAL, offset REAL, data BLOB);
+    CREATE TABLE cpap_events (night TEXT, session_file TEXT, time TEXT, onset_s REAL, duration_s REAL, type TEXT);
+    CREATE TABLE cpap_str (date TEXT, signal TEXT, unit TEXT, idx INTEGER, value REAL, file TEXT);
+    CREATE TABLE cpap_files (path TEXT PRIMARY KEY, kind TEXT, bytes INTEGER, text TEXT, data BLOB);
+    ''')
+    sid = 0
+    days = sorted(d for d in os.listdir(os.path.join(CPAP, 'DATALOG')) if os.path.isdir(os.path.join(CPAP, 'DATALOG', d)))
+    for k, day in enumerate(days):
+        night = f'{day[:4]}-{day[4:6]}-{day[6:]}'
+        for p in sorted(glob.glob(os.path.join(CPAP, 'DATALOG', day, '*.edf'))):
+            kind = p[-7:-4]; b = open(p, 'rb').read(); h = edf_head(b); name = os.path.basename(p)
+            if kind == 'EVE' or kind == 'CSL':
+                txt = b[h['o']:].decode('latin1')
+                rows = [(night, name, (h['t'] + dt.timedelta(seconds=float(m.group(1)))).strftime('%Y-%m-%d %H:%M:%S'), float(m.group(1)), float(m.group(2) or 0), m.group(3).strip())
+                        for m in TAL.finditer(txt) if m.group(3).strip()]
+                con.executemany('INSERT INTO cpap_events VALUES (?,?,?,?,?,?)', rows); continue
+            sid += 1; dur = h['nrec'] * h['drec']
+            con.execute('INSERT INTO cpap_sessions VALUES (?,?,?,?,?,?)', (sid, night, name, kind, h['t'].strftime('%Y-%m-%d %H:%M:%S'), dur))
+            sig, nr = edf_digital(b, h)
+            if kind == 'PLD':
+                labs = [l.split('.')[0] for l in h['lab']]; spr = h['spr']; rate = spr[0] / h['drec'] if spr[0] else 0.5
+                idx = {c: labs.index(c) for c in PLDCOLS if c in labs}
+                n = min(len(sig[i]) for i in idx.values()) if idx else 0
+                gs = {c: gain(h, i) for c, i in idx.items()}
+                rows = []
+                for j in range(n):
+                    t = j / rate
+                    rows.append((sid, t, (h['t'] + dt.timedelta(seconds=t)).strftime('%Y-%m-%d %H:%M:%S'), *[(sig[idx[c]][j] * gs[c][0] + gs[c][1]) if c in idx else None for c in PLDCOLS]))
+                con.executemany(f'INSERT INTO cpap_pld VALUES ({",".join("?" * (3 + len(PLDCOLS)))})', rows)
+            else:  # BRP flow/pressure at 25 Hz, SAD oximetry at 1 Hz: stored as compressed raw samples
+                for i, l in enumerate(h['lab']):
+                    if l.startswith('Crc') or not sig[i]: continue
+                    if kind == 'SAD' and max(sig[i]) * gain(h, i)[0] + gain(h, i)[1] <= 0: continue   # no oximeter attached: all samples invalid
+                    g, off = gain(h, i)
+                    con.execute('INSERT INTO cpap_waveforms VALUES (?,?,?,?,?,?,?,?,?)', (sid, l.split('.')[0], h['dim'][i], h['t'].strftime('%Y-%m-%d %H:%M:%S'), h['spr'][i] / h['drec'], len(sig[i]), g, off,
+                                zlib.compress(struct.pack('<%dh' % len(sig[i]), *sig[i]), 6)))
+        if k % 50 == 0: log('cpap', night, 'sessions', sid); con.commit()
+    # device identity, settings history and logs: small files kept whole (text where readable)
+    for p in sorted(glob.glob(os.path.join(CPAP, '*.tgt')) + glob.glob(os.path.join(CPAP, 'SETTINGS', '*'))):
+        b = open(p, 'rb').read(); rel = os.path.relpath(p, CPAP)
+        try: txt = b.decode('ascii')
+        except UnicodeDecodeError: txt = None
+        kind = 'identification' if 'Identification' in rel else 'log' if rel.endswith('.log') else 'checksum' if rel.endswith('.crc') else 'settings'
+        con.execute('INSERT INTO cpap_files VALUES (?,?,?,?,?)', (rel, kind, len(b), txt, None if txt is not None else b))
+    # STR.edf: one record per day, every summary and setting signal
+    con.executemany('INSERT INTO cpap_str VALUES (?,?,?,?,?,?)', [r + ('STR.edf',) for r in str_rows(os.path.join(CPAP, 'STR.edf'))])
+    con.executescript('''
+    CREATE INDEX ix_pld ON cpap_pld(session_id, t);
+    CREATE INDEX ix_cev ON cpap_events(night, type);
+    CREATE INDEX ix_str ON cpap_str(date, signal);
+    CREATE VIEW cpap_nights AS
+      SELECT s.night, round(sum(s.duration_s)/60.0) AS mask_minutes, count(*) AS sessions,
+        (SELECT count(*) FROM cpap_events e WHERE e.night=s.night AND e.type='Central Apnea') AS central,
+        (SELECT count(*) FROM cpap_events e WHERE e.night=s.night AND e.type='Obstructive Apnea') AS obstructive,
+        (SELECT count(*) FROM cpap_events e WHERE e.night=s.night AND e.type='Hypopnea') AS hypopnea,
+        (SELECT count(*) FROM cpap_events e WHERE e.night=s.night AND e.type='Apnea') AS apnea_unclassified
+      FROM cpap_sessions s WHERE s.kind='PLD' GROUP BY s.night;
+    ''')
+    meta('cpap_card', CPAP)
+    log('cpap done', sid, 'files')
+    load_cpap_earlier()
+
+# ---------------------------------------------------------------- records built by the dashboard pipeline
+def load_record():
+    drop('results', 'lab_reports', 'timeline', 'labs', 'events', 'conditions', 'treatments', 'treatment_effects', 'symptoms', 'reported_lists', 'followups', 'to_confirm', 'profile', 'studies', 'serology', 'catecholamines', 'documents', 'dicom_files', 'notes',
+         'imaging_studies', 'imaging_series', 'imaging_extras', 'dental', 'vault_notes', 'profile_facts', 'care_team', 'profile_devices', 'surgeries',
+         'import_items', 'appointments', 'purchases', 'own_words', 'record_conflicts', 'record_corrections')
+    C = json.load(open(os.path.join(PIPE, 'core_built.json')))
+    # facts about the person that no data source holds on its own (edited by hand in profile.json)
+    con.execute('CREATE TABLE profile_facts (key TEXT PRIMARY KEY, value TEXT, basis TEXT, source TEXT, source_file TEXT, as_of TEXT, note TEXT, label TEXT, section TEXT)')
+    con.execute('CREATE TABLE care_team (name TEXT, role TEXT, organization INTEGER, note TEXT, match TEXT, basis TEXT, source TEXT)')
+    con.execute('CREATE TABLE profile_devices (name TEXT, detail TEXT, basis TEXT, source TEXT)')
+    con.execute('CREATE TABLE surgeries (name TEXT, date TEXT, date_note TEXT, detail TEXT, by TEXT, "where" TEXT, basis TEXT, source TEXT, source_file TEXT)')
+    pf = os.path.join(HD, 'profile.json')
+    if os.path.exists(pf):
+        P = json.load(open(pf, encoding='utf-8'))
+        con.executemany('INSERT INTO profile_facts VALUES (?,?,?,?,?,?,?,?,?)', [(f['key'], f.get('value'), f.get('basis'), f.get('source'), f.get('source_file'), f.get('as_of'), f.get('note'), f.get('label'), f.get('section')) for f in P.get('facts', [])])
+        con.executemany('INSERT INTO care_team VALUES (?,?,?,?,?,?,?)', [(c['name'], c.get('role'), 1 if c.get('organization') else 0, c.get('note'), json.dumps(c.get('match') or [], ensure_ascii=False), c.get('basis'), c.get('source')) for c in P.get('care_team', [])])
+        con.executemany('INSERT INTO profile_devices VALUES (?,?,?,?)', [(d['name'], d.get('detail'), d.get('basis'), d.get('source')) for d in P.get('devices', [])])
+        con.executemany('INSERT INTO surgeries VALUES (?,?,?,?,?,?,?,?,?)', [(x['name'], x.get('date'), x.get('date_note'), x.get('detail'), x.get('by'), x.get('where'), x.get('basis'), x.get('source'), x.get('source_file')) for x in P.get('surgeries', [])])
+    # what was deliberately left out of the record
+    # what the reported history says set beside what documents and devices show, topic by topic; kind is conflict, partial, filled (a gap the records fill) or missing (absent from the history)
+    con.execute('DROP TABLE IF EXISTS history_check')
+    con.execute('CREATE TABLE history_check (position INTEGER, topic TEXT, history TEXT, record TEXT, kind TEXT)')
+    con.executemany('INSERT INTO history_check VALUES (?,?,?,?,?)', [(i, r['topic'], r['hist'], r['rec'], r['kind']) for i, r in enumerate(C.get('reconcile', []))])
+    con.execute('CREATE TABLE vault_notes (kind TEXT, text TEXT)')
+    con.executemany('INSERT INTO vault_notes VALUES (?,?)', [('excluded', x) for x in C['sources'].get('excluded', [])])
+    # scan studies and their preview images (previews are JPEG copies; the DICOM originals stay in their folders)
+    con.execute('CREATE TABLE imaging_studies (id TEXT PRIMARY KEY, title TEXT, date TEXT, modality TEXT, report_file TEXT, summary TEXT, has_report INTEGER, rot_dir TEXT, rot_n INTEGER, rot_label TEXT)')
+    con.execute('CREATE TABLE imaging_series (study TEXT, idx INTEGER, dir TEXT, name TEXT, what TEXT, plane TEXT, n INTEGER, orig INTEGER, thick REAL)')
+    con.execute('CREATE TABLE imaging_extras (study TEXT, kind TEXT, path TEXT, title TEXT, note TEXT)')
+    for st in C['img']['studies']:
+        r = st.get('rot') or {}
+        con.execute('INSERT INTO imaging_studies VALUES (?,?,?,?,?,?,?,?,?,?)', (st['id'], st['title'], st['d'], st['mod'], st.get('file'), st.get('summary'), 1 if st.get('report') else 0, r.get('dir'), r.get('n'), r.get('label')))
+        for i, se in enumerate(st['series']):
+            con.execute('INSERT INTO imaging_series VALUES (?,?,?,?,?,?,?,?,?)', (st['id'], i, se['dir'], se['name'], se.get('what'), se.get('plane'), se['n'], se.get('orig'), se.get('thick')))
+    con.executemany('INSERT INTO imaging_extras VALUES (?,?,?,?,?)', [
+        ('unknown', 'panoramic', 'unknown/mip/panoramic.jpg', 'Panoramic view of the jaws and teeth', 'Rebuilt by sampling the head and neck CT along the curve of the jaw. Not a dental X-ray. Your right side is on the left of the image.'),
+        (None, 'xray', 'xray/chest.jpg', 'Chest X-ray (screenshot)', 'Undated screenshot. No report is linked to it.')])
+    meta('imaging_previews', os.path.join(HD, 'previews', 'imaging'))
+    dn = C.get('dental') or {}
+    con.execute('CREATE TABLE dental (tooth TEXT, finding TEXT, treatment TEXT, kind TEXT, source_file TEXT, source_title TEXT)')
+    con.executemany('INSERT INTO dental VALUES (?,?,?,?,?,?)', [(k, v['dx'], v['tx'], v['kind'], dn.get('file'), f"{dn.get('dentist', '')} quote, {dn.get('date', 'undated').lower()}") for k, v in (dn.get('teeth') or {}).items()])
+    con.executescript('''
+    CREATE TABLE labs (test_key TEXT, test TEXT, test_es TEXT, grp TEXT, unit TEXT, date TEXT, value REAL, raw TEXT, ref_low REAL, ref_high REAL, source_file TEXT, calculated INTEGER, how TEXT);
+    CREATE TABLE events (date TEXT, category TEXT, title TEXT, text TEXT, source_file TEXT, reported INTEGER);
+    CREATE TABLE conditions (name TEXT, since TEXT, status TEXT, reported INTEGER, state TEXT, basis TEXT, match TEXT, metrics TEXT);
+    CREATE TABLE treatments (name TEXT, grp TEXT, kind TEXT, start TEXT, end TEXT, start_unknown INTEGER, start_approx INTEGER, end_approx INTEGER, basis TEXT, note TEXT);
+    CREATE TABLE treatment_effects (treatment TEXT, treatment_order INTEGER, area TEXT, area_order INTEGER, effect TEXT, note TEXT);
+    CREATE TABLE symptoms (area TEXT, area_order INTEGER, item TEXT, item_order INTEGER, context TEXT, note TEXT);
+    CREATE TABLE reported_lists (kind TEXT, position INTEGER, text TEXT);
+    CREATE TABLE followups (level TEXT, title TEXT, found TEXT, gap TEXT, ask TEXT, date TEXT, source_file TEXT, reported INTEGER);
+    CREATE TABLE profile (detail TEXT, value TEXT, basis TEXT, source TEXT);
+    CREATE TABLE studies (date TEXT, type TEXT, name TEXT, result TEXT, source_file TEXT, state TEXT);
+    CREATE TABLE serology (test TEXT, dates TEXT, result TEXT, state TEXT);
+    CREATE TABLE catecholamines (marker TEXT, apr_2024 TEXT, apr_range TEXT, sep_2024 TEXT, sep_range TEXT, high INTEGER);
+    ''')
+    for a in C['labs']:
+        for p in a['pts']:
+            con.execute('INSERT INTO labs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (a['key'], a['name'], a.get('es'), a.get('group'), a.get('unit'), p['d'], p.get('v'), p.get('raw'), p.get('lo'), p.get('hi'), p.get('src'), 1 if (a.get('calc') or p.get('calc')) else 0, a.get('how')))
+    # ---- every result in one table: numeric labs, word results, hand-read panels, email-only results
+    con.execute("""CREATE TABLE results (id INTEGER PRIMARY KEY, date TEXT, panel TEXT, test TEXT, test_es TEXT, test_key TEXT, kind TEXT,
+        value_num REAL, value_text TEXT, unit TEXT, ref TEXT, ref_low REAL, ref_high REAL, flag TEXT, specimen TEXT, method TEXT,
+        source TEXT, source_file TEXT, source_note TEXT, copies TEXT, raw TEXT, verified INTEGER)""")
+    texts = {}
+    for sub in ('txt', 'txt2', 'ocr'):   # a scanned report has only recognised text
+        for f in glob.glob(os.path.join(PIPE, sub, '*.txt')): texts.setdefault(os.path.basename(f)[:-4], open(f, errors='replace').read())
+    def ok(f, raw): return 1 if (f and raw and raw in texts.get(f, '')) else 0
+    R = []
+    for a in C['labs']:
+        for p in a['pts']:
+            v = p.get('v'); lo, hi = p.get('lo'), p.get('hi')
+            flag = None if v is None else 'high' if hi is not None and v > hi else 'low' if lo is not None and v < lo else None
+            calc = bool(a.get('calc') or p.get('calc'))
+            R.append((p['d'], a.get('group'), a['name'], a.get('es'), a['key'], 'calculated' if calc else 'numeric', v, None, a.get('unit'),
+                      None if lo is None and hi is None else f"{lo if lo is not None else ''} - {hi if hi is not None else ''}".strip(' -'), lo, hi, flag, None, None,
+                      'calculated' if calc else 'document', p.get('src'), a.get('how') if calc else None, None, p.get('raw'), 1 if calc else ok(p.get('src'), p.get('raw'))))
+    for q in json.load(open(os.path.join(PIPE, 'labs', 'qualitative.json'))):
+        R.append((q['date'], q.get('section'), q['test'], q['test'], None, 'qualitative' if q.get('value_text') else 'numeric', q.get('value_num'), q.get('value_text'), q.get('unit'), q.get('ref'), None, None,
+                  q.get('flag'), q.get('specimen'), q.get('method'), 'document', q['file'], None, json.dumps(q.get('copies') or []), q['raw'], ok(q['file'], q['raw'])))
+    for q in json.load(open(os.path.join(PIPE, 'labs', 'manual_results.json')))['results']:
+        src = q.get('source', 'document')
+        R.append((q['date'], q.get('panel'), q['test'], q.get('test_es'), q.get('test_key'), 'qualitative' if q.get('value_text') and q.get('value_num') is None else 'numeric', q.get('value_num'), q.get('value_text'),
+                  q.get('unit'), q.get('ref'), q.get('ref_low'), q.get('ref_high'), q.get('flag'), q.get('specimen'), q.get('method'), src, q.get('file'), q.get('source_note') or q.get('note'),
+                  json.dumps(q.get('copies') or []), q.get('raw'), ok(q.get('file'), q.get('raw')) if src == 'document' else None))
+    con.executemany('INSERT INTO results (date,panel,test,test_es,test_key,kind,value_num,value_text,unit,ref,ref_low,ref_high,flag,specimen,method,source,source_file,source_note,copies,raw,verified) VALUES (' + ','.join('?' * 21) + ')', R)
+    con.execute("""CREATE TABLE lab_reports AS
+        SELECT date, coalesce(source_file, source_note) AS report, source AS source_kind, count(*) AS results,
+               sum(flag IN ('high','low','abnormal','positive')) AS flagged, group_concat(DISTINCT panel) AS panels
+        FROM results WHERE kind <> 'calculated' GROUP BY date, coalesce(source_file, source_note) ORDER BY date""")
+    con.executemany('INSERT INTO events VALUES (?,?,?,?,?,?)', [(e['d'], e['cat'], e['title'], e.get('text'), e.get('file'), 1 if e.get('reported') else 0) for e in C['timeline']])
+    con.execute("""CREATE VIEW timeline AS
+        SELECT date, category, title, text, source_file AS source, reported FROM events
+        UNION ALL SELECT date, 'lab', 'Lab results: ' || coalesce(panels,'tests'), results || ' results, ' || coalesce(flagged,0) || ' flagged', report, 0 FROM lab_reports
+        ORDER BY date""")
+    # conditions: from the editable profile when it lists them, otherwise from the older build data
+    PC = json.load(open(os.path.join(HD, 'profile.json'), encoding='utf-8')).get('conditions') if os.path.exists(os.path.join(HD, 'profile.json')) else None
+    if PC:
+        con.executemany('INSERT INTO conditions VALUES (?,?,?,?,?,?,?,?)', [(c['name'], c.get('since'), c.get('status'), 1 if c.get('basis') == 'reported' else 0, c.get('state', 'active'), c.get('basis'),
+                                                                          json.dumps(c.get('match') or [], ensure_ascii=False), json.dumps(c.get('metrics') or [])) for c in PC])
+    else:
+        con.executemany('INSERT INTO conditions VALUES (?,?,?,?,?,?,?,?)', [(c['name'], c.get('since'), c.get('status'), 1 if c.get('reported') else 0, 'active', 'reported' if c.get('reported') else 'documented', '[]', '[]') for c in C['conditions']])
+    T = C['tx']
+    for s in T['spans']: con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?)', (s['name'], s['grp'], 'span', s['a'], s.get('b'), int(bool(s.get('aOpen'))), int(bool(s.get('aApprox'))), int(bool(s.get('bApprox'))), s.get('src'), s.get('note')))
+    for s in T['points']: con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?)', (s['name'], s['grp'], 'point', s['d'], None, 0, 0, 0, s.get('src'), None))
+    for s in T.get('undated', []): con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?)', (s['name'], None, 'undated', None, None, 1, 0, 0, 'reported', s.get('note')))
+    EFFECT = {'+': 'better', '-': 'worse', '~': 'mixed', '?': 'unclear', '0': 'none'}
+    for i, row in enumerate(T.get('matrix', [])):
+        for area, (sign, note) in row['cells'].items():
+            con.execute('INSERT INTO treatment_effects VALUES (?,?,?,?,?,?)', (row['name'], i, area, T['cols'].index(area), EFFECT.get(sign, 'unclear'), note))
+    # what the person reports: symptoms by area, and plain lists (goals, tests wanted, ideas being explored, things discussed but not confirmed as taken, open unknowns)
+    for i, g in enumerate(T.get('symptoms', [])):
+        for j, item in enumerate(g.get('items', [])):
+            con.execute('INSERT INTO symptoms VALUES (?,?,?,?,?,?)', (g['area'], i, item, j, g.get('why'), g.get('note')))
+    for key, kind in (('goals', 'goal'), ('wanted', 'test_wanted'), ('hypotheses', 'idea'), ('discussed', 'discussed'), ('unknowns', 'unknown')):
+        con.executemany('INSERT INTO reported_lists VALUES (?,?,?)', [(kind, i, x) for i, x in enumerate(T.get(key, []))])
+    con.executemany('INSERT INTO followups VALUES (?,?,?,?,?,?,?,?)', [(f['level'], f['title'], f.get('found'), f.get('gap'), f.get('ask'), f.get('date'), f.get('file'), 1 if f.get('reported') else 0) for f in C['followup']])
+    con.executemany('INSERT INTO profile VALUES (?,?,?,?)', [tuple(r) for r in C['profile'].get('rows', [])])
+    con.executemany('INSERT INTO studies VALUES (?,?,?,?,?,?)', [(s.get('d'), s.get('type'), s.get('name'), s.get('result'), s.get('file'), s.get('state')) for s in C['studies']])
+    con.executemany('INSERT INTO serology VALUES (?,?,?,?)', [(s['name'], s['dates'], s['result'], s.get('state')) for s in C['serology']])
+    con.executemany('INSERT INTO catecholamines VALUES (?,?,?,?,?,?)', [(c['name'], c.get('apr'), c.get('aprRange'), c.get('sep'), c.get('sepRange'), 1 if c.get('high') else 0) for c in C['catechol']])
+    # documents with full extracted text (the list already leaves out ID, bank and payment files)
+    con.execute('CREATE TABLE documents (file TEXT PRIMARY KEY, kind TEXT, date TEXT, title TEXT, pages INTEGER, duplicates INTEGER, text TEXT, text_source TEXT)')
+    for d in json.load(open(os.path.join(PIPE, 'docs_list.json'), encoding='utf-8')):
+        txt = ''
+        for sub in ('txt', 'txt2'):
+            p = os.path.join(PIPE, sub, d['f'] + '.txt')
+            if os.path.exists(p): txt = open(p, errors='replace').read(); break
+        src = 'embedded text'
+        if len(re.sub(r'--- page \d+ ---|\s', '', txt)) < 40:   # scanned pages: use the page text recognised on this Mac
+            p = os.path.join(PIPE, 'ocr', d['f'] + '.txt')
+            if os.path.exists(p): txt = open(p, errors='replace').read(); src = 'recognised from page images'
+        if d['k'] == 'Invoice': txt = ''; src = 'withheld (amounts and tax IDs)'
+        elif d.get('w'): txt = ''; src = f"withheld ({d['w']})"   # insurer letters that are mostly amounts, and policy pages
+        con.execute('INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?,?)', (unicodedata.normalize('NFC', d['f']), d['k'], d.get('d'), d['t'], d.get('p'), d.get('dup'), txt, src))
+    # DICOM headers (pixels stay in the original files)
+    sys.path.insert(0, os.path.join(PIPE, 'img')); import dcmscan
+    con.execute('CREATE TABLE dicom_files (path TEXT PRIMARY KEY, study TEXT, series TEXT, series_number TEXT, instance INTEGER, date TEXT, modality TEXT, body_part TEXT, rows INTEGER, cols INTEGER, pixel_spacing TEXT, slice_thickness TEXT, frames TEXT, transfer_syntax TEXT)')
+    n = 0
+    # every scan folder: those named in the record's sources, and each one whose name fits its pattern (one per study downloaded from a results viewer)
+    pat = SRC.get('scan_folder_pattern') or {}
+    for top in SRC.get('scan_folders', []) + (sorted(d for d in os.listdir(HOME) if d.startswith(pat['starts']) and d.endswith(pat['ends'])) if pat else []):
+        for root, dirs, files in os.walk(os.path.join(HOME, top)):
+            dirs[:] = [x for x in dirs if not x.startswith('.')]   # never enter .meta (viewer link)
+            for f in files:
+                if f.startswith('.') or f.lower().endswith(('.json', '.txt', '.html', '.exe', '.dll', '.ini', '.xml', '.pdf', '.jpg', '.png', '.zip', '.msi')): continue
+                p = os.path.join(root, f)
+                try: r = dcmscan.parse(p)
+                except Exception: continue
+                if not r.get('mod') and not r.get('rows'): continue
+                try: inst = int(r.get('inst') or 0)
+                except ValueError: inst = None
+                con.execute('INSERT OR REPLACE INTO dicom_files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (os.path.relpath(p, HOME), r.get('study'), r.get('series'), r.get('snum'), inst, r.get('date'), r.get('mod'), r.get('body'), r.get('rows'), r.get('cols'), r.get('ps'), r.get('thick'), str(r.get('frames') or ''), r.get('ts'))); n += 1
+    log('dicom files', n)
+    con.execute('CREATE TABLE notes (file TEXT PRIMARY KEY, text TEXT)')
+    for f in SRC.get('notes', []):   # what the person wrote or said about their own history
+        p = os.path.join(HOME, f)
+        if os.path.exists(p): con.execute('INSERT INTO notes VALUES (?,?)', (f, open(p, encoding='utf-8').read()))
+    # ---- what came from the personal database on 12 Nov 2026 (record/readings/personal-database-2026-11-12.py): every item with what was done with it, and the
+    # small lists that have no other home. The events, treatments, documents, results and readings among them are already in the tables above.
+    I = C.get('imported') or {}; J = lambda x: json.dumps(x, ensure_ascii=False) if x not in (None, [], {}) else None
+    con.execute('CREATE TABLE import_items (id TEXT PRIMARY KEY, category TEXT, date TEXT, title TEXT, context TEXT, certainty TEXT, approved TEXT, status TEXT, placed TEXT, note TEXT, facts TEXT, other TEXT, files TEXT, source TEXT)')
+    con.executemany('INSERT INTO import_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [(x['id'], x['category'], x['date'], x['title'], x.get('context'), x.get('certainty'), x.get('approved'), x['status'], x['where'], x.get('note'),
+                    J(x.get('facts')), J(x.get('other')), J(x.get('files')), I.get('source')) for x in I.get('items', [])])
+    # a visit, booking, enquiry or lookup known from a calendar, an email, a message or a map search; status says how sure it is. Doctoralia's own list is in doctoralia_appointments
+    con.execute('CREATE TABLE appointments (date TEXT, time TEXT, start TEXT, who TEXT, kind TEXT, place TEXT, status TEXT, basis TEXT, import_id TEXT)')
+    con.executemany('INSERT INTO appointments VALUES (?,?,?,?,?,?,?,?,?)', [(x['date'], x.get('time'), f"{x['date']} {x['time']}:00" if x.get('time') else None, x['who'], x['kind'], x.get('place'), x['status'], x['basis'], x.get('item')) for x in I.get('appointments', [])])
+    # what was bought, from an invoice or an order email. A purchase is evidence of buying, not of taking; no amounts
+    con.execute('CREATE TABLE purchases (date TEXT, item TEXT, quantity TEXT, seller TEXT, basis TEXT, source_file TEXT, note TEXT, import_id TEXT)')
+    con.executemany('INSERT INTO purchases VALUES (?,?,?,?,?,?,?,?)', [(x['date'], x['item'], x.get('quantity'), x['seller'], x['basis'], x.get('file'), x.get('note'), x.get('import_id')) for x in I.get('purchases', [])])
+    # what the person wrote at the time (tweets, a message) and what they declared on a form; never a finding
+    con.execute('CREATE TABLE own_words (date TEXT, period TEXT, text TEXT, source TEXT, import_id TEXT)')
+    con.executemany('INSERT INTO own_words VALUES (?,?,?,?,?)', [(x['date'], x.get('when'), x['text'], x['source'], x.get('item')) for x in I.get('own_words', [])])
+    # where an imported item disagrees with the record: both are kept, and left_as says how
+    con.execute('CREATE TABLE record_conflicts (position INTEGER, topic TEXT, record TEXT, imported TEXT, left_as TEXT, import_id TEXT, settled TEXT)')   # settled: what has since decided it, when something has
+    con.executemany('INSERT INTO record_conflicts VALUES (?,?,?,?,?,?,?)', [(i, x['topic'], x['record'], x['imported'], x['left'], x.get('item'), x.get('settled')) for i, x in enumerate(I.get('conflicts', []))])
+    con.execute('CREATE TABLE record_corrections (topic TEXT, was TEXT, now TEXT, basis TEXT, import_id TEXT)')
+    con.executemany('INSERT INTO record_corrections VALUES (?,?,?,?,?)', [(x['topic'], x['was'], x['now'], x['basis'], x.get('item')) for x in I.get('corrected', [])])
+    con.execute('CREATE INDEX ix_labs ON labs(test_key, date)'); con.execute('CREATE INDEX ix_events ON events(date)')
+    log('record done', con.execute('SELECT count(*) FROM labs').fetchone()[0], 'lab values')
+
+# ---------------------------------------------------------------- what was kept from the WhatsApp chats
+def load_kept():
+    """The chats themselves are not stored: on 11 Nov 2026 they were read against the record one last time and removed. What stays is small and
+    was saved as files in pipeline/kept: the contacts of clinicians (name, role, phone), the dates of therapy sessions, the readings taken from
+    photos, and the description of the one image that did not come from a chat. Running this stage also drops the old chat tables."""
+    drop('shared_contacts', 'messages', 'voice_notes', 'therapy_payments', 'images', 'vital_signs', 'contacts', 'therapy_sessions')
+    kept = lambda name: json.load(open(os.path.join(PIPE, 'kept', name), encoding='utf-8'))
+    # card: the contact card as it was shared (its own label, organisation and title), as JSON; the other columns are the cleaned-up reading of it
+    con.execute('CREATE TABLE contacts (name TEXT, role TEXT, phones TEXT, emails TEXT, organization TEXT, title TEXT, links TEXT, care_team TEXT, shared_by TEXT, shared_on TEXT, basis TEXT, card TEXT)')
+    for x in kept('contacts.json'):
+        con.execute('INSERT INTO contacts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (x['name'], x.get('role'), '; '.join(x.get('phones') or []) or None, '; '.join(x.get('emails') or []) or None, x.get('organization'),
+                    x.get('title'), '; '.join(x.get('links') or []) or None, x.get('care_team'), x.get('shared_by'), x.get('shared_on'), x.get('basis'), json.dumps(x['card'], ensure_ascii=False) if x.get('card') else None))
+    con.execute('CREATE TABLE therapy_sessions (clinician TEXT, date TEXT)')
+    con.executemany('INSERT INTO therapy_sessions VALUES (?,?)', [(x['clinician'], x['date']) for x in kept('sessions.json')])
+    con.execute('CREATE TABLE images (file TEXT PRIMARY KEY, origin TEXT, sent TEXT, kind TEXT, title TEXT, fields TEXT, note TEXT, text TEXT)')
+    for r in kept('images.json'):
+        con.execute('INSERT INTO images VALUES (?,?,?,?,?,?,?,?)', (r['file'], r['origin'], r['sent'], r['kind'], r['title'], json.dumps(r['fields'], ensure_ascii=False), r.get('note'), r.get('text')))
+    con.execute('CREATE TABLE vital_signs (time TEXT, systolic REAL, diastolic REAL, pulse REAL, resp_rate REAL, temp_c REAL, weight_kg REAL, height_cm REAL, source TEXT, source_file TEXT, note TEXT)')
+    for v in kept('vitals.json'):
+        con.execute('INSERT INTO vital_signs VALUES (?,?,?,?,?,?,?,?,?,?,?)', (v['time'], v.get('systolic'), v.get('diastolic'), v.get('pulse'), v.get('resp_rate'), v.get('temp_c'), v.get('weight_kg'), v.get('height_cm'), v.get('source'), v.get('source_file'), v.get('note')))
+    log('kept', con.execute('SELECT count(*) FROM contacts').fetchone()[0], 'contacts,', con.execute('SELECT count(*) FROM therapy_sessions').fetchone()[0], 'session dates')
+
+# ---------------------------------------------------------------- data sets prepared in the personal database (12 Nov 2026)
+def load_imported():
+    """Loads the data files of the import folder whole, one table per file. Counts and times only: no search text beyond the few example
+    searches each worry episode carries, no content of any activity, and no amounts (listed prices are dropped and amounts quoted inside an
+    insurer's note are masked). The folder's four 'indirect' files (rides, food orders, bank notices, transfers) were not copied and are not loaded."""
+    import csv
+    drop('doctoralia_appointments', 'worry_daily', 'worry_monthly', 'worry_episodes', 'worry_themes', 'worry_illnesses', 'worry_medicine_searches', 'worry_medicines',
+         'online_moments', 'online_nights', 'online_monthly', 'online_hourly', 'online_vs_measured', 'insurance_claims', 'insurance_claim_lines')
+    P = lambda *a: os.path.join(IMPORTED, *a)
+    def table(name, path, types, rename=None, extra=''):
+        """One CSV into one table: types maps a column to INTEGER or REAL (the rest are TEXT); an empty cell is NULL."""
+        with open(path, encoding='utf-8', newline='') as f:
+            r = csv.reader(f); head = next(r); cols = [(rename or {}).get(h, h) for h in head]
+            con.execute(f'CREATE TABLE {name} (' + ', '.join(f'"{c}" {types.get(c, "TEXT")}' for c in cols) + extra + ')')
+            conv = [int if types.get(c) == 'INTEGER' else float if types.get(c) == 'REAL' else str for c in cols]
+            con.executemany(f'INSERT INTO {name} VALUES (' + ','.join('?' * (len(cols) + extra.count(',')))+ ')',
+                            ([None if v == '' else k(v) for k, v in zip(conv, row)] + [None] * extra.count(',') for row in r))
+    N_ = 'INTEGER'; R_ = 'REAL'
+    # ---- Doctoralia: every appointment, from the site and from its emails
+    D = json.load(open(P('doctoralia', 'doctoralia_appointments.json'), encoding='utf-8'))
+    con.execute('CREATE TABLE doctoralia_appointments (date TEXT, time TEXT, start TEXT, doctor TEXT, specialty TEXT, place TEXT, online INTEGER, service TEXT, status TEXT, basis TEXT, mail_status TEXT, site_list TEXT, emails INTEGER, in_record TEXT)')
+    for a in D['appointments']:
+        con.execute('INSERT INTO doctoralia_appointments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (a['date'], a.get('time'), f"{a['date']} {a['time']}:00" if a.get('time') else None, a['doctor'], a.get('specialty'), a.get('place'),
+                    1 if a.get('online') else 0, a.get('service'), a['status'], a.get('basis'), a.get('mail_status'), ', '.join(sorted({x.get('list') for x in a.get('site') or [] if x.get('list')})) or None,
+                    len(a.get('mail_ids') or []), '; '.join(a.get('health') or []) or None))
+    meta('doctoralia_limits', D.get('site_limits'))
+    # ---- health-worry measures from searches (counts; see the folder's mental-health/README.md)
+    table('worry_daily', P('mental-health', 'worry_daily.csv'), dict(all_searches=N_, health_searches=N_, naming_serious_illness=N_, health_searches_at_night=N_))
+    table('worry_monthly', P('mental-health', 'worry_monthly.csv'), dict(all_searches=N_, health_searches=N_, health_share=R_, naming_serious_illness=N_, health_searches_at_night=N_))
+    table('worry_episodes', P('mental-health', 'worry_episodes.csv'), dict(days=N_, health_searches=N_, peak_day_searches=N_), rename={'end': 'last', 'health_database_within_a_week': 'record_within_a_week'})
+    table('worry_themes', P('mental-health', 'themes_by_month.csv'), dict(searches=N_))
+    table('worry_illnesses', P('mental-health', 'illnesses_named_by_month.csv'), dict(searches=N_))
+    table('worry_medicine_searches', P('mental-health', 'medicine_searches_by_month.csv'), dict(searches=N_))
+    table('worry_medicines', P('mental-health', 'medicines.csv'), dict(searches=N_, months_with_searches=N_), rename={'health_database_treatment': 'record_treatment'})
+    # ---- online activity: when something was done on a device, never what (see sleep-activity/README.md)
+    con.execute('CREATE TABLE online_moments (time TEXT, day TEXT, time_utc INTEGER, source TEXT, product TEXT, kind TEXT, strength TEXT)')
+    with open(P('sleep-activity', 'moments.csv'), encoding='utf-8', newline='') as f:
+        r = csv.DictReader(f)
+        con.executemany('INSERT INTO online_moments VALUES (?,?,?,?,?,?,?)', ((x['local_time'], x['local_date'], int(dt.datetime.fromisoformat(x['ts_utc'].replace('Z', '+00:00')).timestamp()),
+                        x['source'], x['product'] or None, x['kind'] or None, x['strength']) for x in r))
+    con.execute('CREATE INDEX ix_online_day ON online_moments(day)')
+    table('online_nights', P('sleep-activity', 'nights.csv'), dict(quiet_minutes=N_, before=N_, after=N_, videos_inside=N_))
+    table('online_monthly', P('sleep-activity', 'monthly.csv'), dict(nights=N_, good_nights=N_, median_quiet_hours=R_, spread_last_active_hours=R_, share_last_after_2am=R_, share_quiet_under_6h=R_, events_per_day=R_))
+    table('online_hourly', P('sleep-activity', 'hourly.csv'), dict(hour=N_, strong=N_, weak=N_))
+    table('online_vs_measured', P('sleep-activity', 'measured.csv'), dict(asleep_minutes=N_, onset_minus_last_active=N_, first_active_minus_wake=N_))
+    # ---- what was claimed from the insurer: folios, what was sent, what was asked for, and each settlement line. No amounts
+    mask = lambda t: re.sub(r'\$ ?[\d,]+(?:\.\d+)?|(?<=copago de )[\d,]+(?:\.\d+)?', '[amount]', t) if t else t
+    CL = json.load(open(P('insurance', 'claims.json'), encoding='utf-8'))
+    con.execute('CREATE TABLE insurance_claims (folio TEXT PRIMARY KEY, kind TEXT, received TEXT, issued TEXT, diagnosis TEXT, condition_start TEXT, claim_number TEXT, hospital TEXT, procedure TEXT, treating_doctor TEXT, not_authorised TEXT, submissions TEXT, information_requests TEXT, lines INTEGER)')
+    for c in CL['claims']:
+        subs = [dict(submitted=x.get('submitted'), documents=[dict(filed_as=y.get('filed_as'), name=y.get('name')) for y in x.get('documents', [])]) for x in c.get('submissions', [])]
+        reqs = [dict(date=x.get('date'), reason=mask(x.get('reason'))) for x in c.get('information_requests', [])]
+        tx = lambda v: v if v is None or isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+        con.execute('INSERT INTO insurance_claims VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (c['folio'], c.get('kind'), c.get('received'), c.get('issued'), c.get('diagnosis'), c.get('condition_start_on_insurer_record'), c.get('claim_number'),
+                    c.get('hospital'), mask(tx(c.get('procedure') or c.get('authorised_for'))), tx(c.get('treating_doctor')), mask(tx(c.get('not_authorised'))), json.dumps(subs, ensure_ascii=False) if subs else None,
+                    json.dumps(reqs, ensure_ascii=False) if reqs else None, len(c.get('lines') or [])))
+    con.execute('CREATE TABLE insurance_claim_lines (folio TEXT, received TEXT, issued TEXT, diagnosis TEXT, invoice_ending TEXT, insurer_category TEXT, outcome TEXT, insurer_note TEXT, invoice_date TEXT, invoice_title TEXT, invoice_file TEXT)')
+    with open(P('insurance', 'claim_lines.csv'), encoding='utf-8', newline='') as f:
+        con.executemany('INSERT INTO insurance_claim_lines VALUES (?,?,?,?,?,?,?,?,?,?,?)', ((x['folio'], x['received'] or None, x['issued'] or None, x['diagnosis'] or None, x['invoice_ending'] or None, x['insurer_category'] or None, x['outcome'] or None,
+                        mask(x['insurer_note']) or None, x['health_invoice_date'] or None, x['health_invoice_title'] or None, x['health_invoice_file'] or None) for x in csv.DictReader(f)))
+    meta('imported_folder', IMPORTED)
+    log('imported', ', '.join(f"{t} {con.execute(f'SELECT count(*) FROM {t}').fetchone()[0]}" for t in ('doctoralia_appointments', 'worry_daily', 'worry_episodes', 'online_moments', 'online_nights', 'insurance_claims', 'insurance_claim_lines')))
+
+# ---------------------------------------------------------------- archive of originals
+def load_archive():
+    drop('archive_files', 'archives')
+    man = json.load(open(os.path.join(HOME, 'archive', 'manifest.json')))
+    con.execute('CREATE TABLE archives (collection TEXT PRIMARY KEY, what TEXT, archive TEXT, files INTEGER, bytes INTEGER, archive_bytes INTEGER, created TEXT, verified TEXT)')
+    con.execute('CREATE TABLE archive_files (collection TEXT, path TEXT, bytes INTEGER, sha256 TEXT, modified TEXT)')
+    for name, c in man['collections'].items():
+        con.execute('INSERT INTO archives VALUES (?,?,?,?,?,?,?,?)', (name, c['what'], c['archive'], c['files'], c['bytes'], c['archive_bytes'], c.get('created') or man['created'], man.get('verified')))
+        con.executemany('INSERT INTO archive_files VALUES (?,?,?,?,?)', [(name, e['path'], e['bytes'], e['sha256'], e['modified']) for e in c['entries']])
+    con.execute('CREATE INDEX ix_arch ON archive_files(path)')
+    log('archive', con.execute('SELECT count(*) FROM archive_files').fetchone()[0], 'files')
+
+# ---------------------------------------------------------------- facts read out of each document, every one checked against its source
+def load_docfacts():
+    import unicodedata
+    N = lambda s: unicodedata.normalize('NFC', s or '')
+    def squash(s): return re.sub(r'\s+', ' ', N(s).replace('­', '').replace(' ', ' ')).strip().lower()
+    drop('doc_purchases', 'doc_claims', 'doc_vitals', 'doc_recommendations', 'doc_procedures', 'doc_medications', 'doc_findings', 'doc_diagnoses', 'doc_timeline', 'doc_facts', 'doc_meta')
+    text = collections.defaultdict(str)          # every text we hold for a file: embedded, rendered, recognised
+    for sub in ('txt', 'txt2', 'ocr'):
+        for p in glob.glob(os.path.join(PIPE, sub, '*.txt')):
+            text[N(os.path.basename(p)[:-4])] += '\n' + open(p, errors='replace').read()
+    forms = collections.defaultdict(str)         # values typed into fillable PDF fields
+    cur = None
+    for line in open(os.path.join(PIPE, 'forms', 'fields.txt'), errors='replace'):
+        m = re.match(r'##### (.+?) fields=\d+', line)
+        if m: cur = N(m.group(1)); continue
+        if cur and '=' in line: forms[cur] += ' ' + line.split('=', 1)[1]
+    con.execute('CREATE TABLE doc_meta (file TEXT PRIMARY KEY, kind TEXT, date TEXT, issuer TEXT, author TEXT, title TEXT, claim TEXT, copy_of TEXT, recognised INTEGER, extract TEXT, facts INTEGER)')
+    con.execute('CREATE TABLE doc_facts (id INTEGER PRIMARY KEY, file TEXT, doc_kind TEXT, date TEXT, type TEXT, text TEXT, fields TEXT, raw TEXT, raw_in TEXT, verified INTEGER)')
+    nf = nv = 0
+    for ex in sorted(glob.glob(os.path.join(PIPE, 'extract', 'docs', '*.json'))):
+        for d in json.load(open(ex, encoding='utf-8')):
+            f = N(d['file']); names = [f] + [N(c) for c in d.get('copies', [])]
+            src = squash(' '.join(text[n] for n in names)); fsrc = squash(' '.join(forms[n] for n in names))
+            con.execute('INSERT OR REPLACE INTO doc_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)', (f, d['kind'], d.get('date'), d.get('issuer'), d.get('author'), d.get('title'), d.get('claim'), None, 1 if d.get('ocr') else 0, os.path.basename(ex), len(d['facts'])))
+            for c in d.get('copies', []):
+                con.execute('INSERT OR REPLACE INTO doc_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)', (N(c), d['kind'], d.get('date'), d.get('issuer'), d.get('author'), d.get('title'), d.get('claim'), f, 0, os.path.basename(ex), 0))
+            for x in d['facts']:
+                raw = x.get('raw') or ''; q = squash(raw)
+                where = 'document text' if q and q in src else 'form field' if q and q in fsrc else None
+                con.execute('INSERT INTO doc_facts (file,doc_kind,date,type,text,fields,raw,raw_in,verified) VALUES (?,?,?,?,?,?,?,?,?)',
+                            (f, d['kind'], x.get('date') or d.get('date'), x['type'], x['text'], json.dumps(x.get('fields') or {}, ensure_ascii=False), raw, where, 1 if where else 0))
+                nf += 1; nv += 1 if where else 0
+    # documents with no hand extract: say where their content lives instead
+    RC = {N(k): N(v) for k, v in json.load(open(os.path.join(PIPE, 'labs', 'report_copies.json')))['copies'].items()}
+    lab = set()
+    for sf, cp in con.execute('SELECT DISTINCT source_file, copies FROM results WHERE source_file IS NOT NULL'):
+        lab.add(N(sf)); lab.update(N(c) for c in json.loads(cp or '[]'))
+    for f, k, d, t in con.execute('SELECT file, kind, date, title FROM documents').fetchall():
+        if con.execute('SELECT 1 FROM doc_meta WHERE file=?', (N(f),)).fetchone(): continue
+        orig = RC.get(N(f))
+        con.execute('INSERT INTO doc_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)', (N(f), k, d, None, None, t, None, orig, 0, 'results table' if N(f) in lab or orig in lab else None, 0))
+    con.execute("CREATE VIEW doc_timeline AS SELECT date, kind, title, issuer, author, claim, facts, file FROM doc_meta WHERE copy_of IS NULL AND date IS NOT NULL ORDER BY date")
+    for v, t in [('doc_diagnoses', "'diagnosis','impression'"), ('doc_findings', "'finding','measurement'"), ('doc_medications', "'medication'"), ('doc_procedures', "'procedure'"),
+                 ('doc_recommendations', "'recommendation'"), ('doc_vitals', "'vital'"), ('doc_claims', "'claim'"), ('doc_purchases', "'purchase'")]:
+        con.execute(f"CREATE VIEW {v} AS SELECT f.date, f.type, f.text, f.fields, m.title AS document, m.issuer, m.author, f.verified, f.file FROM doc_facts f JOIN doc_meta m USING (file) WHERE f.type IN ({t}) ORDER BY f.date")
+    con.execute('CREATE INDEX ix_dfacts ON doc_facts(file, type)')
+    meta('doc_facts', nf); meta('doc_facts_verified', nv)
+    log('docfacts', nf, 'facts,', nv, 'verified;', con.execute('SELECT count(*) FROM doc_meta').fetchone()[0], 'documents described')
+
+# ---------------------------------------------------------------- data sources: one record per origin, derived from what was loaded
+def load_sources():
+    drop('source_parts', 'sources')
+    con.execute('CREATE TABLE sources (id TEXT PRIMARY KEY, kind TEXT, name TEXT, detail TEXT, first TEXT, last TEXT, items INTEGER, unit TEXT, archive TEXT, feeds TEXT)')
+    con.execute('CREATE TABLE source_parts (source_id TEXT, name TEXT, detail TEXT, first TEXT, last TEXT, items INTEGER, unit TEXT)')
+    has = lambda t: con.execute("SELECT 1 FROM sqlite_master WHERE name=?", (t,)).fetchone() is not None
+    one = lambda sql, *a: con.execute(sql, a).fetchone()
+    S = lambda *r: con.execute('INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?)', r)
+    P = lambda *r: con.execute('INSERT INTO source_parts VALUES (?,?,?,?,?,?,?)', r)
+    d10 = lambda x: (x or '')[:10] or None
+    if has('records'):
+        n, a, b = one('SELECT count(*), min(start), max(start) FROM records')
+        path = (one("SELECT value FROM _about WHERE key='apple_export'") or [''])[0]
+        m = re.search(r'(\d{4}-\d{2}-\d{2})', path or '')
+        S('apple-health', 'Device export', 'Apple Health', ('Exported ' + dt.date.fromisoformat(m.group(1)).strftime('%-d %b %Y')) if m else None, d10(a), d10(b), n, 'records', 'apple-health', 'apple:,sleep:')
+        fam = collections.defaultdict(lambda: [0, None, None, set()])
+        for dev, src, k, x, y in con.execute("SELECT device, source, count(*), min(start), max(start) FROM records GROUP BY device, source").fetchall():
+            if dev:
+                mm = re.match(r'^(Apple Watch|iPhone|iPad|AirPods(?: Pro| Max)?)\s*(.*)$', dev)
+                name, model = (mm.group(1), mm.group(2)) if mm else (dev, '')
+                if model: model = model.replace(name.split(' ')[-1], '').strip() or model
+                kind = 'device'
+            elif re.search(r"[’']s ", src or ''):
+                continue
+            else:
+                name, model, kind = ('Entered by hand' if src == 'Health' else src), '', 'app'
+            f = fam[(name, kind)]; f[0] += k; f[1] = min(f[1] or x, x); f[2] = max(f[2] or y, y)
+            if model: f[3].add(model)
+        for (name, kind), (k, x, y, models) in sorted(fam.items(), key=lambda kv: -kv[1][0]):
+            if k < 20: continue
+            P('apple-health', name, ('Device' if kind == 'device' else 'App') + (f" · models {', '.join(sorted(models))}" if models else ''), d10(x), d10(y), k, 'records')
+    if has('records') and has('records_earlier'):
+        k, x, y = one('SELECT count(*), min(start), max(start) FROM records_earlier')
+        if k: P('apple-health', 'Readings only an earlier export has', None, d10(x), d10(y), k, 'records')
+    if has('fit_samples'):
+        n, a, b = one("SELECT count(*), min(start), max(start) FROM fit_samples WHERE stream='raw'")
+        if n:
+            S('google-fit', 'Device export', 'Google Fit', 'Readings as each app or device recorded them', d10(a), d10(b), n, 'readings', 'google-fit', 'fit:')
+            for origin, k, x, y in con.execute("SELECT origin, count(*), min(start), max(start) FROM fit_samples WHERE stream='raw' GROUP BY origin ORDER BY 2 DESC").fetchall():
+                if k >= 20: P('google-fit', FIT_APPS.get(origin, origin or 'Unnamed app'), 'App', d10(x), d10(y), k, 'readings')
+            k, x, y = one('SELECT count(*), min(start), max(start) FROM fit_sessions')
+            if k: P('google-fit', 'Workouts and sleep sessions', None, d10(x), d10(y), k, 'sessions')
+            k, x, y = one('SELECT count(*), min(time), max(time) FROM fit_track_points')
+            if k: P('google-fit', 'Activity tracks', None, d10(x), d10(y), k, 'points')
+            k, x, y = one("SELECT count(*), min(time), max(time) FROM fit_location") if has('fit_location') else (0, None, None)
+            if k: P('google-fit', 'Location readings', None, d10(x), d10(y), k, 'readings')
+    if has('cpap_sessions'):
+        n, a, b = one('SELECT count(DISTINCT night), min(night), max(night) FROM cpap_sessions')
+        ident = one("SELECT text FROM cpap_files WHERE kind='identification'") if has('cpap_files') else None
+        model = (re.search(r'#PNA\s+(\S+)', ident[0] or '').group(1).replace('_', ' ') if ident and ident[0] and re.search(r'#PNA\s+(\S+)', ident[0]) else 'CPAP')
+        S('cpap', 'Device memory card', f'ResMed {model}' if model != 'CPAP' else 'CPAP machine', None, a, b, n, 'nights', 'cpap-card', 'cpap:')
+        ev = one('SELECT count(*) FROM cpap_events')[0] if has('cpap_events') else 0
+        ss = one("SELECT count(*) FROM cpap_sessions")[0]
+        P('cpap', 'Mask sessions', None, a, b, ss, 'sessions')
+        if ev: P('cpap', 'Breathing events', None, a, b, ev, 'events')
+        if has('cpap_str'):
+            k, x, y = one('SELECT count(DISTINCT date), min(date), max(date) FROM cpap_str')
+            if k: P('cpap', 'Daily summaries', None, x, y, k, 'days')
+    if has('doc_meta'):
+        groups = [('lab-reports', 'Lab reports', lambda k: 'lab' in k, 'lab:'),
+                  ('medical-documents', 'Medical documents', lambda k: not re.search(r'lab|invoice|insur|quote', k), ''),
+                  ('insurance-billing', 'Insurance and invoices', lambda k: re.search(r'invoice|insur|quote', k), '')]
+        rows = [((k or "").lower(), d) for k, d in con.execute("SELECT kind, date FROM doc_meta WHERE copy_of IS NULL").fetchall()]
+        for gid, gname, test, feeds in groups:
+            sel = [(k, d) for k, d in rows if test((k or '').lower())]
+            if not sel: continue
+            ds = sorted(d for _, d in sel if d)
+            detail = None
+            if gid == 'lab-reports' and has('results'):
+                nres = one("SELECT count(*) FROM results WHERE source='document'")[0]
+                detail = f'{nres} results read from them'
+            S(gid, 'Documents', gname, detail, ds[0] if ds else None, ds[-1] if ds else None, len(sel), 'documents', 'documents', feeds)
+            kinds = collections.Counter(k for k, _ in sel)
+            if len(kinds) > 1:
+                for k, c in kinds.most_common():
+                    kd = sorted(d for kk, d in sel if kk == k and d)
+                    P(gid, k[0].upper() + k[1:], None, kd[0] if kd else None, kd[-1] if kd else None, c, 'documents')
+    if has('results'):
+        n, a, b = one("SELECT count(*), min(date), max(date) FROM results WHERE source='email'")
+        if n: S('email', 'Email', 'Results by email', None, a, b, n, 'results', None, '')
+    if has('dicom_files'):
+        titles = {r[0]: r[1] for r in con.execute('SELECT date, title FROM imaging_studies')} if has('imaging_studies') else {}
+        # one source per study and day: the same kind of study on another day is another source
+        reports = {}
+        if has('doc_meta'):
+            for d, t in con.execute("SELECT date, title FROM doc_meta WHERE kind='imaging report' AND copy_of IS NULL AND date IS NOT NULL AND title IS NOT NULL"): reports.setdefault(d, set()).add(t)
+        held = {r[0]: r[1] for r in con.execute('SELECT path, collection FROM archive_files')} if has('archive_files') else {}
+        for study, a, n, nser, sample in con.execute("SELECT coalesce(study,''), date, count(*), count(DISTINCT coalesce(series_number, series)), min(path) FROM dicom_files GROUP BY upper(coalesce(study,'')), date ORDER BY date").fetchall():   # one study can spell its own name in two ways
+            iso = f'{a[:4]}-{a[4:6]}-{a[6:8]}' if a and len(a) == 8 else None
+            only = next(iter(reports[iso])) if len(reports.get(iso, ())) == 1 else None   # the report written that day names the study, when there is exactly one
+            name = titles.get(iso) or only or study.title() or 'Scan study'
+            sid = 'scan:' + (iso or study)
+            while one('SELECT 1 FROM sources WHERE id=?', sid): sid += '+'   # two different studies on one day each keep their own row
+            S(sid, 'Scan (DICOM)', name, f'{nser} series', iso, iso, n, 'images', held.get(sample, 'imaging'), '')
+    arch = 'personal-database-import'
+    if has('doctoralia_appointments'):
+        n, a, b = one('SELECT count(*), min(date), max(date) FROM doctoralia_appointments')
+        S('doctoralia', 'Booking site', 'Doctoralia appointments', 'The site\'s own list and the emails it sent', a, b, n, 'appointments', arch, '')
+        for st, k, x, y in con.execute('SELECT status, count(*), min(date), max(date) FROM doctoralia_appointments GROUP BY status ORDER BY 2 DESC').fetchall(): P('doctoralia', st[0].upper() + st[1:], None, x, y, k, 'appointments')
+    if has('appointments'):
+        n, a, b = one('SELECT count(*), min(date), max(date) FROM appointments')
+        if n:
+            S('appointments', 'Calendar, email and maps', 'Other appointments and contacts', 'Each with how sure it is', a, b, n, 'entries', None, '')
+            for st, k, x, y in con.execute('SELECT status, count(*), min(date), max(date) FROM appointments GROUP BY status ORDER BY 2 DESC').fetchall(): P('appointments', st[0].upper() + st[1:], None, x, y, k, 'entries')
+    if has('worry_daily'):
+        n, a, b = one('SELECT count(*), min(date), max(date) FROM worry_daily')
+        S('searches', 'Search history (counts only)', 'Health searches', 'A measure of worry, not of symptoms', a, b, n, 'days', arch, '')
+        k, x, y = one('SELECT count(*), min(start), max(last) FROM worry_episodes'); P('searches', 'Runs of heavy health searching', None, x, y, k, 'episodes')
+        k = one('SELECT count(*) FROM worry_medicines')[0]; P('searches', 'Medicines searched for', None, None, None, k, 'medicines')
+    if has('online_moments'):
+        n, a, b = one('SELECT count(*), min(day), max(day) FROM online_moments')
+        S('online-activity', 'Device activity (times only)', 'Online activity times', 'Bounds on when you were awake, not a measurement of sleep', a, b, n, 'moments', arch, '')
+        for src, k, x, y in con.execute('SELECT source, count(*), min(day), max(day) FROM online_moments GROUP BY source ORDER BY 2 DESC').fetchall(): P('online-activity', {'google': 'Google', 'x': 'X (Twitter)', 'mail': 'Mail sent'}.get(src, src), None, x, y, k, 'moments')
+        k, x, y = one('SELECT count(*), min(night), max(night) FROM online_nights'); P('online-activity', 'Nights worked out from them', None, x, y, k, 'nights')
+    if has('insurance_claims'):
+        n, a, b = one('SELECT count(*), min(coalesce(received, issued)), max(coalesce(issued, received)) FROM insurance_claims')
+        S('insurance-claims', 'Insurer letters', 'Insurance claims', 'What was claimed and how each line was settled; no amounts', a, b, n, 'claim folios', arch, '')
+        k = one('SELECT count(*) FROM insurance_claim_lines')[0]; P('insurance-claims', 'Settlement lines', None, a, b, k, 'lines')
+    if has('own_words'):
+        n, a, b = one('SELECT count(*), min(date), max(date) FROM own_words')
+        if n:
+            S('own-words', 'Your own words', 'Tweets, messages and a form', None, a, b, n, 'entries', None, '')
+            for src, k, x, y in con.execute('SELECT source, count(*), min(date), max(date) FROM own_words GROUP BY source ORDER BY 2 DESC').fetchall(): P('own-words', src[0].upper() + src[1:], None, x, y, k, 'entries')
+    if has('purchases'):
+        n, a, b = one('SELECT count(*), min(date), max(date) FROM purchases')
+        if n: S('purchases', 'Invoices and order emails', 'Medicine and equipment purchases', 'What was bought; no amounts', a, b, n, 'lines', None, '')
+    if has('notes'):
+        k = one('SELECT count(*) FROM notes')[0]
+        if k:
+            S('notes', 'Your notes', 'Your notes', None, None, None, k, 'files', None, '')
+            for (f,) in con.execute('SELECT file FROM notes ORDER BY file').fetchall(): P('notes', f.split('/')[-1], None, None, None, None, None)
+    log('sources', con.execute('SELECT count(*) FROM sources').fetchone()[0], 'sources')
+
+# ---------------------------------------------------------------- full-text search across everything written
+def load_fts():
+    drop('search')
+    con.execute("CREATE VIRTUAL TABLE search USING fts5(source, ref, date, title, body, tokenize='unicode61 remove_diacritics 2')")
+    con.execute("INSERT INTO search SELECT 'document', file, date, title, text FROM documents")
+    con.execute("INSERT INTO search SELECT 'note', file, NULL, file, text FROM notes")
+    con.execute("INSERT INTO search SELECT 'image', file, sent, title, coalesce(title,'')||' '||coalesce(fields,'')||' '||coalesce(note,'')||' '||coalesce(text,'') FROM images")
+    con.execute("INSERT INTO search SELECT 'result', coalesce(source_file, source_note), date, test, coalesce(panel,'')||' '||coalesce(test_es,'')||' '||coalesce(value_text,'')||' '||coalesce(value_num,'')||' '||coalesce(unit,'') FROM results")
+    con.execute("INSERT INTO search SELECT 'event', category, date, title, coalesce(text,'') FROM events")
+    con.execute("INSERT INTO search SELECT 'document fact', f.file, f.date, m.title, f.type||': '||f.text||' '||coalesce(f.fields,'') FROM doc_facts f JOIN doc_meta m USING (file)")
+    con.execute("INSERT INTO search SELECT 'follow-up', level, date, title, coalesce(found,'')||' '||coalesce(gap,'')||' '||coalesce(ask,'') FROM followups")
+    has = lambda t: con.execute("SELECT 1 FROM sqlite_master WHERE name=?", (t,)).fetchone() is not None
+    if has('own_words'): con.execute("INSERT INTO search SELECT 'your words', source, date, period, text FROM own_words")
+    if has('appointments'): con.execute("INSERT INTO search SELECT 'appointment', status, date, who, coalesce(kind,'')||' '||coalesce(place,'')||' '||coalesce(basis,'') FROM appointments")
+    if has('doctoralia_appointments'): con.execute("INSERT INTO search SELECT 'appointment', status, date, doctor, coalesce(specialty,'')||' '||coalesce(service,'')||' '||coalesce(place,'') FROM doctoralia_appointments")
+    if has('purchases'): con.execute("INSERT INTO search SELECT 'purchase', seller, date, item, coalesce(quantity,'')||' '||coalesce(note,'') FROM purchases")
+    if has('import_items'): con.execute("INSERT INTO search SELECT 'imported item', id, date, title, coalesce(context,'')||' '||coalesce(facts,'')||' '||coalesce(other,'') FROM import_items")
+    if has('record_conflicts'): con.execute("INSERT INTO search SELECT 'conflict', import_id, NULL, topic, record||' '||imported||' '||left_as FROM record_conflicts")
+    log('search rows', con.execute('SELECT count(*) FROM search').fetchone()[0])
+
+# ---------------------------------------------------------------- Google Fit (the Fit folder of a Google Takeout)
+FIT_APPS = {'com.xiaomi.hm.health': 'Zepp Life (Xiaomi band)', 'com.sec.android.app.shealth': 'Samsung Health', 'com.huawei.health': 'Huawei Health',
+            'com.google.android.apps.fitness': 'Google Fit app', 'com.google.android.gms': 'Phone sensors and Google Fit', 'com.google.android.fit': 'Google Fit',
+            'menloseweight.loseweightappformen.weightlossformen': 'Home workout app'}
+
+def load_fit():
+    """Google Fit, as exported, with nothing left out: sessions, the track and laps of each activity, every reading (location included),
+    and Google's own daily and 15-minute summaries with all their columns.
+    Fit keeps each app's original readings (stream 'raw') and its own merged or computed copies (stream 'derived'), so the same reading
+    can appear under several sources: never add up rows across sources, pick one source per measure (DATABASE.md says which). fit_sources names every data source, and from_source_id says which source a merged
+    reading was copied from. Times are kept three ways: local clock time, Unix seconds (_utc) and the exact nanoseconds Fit stored (_ns)."""
+    import zipfile, csv, io
+    from zoneinfo import ZoneInfo
+    drop('fit_heart_rate', 'fit_sleep_segments', 'fit_location', 'fit_sessions', 'fit_track_laps', 'fit_track_points', 'fit_samples', 'fit_sources', 'fit_daily', 'fit_intervals')
+    con.executescript('''
+    CREATE TABLE fit_sessions (id INTEGER PRIMARY KEY, activity TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER, minutes REAL,
+      steps REAL, distance_m REAL, calories REAL, heart_points REAL, app TEXT, file TEXT, raw TEXT, start_ns INTEGER, end_ns INTEGER);
+    CREATE TABLE fit_track_laps (id INTEGER PRIMARY KEY, session_id INTEGER, file TEXT, activity TEXT, activity_id TEXT, start TEXT, tz TEXT, start_utc INTEGER, start_ns INTEGER,
+      total_s REAL, distance_m REAL, calories REAL, avg_hr REAL, max_hr REAL, intensity TEXT, trigger TEXT, points INTEGER);
+    CREATE TABLE fit_track_points (session_id INTEGER, time TEXT, time_utc INTEGER, lat REAL, lon REAL, ele REAL, distance_m REAL, heart_rate REAL, activity TEXT, file TEXT,
+      lap_id INTEGER, time_ns INTEGER, more TEXT);
+    CREATE TABLE fit_sources (id INTEGER PRIMARY KEY, name TEXT UNIQUE, stream TEXT, data_type TEXT, origin TEXT, detail TEXT, files INTEGER, readings INTEGER);
+    CREATE TABLE fit_samples (data_type TEXT, stream TEXT, origin TEXT, source_id INTEGER, from_source_id INTEGER, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER,
+      v1 REAL, v2 REAL, v3 REAL, v4 REAL, text TEXT, start_ns INTEGER, end_ns INTEGER, modified_ms INTEGER, raw_ns INTEGER);
+    CREATE TABLE fit_daily (day TEXT, metric TEXT, value REAL, PRIMARY KEY (day, metric));
+    CREATE TABLE fit_intervals (start TEXT, end TEXT, tz TEXT, start_utc INTEGER, metric TEXT, value REAL, end_utc INTEGER);
+    ''')
+    zone, U = ZoneInfo(HOME_TZ), dt.timezone.utc
+    def loc(sec):
+        if sec is None: return None, None
+        d = dt.datetime.fromtimestamp(sec, zone); return d.strftime('%Y-%m-%d %H:%M:%S'), d.strftime('%z')
+    def unix(s):
+        if not s: return None
+        try: d = dt.datetime.fromisoformat(re.sub(r'\.\d+', '', str(s).strip()).replace('Z', '+00:00'))
+        except ValueError: return None
+        return int((d if d.tzinfo else d.replace(tzinfo=U)).timestamp())
+    def nanos(s):   # an ISO time with any fraction of a second, as exact nanoseconds since 1970 UTC
+        sec = unix(s)
+        if sec is None: return None
+        frac = re.search(r'T\d{2}:\d{2}:\d{2}\.(\d+)', str(s))
+        return sec * 10**9 + (int(frac.group(1)[:9].ljust(9, '0')) if frac else 0)
+    def num(v):
+        try: return float(v)
+        except (TypeError, ValueError): return None
+    z = zipfile.ZipFile(FIT_ZIP)
+    names = sorted(i.filename for i in z.infolist() if not i.is_dir())
+    under = lambda folder, ext: [n for n in names if f'/Fit/{folder}/' in n and n.endswith(ext)]
+    table = lambda n: list(csv.DictReader(io.StringIO(z.read(n).decode('utf-8-sig'))))
+
+    # Google's own summaries: one file of daily totals, and one file per day in 15-minute blocks. Every column is kept.
+    for n in under('Daily activity metrics', '.csv'):
+        day = os.path.basename(n)[:-4]
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+            for r in table(n):
+                d = r.pop('Date', None)
+                if d: con.executemany('INSERT OR REPLACE INTO fit_daily VALUES (?,?,?)', [(d, k, num(v)) for k, v in r.items() if num(v) is not None])
+            continue
+        rows = []
+        for r in table(n):
+            a, b = unix(f"{day}T{r.pop('Start time', '')}"), unix(f"{day}T{r.pop('End time', '')}")
+            if a is None: continue
+            if b is not None and b <= a: b += 86400   # the last block of a day ends at midnight
+            (sa, tz), (sb, _) = loc(a), loc(b)
+            rows += [(sa, sb, tz, a, k, num(v), b) for k, v in r.items() if num(v) is not None]
+        con.executemany('INSERT INTO fit_intervals VALUES (?,?,?,?,?,?,?)', rows)
+    log('fit summaries', con.execute('SELECT count(*) FROM fit_daily').fetchone()[0], 'daily values,', con.execute('SELECT count(*) FROM fit_intervals').fetchone()[0], 'block values')
+
+    # sessions: workouts and sleep, as Fit lists them; raw holds the whole entry
+    stamp = re.compile(r'(\d{4}-\d{2}-\d{2}T\d{2}_\d{2}_\d{2}(?:\.\d+)?[+-]\d{2}_\d{2})')
+    by_stamp = {}
+    for n in under('All Sessions', '.json'):
+        d = json.loads(z.read(n))
+        agg = {a.get('metricName'): a.get('floatValue', a.get('intValue')) for a in d.get('aggregate') or []}
+        a, b = unix(d.get('startTime')), unix(d.get('endTime')); (sa, tz), (sb, _) = loc(a), loc(b)
+        app = (d.get('application') or {}).get('packageName') if isinstance(d.get('application'), dict) else None
+        cur = con.execute('INSERT INTO fit_sessions (activity,start,end,tz,start_utc,end_utc,minutes,steps,distance_m,calories,heart_points,app,file,raw,start_ns,end_ns) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (d.get('fitnessActivity'), sa, sb, tz, a, b, round((b - a) / 60, 2) if a is not None and b is not None else None, agg.get('com.google.step_count.delta'), agg.get('com.google.distance.delta'),
+             agg.get('com.google.calories.expended'), agg.get('com.google.heart_minutes.summary'), app, os.path.basename(n), json.dumps(d, ensure_ascii=False), nanos(d.get('startTime')), nanos(d.get('endTime'))))
+        m = stamp.match(os.path.basename(n))
+        if m: by_stamp[m.group(1)] = cur.lastrowid
+    log('fit sessions', len(by_stamp))
+
+    # the recorded track of each activity (TCX). A file can hold several activities, each with laps; a lap has its own totals and its points:
+    # time, position, altitude, distance and heart rate.
+    field = lambda block, tag: (re.search(r'<%s>\s*([^<]+?)\s*</%s>' % (tag, tag), block) or [None, None])[1]
+    inner = lambda block, tag: (re.search(r'<%s>\s*<Value>([^<]+)</Value>' % tag, block) or [None, None])[1]
+    every = lambda block, tag: re.findall(r'<%s>\s*([^<]+?)\s*</%s>' % (tag, tag), block)
+    k = laps = 0; authors = set()
+    for n in under('Activities', '.tcx'):
+        doc = z.read(n).decode('utf-8', 'replace'); base = os.path.basename(n)
+        m = stamp.match(base); sid = by_stamp.get(m.group(1)) if m else None
+        au = re.search(r'<Author.*?</Author>', doc, re.S)
+        if au: authors.add(re.sub(r'\s+', ' ', au.group(0)))
+        for act in doc.split('<Activity ')[1:]:
+            act = act.split('</Activity>')[0]
+            sport = (re.match(r'Sport="([^"]*)"', act) or [None, None])[1]; act_id = field(act.split('<Lap', 1)[0], 'Id')
+            for lap in act.split('<Lap ')[1:]:
+                lap = lap.split('</Lap>')[0]
+                st = nanos((re.match(r'StartTime="([^"]*)"', lap) or [None, None])[1]); ssec = st // 10**9 if st is not None else None
+                own = re.sub(r'<Track>.*?</Track>', '', lap, flags=re.S)   # the lap's own totals, without its points
+                blocks = [b.split('</Trackpoint>')[0] for b in lap.split('<Trackpoint>')[1:]]
+                cur = con.execute('INSERT INTO fit_track_laps (session_id,file,activity,activity_id,start,tz,start_utc,start_ns,total_s,distance_m,calories,avg_hr,max_hr,intensity,trigger,points) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (sid, base, sport, act_id, loc(ssec)[0], loc(ssec)[1], ssec, st, num(field(own, 'TotalTimeSeconds')), num(field(own, 'DistanceMeters')), num(field(own, 'Calories')),
+                     num(inner(own, 'AverageHeartRateBpm')), num(inner(own, 'MaximumHeartRateBpm')), field(own, 'Intensity'), field(own, 'TriggerMethod'), len(blocks)))
+                laps += 1; rows = []
+                for block in blocks:
+                    ns = nanos(field(block, 'Time'))
+                    if ns is None: raise SystemExit(f'fit: a track point without a time in {base}')
+                    when = ns // 10**9
+                    # a few points hold a second position, altitude or heart rate; the columns take the first and `more` keeps the rest
+                    more = {name: [num(x) for x in vals[1:]] for name, vals in (('lat', every(block, 'LatitudeDegrees')), ('lon', every(block, 'LongitudeDegrees')), ('ele', every(block, 'AltitudeMeters')),
+                            ('distance_m', every(block, 'DistanceMeters')), ('heart_rate', re.findall(r'<HeartRateBpm>\s*<Value>([^<]+)</Value>', block)), ('time', every(block, 'Time'))) if len(vals) > 1}
+                    rows.append((sid, loc(when)[0], when, num(field(block, 'LatitudeDegrees')), num(field(block, 'LongitudeDegrees')), num(field(block, 'AltitudeMeters')),
+                                 num(field(block, 'DistanceMeters')), num(inner(block, 'HeartRateBpm')), sport, base, cur.lastrowid, ns, json.dumps(more) if more else None))
+                con.executemany('INSERT INTO fit_track_points VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', rows); k += len(rows)
+    con.commit(); log('fit track points', k, 'in', laps, 'laps')
+    meta('fit_track_author', ' | '.join(sorted(authors)))   # the software named in every track file
+
+    # every reading, by data type and by the app or device it came from
+    sources = {}
+    def source(name):
+        if not name: return None
+        if name not in sources:
+            p = name.split(':')
+            sources[name] = con.execute('INSERT INTO fit_sources (name,stream,data_type,origin,detail,files,readings) VALUES (?,?,?,?,?,0,0)',
+                (name, p[0], p[1].replace('com.google.', '', 1) if len(p) > 1 else None, p[2] if len(p) > 2 else None, ':'.join(p[3:]) or None)).lastrowid
+        return sources[name]
+    KNOWN = {'fitValue', 'originDataSourceId', 'endTimeNanos', 'dataTypeName', 'startTimeNanos', 'modifiedTimeMillis', 'rawTimestampNanos'}
+    k = odd = 0
+    for n in under('All Data', '.json'):
+        d = json.loads(z.read(n)); src = d.get('Data Source') or ''; parts = src.split(':'); sid = source(src)
+        con.execute('UPDATE fit_sources SET files = files + 1 WHERE id=?', (sid,))
+        stream, origin = parts[0] if parts else None, parts[2] if len(parts) > 2 else None
+        rows = []
+        for p in d.get('Data Points') or []:
+            if not p.get('startTimeNanos'): raise SystemExit(f'fit: a reading without a start time in {os.path.basename(n)}')
+            vals, plain = [], not (set(p) - KNOWN)
+            for fv in p.get('fitValue') or []:
+                v = fv.get('value') or {}
+                if set(fv) - {'value'} or len(v) != 1 or not (set(v) <= {'fpVal', 'intVal'}): plain = False
+                vals.append(num(v.get('fpVal', v.get('intVal'))))
+            if len(vals) > 4: plain = False
+            if not plain: odd += 1   # anything the columns cannot hold is kept whole, as exported
+            vals += [None] * 4
+            a_ns = int(p['startTimeNanos']); b_ns = int(p['endTimeNanos']) if p.get('endTimeNanos') else None
+            a, b = a_ns // 10**9, b_ns // 10**9 if b_ns is not None else None
+            (sa, tz), (sb, _) = loc(a), loc(b)
+            rows.append(((p.get('dataTypeName') or '').replace('com.google.', '', 1), stream, origin, sid, source(p.get('originDataSourceId')), sa, sb, tz, a, b,
+                         vals[0], vals[1], vals[2], vals[3], None if plain else json.dumps(p, ensure_ascii=False), a_ns, b_ns,
+                         int(p['modifiedTimeMillis']) if p.get('modifiedTimeMillis') not in (None, '') else None, int(p['rawTimestampNanos']) if p.get('rawTimestampNanos') not in (None, '') else None))
+        con.executemany('INSERT INTO fit_samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows); k += len(rows)
+        del d, rows; con.commit()
+    con.executemany('UPDATE fit_sources SET readings=? WHERE id=?', [(c, i) for i, c in con.execute('SELECT source_id, count(*) FROM fit_samples GROUP BY source_id').fetchall()])
+    log('fit readings', k, 'from', len(sources), 'sources;', odd, 'kept whole in text')
+    con.executescript('''
+    CREATE INDEX ix_fit_samples ON fit_samples(data_type, start);
+    CREATE INDEX ix_fit_track ON fit_track_points(session_id, time);
+    CREATE INDEX ix_fit_sessions ON fit_sessions(start);
+    CREATE INDEX ix_fit_intervals ON fit_intervals(metric, start);
+    CREATE VIEW fit_heart_rate AS SELECT start, tz, start_utc, v1 AS bpm, origin, start_ns FROM fit_samples WHERE data_type='heart_rate.bpm' AND stream='raw';
+    CREATE VIEW fit_sleep_segments AS SELECT start, end, tz, start_utc, end_utc, (end_utc - start_utc) / 60.0 AS minutes,
+        CASE CAST(v1 AS INTEGER) WHEN 1 THEN 'Awake' WHEN 2 THEN 'Asleep' WHEN 3 THEN 'Out of bed' WHEN 4 THEN 'Light' WHEN 5 THEN 'Deep' WHEN 6 THEN 'REM' END AS stage, origin
+      FROM fit_samples WHERE data_type='sleep.segment' AND stream='raw';
+    CREATE VIEW fit_location AS SELECT min(start) AS time, tz, start_utc, start_ns, v1 AS lat, v2 AS lon, v3 AS accuracy_m, v4 AS ele
+      FROM fit_samples WHERE data_type='location.sample' GROUP BY start_ns, v1, v2, v3, v4;
+    ''')
+    meta('fit_export', FIT_ZIP)
+
+# ---------------------------------------------------------------- universal time
+VIEW_BLOOD_PRESSURE = '''CREATE VIEW blood_pressure AS
+      SELECT c.id, c.start, max(CASE WHEN r.type='BloodPressureSystolic' THEN r.value END) AS systolic,
+             max(CASE WHEN r.type='BloodPressureDiastolic' THEN r.value END) AS diastolic, c.source, c.start_utc
+      FROM correlations c JOIN records r ON r.corr_id=c.id WHERE c.type='BloodPressure' GROUP BY c.id'''
+VIEW_SLEEP_STAGES = '''CREATE VIEW sleep_stages AS
+      SELECT id, source, replace(value_text,'SleepAnalysis','') AS stage, start, end, (end_utc-start_utc)/60.0 AS minutes, start_utc, end_utc FROM records WHERE type='SleepAnalysis' '''
+
+def load_times():
+    """Universal time for every table that has a time of day: a *_utc column in Unix seconds (seconds since 1970-01-01 UTC) beside the local clock time.
+    Where the source states the instant (Apple gives the offset, Google Fit and GPS routes store UTC) the value is exact. Where the source only has a
+    clock time (the CPAP machine, photos) it is taken to be the home time zone; time_basis says which is which, table by table.
+    Tables that only have a date (labs, documents, events, treatments) have no time of day to convert and stay as dates.
+    Runs after every build and only fills what is empty, so it is safe to run again."""
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo(HOME_TZ)
+    def home(s):   # a local clock time in the home zone
+        try: return int(dt.datetime.fromisoformat(str(s).strip().replace(' ', 'T')[:19]).replace(tzinfo=zone).timestamp()) if s and len(str(s)) >= 16 else None
+        except ValueError: return None
+    def offset(tz):   # '-0600' -> seconds east of UTC
+        m = re.match(r'([+-])(\d{2}):?(\d{2})$', (tz or '').strip())
+        return (1 if m.group(1) == '+' else -1) * (int(m.group(2)) * 3600 + int(m.group(3)) * 60) if m else None
+    def stated(s, tz=None):   # a local clock time with its offset, either in the text itself or beside it
+        s = str(s or '').strip(); m = re.match(r'(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})\s*([+-]\d{2}:?\d{2})?$', s)
+        off = offset(m.group(2) or tz) if m else None
+        return int(dt.datetime.fromisoformat(m.group(1).replace(' ', 'T')).replace(tzinfo=dt.timezone.utc).timestamp()) - off if off is not None else None
+    def clock(s):   # '1:31:07.66 p.m.' -> seconds since midnight
+        m = re.match(r'(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)\s*([ap])', str(s or '').replace(' ', ' ').replace('\xa0', ' '))
+        return (int(m.group(1)) % 12 + (12 if m.group(4) == 'p' else 0)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
+    con.create_function('home_utc', 1, home, deterministic=True); con.create_function('stated_utc', 2, stated, deterministic=True)
+    con.create_function('clock_s', 1, clock, deterministic=True); con.create_function('tz_offset', 1, offset, deterministic=True)
+    is_table = lambda t: con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone() is not None
+    cols = lambda t: [r[1] for r in con.execute(f'PRAGMA table_info("{t}")')]
+    basis = []
+    def fill(t, col, expr, how, note, typ='INTEGER'):
+        if not is_table(t) or col not in cols(t): return
+        u = col + '_utc'
+        if u not in cols(t): con.execute(f'ALTER TABLE "{t}" ADD COLUMN "{u}" {typ}')
+        con.execute(f'UPDATE "{t}" SET "{u}" = {expr} WHERE "{u}" IS NULL AND "{col}" IS NOT NULL')
+        left = con.execute(f'SELECT count(*) FROM "{t}" WHERE "{u}" IS NULL AND "{col}" IS NOT NULL').fetchone()[0]
+        if left: log('times:', left, 'rows of', t, 'have a', col, 'that could not be read')
+        basis.append((t, col, u, how, note))
+    def have(t, col, u, how, note):
+        if is_table(t) and u in cols(t): basis.append((t, col, u, how, note))
+
+    EXACT, ASSUMED = 'stated by the source', 'clock time, taken as ' + HOME_TZ
+    apple = 'Apple Health writes each time with its offset from UTC'
+    for t in ('records', 'records_earlier'):
+        have(t, 'start', 'start_utc', EXACT, apple); have(t, 'end', 'end_utc', EXACT, apple)
+        fill(t, 'created', 'stated_utc(created, tz)', EXACT, apple)
+    have('correlations', 'start', 'start_utc', EXACT, apple); fill('correlations', 'end', 'stated_utc("end", tz)', EXACT, apple)
+    have('workouts', 'start', 'start_utc', EXACT, apple); fill('workouts', 'end', 'stated_utc("end", tz)', EXACT, apple)
+    fill('workout_events', 'start', 'stated_utc(start, (SELECT w.tz FROM workouts w WHERE w.id = workout_events.workout_id))', EXACT, apple + '; the offset is the workout\'s')
+    fill('ecg', 'recorded', 'stated_utc(recorded, NULL)', EXACT, apple)
+    fill('route_points', 'time', "CAST(strftime('%s', time) AS INTEGER)", EXACT, 'GPS routes are stored in UTC')
+    # each beat is a clock time within its record: the record's own day, or the next one when the record runs past midnight
+    fill('hrv_beats', 'time', '''(SELECT r.start_utc - (CAST(strftime('%s', r.start) AS INTEGER) % 86400) + clock_s(hrv_beats.time)
+          + CASE WHEN clock_s(hrv_beats.time) < (CAST(strftime('%s', r.start) AS INTEGER) % 86400) - 60 THEN 86400 ELSE 0 END FROM records r WHERE r.id = hrv_beats.record_id)''',
+         EXACT, apple + '; a beat has a clock time, placed on its record\'s day. Kept to the hundredth of a second', 'REAL')
+    cpap = 'the machine keeps clock time only, with no time zone'
+    for t, col in (('cpap_sessions', 'start'), ('cpap_events', 'time'), ('cpap_pld', 'time'), ('cpap_waveforms', 'start')): fill(t, col, f'home_utc("{col}")', ASSUMED, cpap)
+    fill('images', 'sent', 'home_utc("sent")', ASSUMED, 'a photo or screenshot carries clock time only')
+    fit = 'Google Fit stores UTC; the local time beside it is ' + HOME_TZ
+    for t, pairs in (('fit_sessions', (('start', 'start_utc'), ('end', 'end_utc'))), ('fit_samples', (('start', 'start_utc'), ('end', 'end_utc'))), ('fit_track_laps', (('start', 'start_utc'),)),
+                     ('fit_track_points', (('time', 'time_utc'),)), ('fit_intervals', (('start', 'start_utc'), ('end', 'end_utc')))):
+        for col, u in pairs: have(t, col, u, EXACT, fit)
+
+    have('online_moments', 'time', 'time_utc', EXACT, 'the personal database stores each moment in UTC; the local time beside it is ' + HOME_TZ)
+    derived = 'worked out in the personal database from ' + HOME_TZ + ' clock times'
+    for t, colnames in (('online_nights', ('last_active', 'first_active', 'last_video_inside')), ('online_vs_measured', ('asleep_from', 'asleep_to', 'last_active', 'first_active'))):
+        for col in colnames: fill(t, col, f'home_utc("{col}")', ASSUMED, derived)
+    for t in ('appointments', 'doctoralia_appointments'): fill(t, 'start', 'home_utc("start")', ASSUMED, 'an appointment has a clock time only')
+
+    # Trips. Apple Health writes every local time in the zone of the phone that made the export, so a trip shows on the home clock.
+    # Some records also carry the zone the device was really in (HKTimeZone). Where those name another zone, the local clock times
+    # inside that stretch are rewritten in it, so a day and an hour mean the clock where you were. Universal times never change, so
+    # this is safe to run again: each run first puts the last run's stretches back on the home clock.
+    def local_at(u, z):   # Unix seconds -> 'YYYY-MM-DD HH:MM:SS' on the clock of zone z
+        return None if u is None else dt.datetime.fromtimestamp(int(u), ZoneInfo(z)).strftime('%Y-%m-%d %H:%M:%S')
+    def off_at(u, z):     # Unix seconds -> the offset of zone z at that instant, as '-0500'
+        return None if u is None else dt.datetime.fromtimestamp(int(u), ZoneInfo(z)).strftime('%z')
+    con.create_function('local_at', 2, local_at, deterministic=True); con.create_function('off_at', 2, off_at, deterministic=True)
+    # the local columns a stretch rewrites: table, (local column, its universal time) pairs, and the offset column that follows the first pair
+    MOVABLE = [(t, (('start', 'start_utc'), ('end', 'end_utc'), ('created', 'created_utc')), 'tz') for t in ('records', 'records_earlier')] + [
+        (t, (('start', 'start_utc'), ('end', 'end_utc')), 'tz') for t in ('correlations', 'workouts', 'fit_sessions', 'fit_samples', 'fit_intervals')] + [
+        ('workout_events', (('start', 'start_utc'),), None), ('fit_track_laps', (('start', 'start_utc'),), 'tz'),
+        ('fit_track_points', (('time', 'time_utc'),), None), ('online_moments', (('time', 'time_utc'),), None)]
+    def relocate(a, b, z):   # rewrite every local time whose instant falls in [a, b) on the clock of zone z
+        n = 0
+        for t, pairs, tzcol in MOVABLE:
+            if not is_table(t): continue
+            have_cols = cols(t)
+            for i, (col, u) in enumerate(pairs):
+                if col not in have_cols or u not in have_cols: continue
+                cur = con.execute(f'UPDATE "{t}" SET "{col}" = local_at("{u}", ?) WHERE "{u}" >= ? AND "{u}" < ?', (z, a, b))
+                if i == 0:   # count each row once, and give it the offset of its first time
+                    n += cur.rowcount
+                    if tzcol in have_cols: con.execute(f'UPDATE "{t}" SET "{tzcol}" = off_at("{u}", ?) WHERE "{u}" >= ? AND "{u}" < ?', (z, a, b))
+            if t == 'online_moments' and 'day' in have_cols:
+                con.execute('UPDATE online_moments SET day = substr(time, 1, 10) WHERE time_utc >= ? AND time_utc < ?', (a, b))
+        if is_table('ecg') and 'recorded_utc' in cols('ecg'):   # the ECG keeps its offset inside the text
+            con.execute("UPDATE ecg SET recorded = local_at(recorded_utc, ?) || ' ' || off_at(recorded_utc, ?) WHERE recorded_utc >= ? AND recorded_utc < ?", (z, z, a, b))
+        return n
+
+    if is_table('time_zones'):   # put the last run's stretches back on the home clock before working them out again
+        for a, b in con.execute('SELECT from_utc, to_utc FROM time_zones').fetchall(): relocate(a, b, HOME_TZ)
+    drop('time_zones')
+    con.execute('''CREATE TABLE time_zones (zone TEXT, from_utc INTEGER, to_utc INTEGER, from_local TEXT, to_local TEXT, rows_moved INTEGER, evidence TEXT)''')
+    TRUST = 12 * 3600   # a home tag within 12 hours of a tag from elsewhere is not trusted: the iPhone's sleep schedule keeps the zone it was set in
+    tags = [] if not (is_table('record_meta') and is_table('records')) else con.execute('''SELECT r.start_utc, r.end_utc, m.value, r.source
+        FROM record_meta m JOIN records r ON r.id = m.record_id WHERE m.key = 'HKTimeZone' AND r.start_utc IS NOT NULL AND r.end_utc IS NOT NULL
+        ORDER BY r.start_utc''').fetchall()
+    away = [t for t in tags if t[2] != HOME_TZ]
+    import bisect
+    starts = [t[0] for t in away]
+    def near_away(s, e):
+        i = bisect.bisect_left(starts, s - TRUST - 2 * 86400)
+        while i < len(away) and away[i][0] <= e + TRUST:
+            if away[i][1] >= s - TRUST: return True
+            i += 1
+        return False
+    home = [(s, e) for s, e, z, _ in tags if z == HOME_TZ and not near_away(s, e)]   # sorted by start
+    home_starts, home_end_by = [s for s, _ in home], []
+    for _, e in home: home_end_by.append(max(e, home_end_by[-1]) if home_end_by else e)   # latest end among home tags so far
+    runs = []
+    for s, e, z, src in away:   # a run of tags from one other zone, broken by a trusted home tag or a change of zone
+        r = runs[-1] if runs else None
+        broken = r is None or r['zone'] != z or bisect.bisect_left(home_starts, s) > bisect.bisect_right(home_starts, r['last_start'])
+        if broken: runs.append({'zone': z, 'first': s, 'last_start': s, 'to': e, 'n': 0, 'sources': collections.Counter()}); r = runs[-1]
+        r['last_start'] = s; r['to'] = max(r['to'], e); r['n'] += 1; r['sources'][src] += 1
+    BACK = 36 * 3600   # two stretches in one zone closer than this are one trip: a home tag between them is stale, not a trip home
+    for r in runs[:]:
+        p = runs[runs.index(r) - 1] if runs.index(r) else None
+        if p and p['zone'] == r['zone'] and r['first'] - p['to'] < BACK:
+            p['to'] = max(p['to'], r['to']); p['last_start'] = r['last_start']; p['n'] += r['n']; p['sources'].update(r['sources']); runs.remove(r)
+    moved = 0
+    for r in runs:   # a stretch runs from waking after the last night on the old clock to waking after the last night on the new one
+        i = bisect.bisect_left(home_starts, r['first'])
+        a = min(home_end_by[i - 1], r['first']) if i else r['first']
+        n = relocate(a, r['to'], r['zone']); moved += n
+        con.execute('INSERT INTO time_zones VALUES (?,?,?,?,?,?,?)', (r['zone'], a, r['to'], local_at(a, r['zone']), local_at(r['to'], r['zone']), n,
+            f"{r['n']} records tagged {r['zone']} by " + ', '.join(f'{k} ({v})' for k, v in r['sources'].most_common())
+            + '; starts when the last record tagged with the home zone ends, and ends when the last record tagged with this zone ends'))
+    if runs: log('times:', len(runs), 'stretches away from', HOME_TZ, '-', moved, 'rows on their local clock')
+    trip = '; inside a stretch listed in time_zones, the local time is the clock where you were'
+    basis = [(t, c, u, how, note + trip) if any(t == m[0] for m in MOVABLE + [('ecg',)]) else (t, c, u, how, note) for t, c, u, how, note in basis]
+
+    drop('time_basis')
+    con.execute('CREATE TABLE time_basis (table_name TEXT, local_column TEXT, utc_column TEXT, basis TEXT, note TEXT)')
+    con.executemany('INSERT INTO time_basis VALUES (?,?,?,?,?)', basis)
+    if is_table('records') and is_table('correlations'):
+        drop('blood_pressure', 'sleep_stages'); con.execute(VIEW_BLOOD_PRESSURE); con.execute(VIEW_SLEEP_STAGES)
+    con.commit(); log('times', len(basis), 'time columns have a universal time')
+
+NEEDS = {'apple': AH, 'cpap': CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
+meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
+for st_ in STAGES:
+    if st_ in NEEDS and not os.path.exists(NEEDS[st_]):
+        log('skip', st_, '- originals not here (see archive/); keeping the tables already loaded'); continue
+    log('stage', st_); globals()['load_' + st_](); con.commit()
+if 'times' not in STAGES: log('stage', 'times'); load_times(); con.commit()   # every build ends by giving each time its universal form
+meta('built', dt.datetime.now().isoformat(timespec='seconds')); meta('build_state', 'done'); con.commit()
+con.execute('PRAGMA wal_checkpoint(TRUNCATE)'); con.execute('VACUUM'); con.close()
+log('done', DB, round(os.path.getsize(DB) / 1e6), 'MB')
