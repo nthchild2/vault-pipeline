@@ -407,7 +407,7 @@ def load_record():
     con.execute("""CREATE TABLE results (id INTEGER PRIMARY KEY, date TEXT, panel TEXT, test TEXT, test_es TEXT, test_key TEXT, kind TEXT,
         value_num REAL, value_text TEXT, unit TEXT, ref TEXT, ref_low REAL, ref_high REAL, flag TEXT, specimen TEXT, method TEXT,
         source TEXT, source_file TEXT, source_note TEXT, copies TEXT, raw TEXT, verified INTEGER,
-        std_panel TEXT, std_test TEXT, std_rank INTEGER, std_value TEXT)""")
+        std_key TEXT, std_panel TEXT, std_test TEXT, std_rank INTEGER, std_value TEXT)""")
     texts = {}
     for sub in ('txt', 'txt2', 'ocr'):   # a scanned report has only recognised text
         for f in glob.glob(os.path.join(PIPE, sub, '*.txt')): texts.setdefault(os.path.basename(f)[:-4], open(f, errors='replace').read())
@@ -527,18 +527,34 @@ def load_record():
 
 CATALOGUE = os.path.join(HD, 'catalogue', 'labs.json')
 def catalogue_results():
-    """Give each result the catalogue's standard test and panel, matched on the name the report printed, and one wording for a result in words.
-    std_rank orders panels and the tests within them as the catalogue lists them."""
+    """Give each result the catalogue's standard key, test and panel: by its key when it has one, or else by the name its report printed, matched
+    without regard to case. A panel with printed_under takes a printed name only from results a report printed under one of those headings,
+    for a name that means another test elsewhere. std_rank orders panels and the tests in them as the catalogue lists them. The catalogue's
+    panels are kept in lab_panels, with the ones the app draws as tables of their own ('show')."""
+    drop('lab_panels'); con.execute('CREATE TABLE lab_panels (name TEXT PRIMARY KEY, rank INTEGER, show TEXT, tests INTEGER)')
     if not os.path.exists(CATALOGUE): return
     K = json.load(open(CATALOGUE, encoding='utf-8')); words = {k.lower(): v for k, v in K.get('values', {}).items()}
+    by_key, by_name = {}, {}
     for i, panel in enumerate(K.get('panels', [])):
+        under = {x.lower() for x in panel.get('printed_under', [])} or None
+        con.execute('INSERT INTO lab_panels VALUES (?,?,?,?)', (panel['name'], i, panel.get('show'), len(panel['tests'])))
         for j, t in enumerate(panel['tests']):
-            for name in t['printed']:
-                con.execute('UPDATE results SET std_panel=?, std_test=?, std_rank=? WHERE lower(test)=lower(?)', (panel['name'], t['name'], i * 1000 + j, name))
-    for raw, std in words.items():
-        con.execute('UPDATE results SET std_value=? WHERE std_test IS NOT NULL AND lower(trim(value_text))=?', (std, raw))
-    con.execute('UPDATE results SET std_value=value_text WHERE std_test IS NOT NULL AND std_value IS NULL AND value_text IS NOT NULL')
-    log('catalogue', con.execute('SELECT count(*) FROM results WHERE std_test IS NOT NULL').fetchone()[0], 'results matched to a standard test')
+            entry = (t['key'], t['name'], panel['name'], i * 1000 + j)
+            by_key[t['key']] = entry
+            for n in [t['name'], *t.get('printed', [])]: by_name.setdefault(n.strip().lower(), []).append((entry, under))
+    out, missed = [], []
+    for rid, key, test, printed_panel in con.execute('SELECT id, test_key, test, panel FROM results').fetchall():
+        e = by_key.get(key) if key else None
+        if e is None and test:
+            cands = by_name.get(test.strip().lower(), [])
+            e = ([c for c, u in cands if u and (printed_panel or '').strip().lower() in u] or [c for c, u in cands if not u] or [None])[0]
+        if e: out.append((*e, rid))
+        else: missed.append(test)
+    con.executemany('UPDATE results SET std_key=?, std_test=?, std_panel=?, std_rank=? WHERE id=?', out)
+    # one wording for a result in words (lowered here: SQLite's lower() leaves accented capitals as they are)
+    con.executemany('UPDATE results SET std_value=? WHERE id=?', [(words.get(v.strip().lower(), v), rid) for rid, v in
+                    con.execute('SELECT id, value_text FROM results WHERE std_test IS NOT NULL AND value_text IS NOT NULL').fetchall()])
+    log('catalogue', len(out), 'results matched to a standard test;', len(missed), 'not in the catalogue' + (': ' + ', '.join(sorted(set(missed))[:12]) if missed else ''))
 
 SCAN_TYPE = {'CBCT': 'Cone-beam CT'}   # how a scan's modality is written in the list of studies, where the two differ
 def attach_scans(scans):

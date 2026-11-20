@@ -1,40 +1,1176 @@
 {
-  "about": "The standard lab catalogue: panels, the tests in each, and the names a report may print for a test. A result whose printed name is listed here gets the standard test and panel (results.std_test, std_panel). Names are matched without regard to case. Values gives one wording for results that are words. This file holds no one's data; add names as new reports bring them.",
-  "values": {
-    "no reactivo": "Non-reactive", "non-reactive": "Non-reactive", "nonreactive": "Non-reactive",
-    "reactivo": "Reactive", "reactive": "Reactive",
-    "negativo": "Negative", "negative": "Negative",
-    "positivo": "Positive", "positive": "Positive"
-  },
-  "panels": [
+ "about": "The standard lab catalogue: panels, the tests in each with a stable key, and the names reports print for them. A result gets its test from its key, or else from the name its report printed, matched without regard to case; it then carries the standard key, test and panel (results.std_key, std_test, std_panel). 'show' marks a panel the app also draws as a table of its own: markers by date, or tests in words. 'values' gives one wording for results in words. This file holds no one's data; add names as new reports bring them. 'printed_under' limits a panel's printed names to results a report printed under one of those headings, for names that mean another test elsewhere (Glucosa in a urine exam is urine glucose).",
+ "values": {
+  "no reactivo": "Non-reactive",
+  "non-reactive": "Non-reactive",
+  "nonreactive": "Non-reactive",
+  "reactivo": "Reactive",
+  "reactive": "Reactive",
+  "negativo": "Negative",
+  "negative": "Negative",
+  "positivo": "Positive",
+  "positive": "Positive",
+  "ausentes": "Absent",
+  "ausente": "Absent",
+  "presentes": "Present",
+  "presente": "Present",
+  "escasas": "Few",
+  "escasos": "Few",
+  "abundantes": "Many",
+  "claro": "Clear",
+  "turbio": "Cloudy",
+  "ámbar": "Amber",
+  "ambar": "Amber",
+  "amarillo": "Yellow",
+  "amarillo claro": "Pale yellow",
+  "normal": "Normal",
+  "0 por campo": "0 per field"
+ },
+ "panels": [
+  {
+   "name": "Blood count",
+   "tests": [
     {
-      "name": "Urine catecholamines, 24 h",
-      "tests": [
-        {"name": "Metanephrine", "printed": ["Metanephrine"]},
-        {"name": "Normetanephrine", "printed": ["Normetanephrine"]},
-        {"name": "Total metanephrines", "printed": ["Total metanephrines"]},
-        {"name": "Epinephrine", "printed": ["Adrenaline (epinephrine)"]},
-        {"name": "Norepinephrine", "printed": ["Noradrenaline (norepinephrine)"]},
-        {"name": "Dopamine", "printed": ["Dopamine"]},
-        {"name": "Vanillylmandelic acid", "printed": ["Vanillylmandelic acid (VMA)"]}
-      ]
+     "key": "rbc",
+     "name": "Red blood cells",
+     "printed": [
+      "Eritrocitos"
+     ]
     },
     {
-      "name": "Infection tests",
-      "tests": [
-        {"name": "HIV", "printed": ["Anticuerpos anti-HIV 1-2/ antígeno P24", "Anticuerpos contra el VIH-1 y el VIH-2", "Antígeno p24 del VIH-1", "HIV 1/2 antibodies, rapid", "HIV PRINCIPAL",
-          "HIV-1/2 antibodies", "HIV-1/2 p24 antigen", "HIV-1/2 p24 antigen and antibodies", "Interpretación Prueba de VIH", "Prueba de Ag p24/Ac anti-VIH 1/2", "Prueba de anticuerpos anti VIH 1/2"]},
-        {"name": "Hepatitis A IgM", "printed": ["Hepatitis A IgM (HAV-M)"]},
-        {"name": "Hepatitis A antibodies, total", "printed": ["Hepatitis A antibodies, total (HAV-Total)"]},
-        {"name": "Hepatitis B core IgM", "printed": ["Hepatitis B core IgM"]},
-        {"name": "Hepatitis B surface antigen", "printed": ["Hepatitis B surface antigen", "Prueba de antigeno \"s\" del VHB"]},
-        {"name": "Hepatitis C antibodies", "printed": ["Hepatitis C antibodies, rapid", "Hepatitis C antibodies, total", "Prueba de anticuerpos anti-VHC"]},
-        {"name": "Syphilis", "printed": ["Syphilis (T. pallidum) antibodies, rapid", "Prueba de anticuerpos anti-T.pallidum", "VDRL"]},
-        {"name": "SARS-CoV-2 antigen", "printed": ["SARS-CoV-2 antigen, rapid test"]},
-        {"name": "Urine culture", "printed": ["Urine culture, bacterial isolation"]},
-        {"name": "Semen culture", "printed": ["Semen culture, bacterial isolation"]},
-        {"name": "Urethral culture", "printed": ["Urethral culture, bacterial isolation"]}
-      ]
+     "key": "hgb",
+     "name": "Hemoglobin",
+     "printed": [
+      "Hemoglobina"
+     ]
+    },
+    {
+     "key": "hct",
+     "name": "Hematocrit",
+     "printed": [
+      "Hematocrito",
+      "Hematócrito"
+     ]
+    },
+    {
+     "key": "mcv",
+     "name": "Mean red cell volume",
+     "printed": [
+      "Volumen Corp. Medio",
+      "Volumen corpuscular medio"
+     ]
+    },
+    {
+     "key": "mch",
+     "name": "Mean red cell hemoglobin",
+     "printed": [
+      "HCM",
+      "Hemoglobina Corp. Media"
+     ]
+    },
+    {
+     "key": "mchc",
+     "name": "Red cell Hb concentration",
+     "printed": [
+      "CMHC",
+      "Conc. Media de Hemoglobina Corp."
+     ]
+    },
+    {
+     "key": "rdwcv",
+     "name": "Red cell width (CV)",
+     "printed": [
+      "ADE CV",
+      "Ancho de Distrib. de Eritrocitos (CV)"
+     ]
+    },
+    {
+     "key": "rdwsd",
+     "name": "Red cell width (SD)",
+     "printed": [
+      "ADE DE",
+      "Ancho de Distrib. de Eritrocitos (SD)"
+     ]
+    },
+    {
+     "key": "plt",
+     "name": "Platelets",
+     "printed": [
+      "Plaquetas"
+     ]
+    },
+    {
+     "key": "mpv",
+     "name": "Mean platelet volume",
+     "printed": [
+      "Volumen plaquetario medio",
+      "VPM"
+     ]
+    },
+    {
+     "key": "wbc",
+     "name": "White blood cells",
+     "printed": [
+      "Leucocitos"
+     ]
+    },
+    {
+     "key": "neut",
+     "name": "Neutrophils",
+     "printed": [
+      "Neutrófilos",
+      "Neutrófilos segmentados"
+     ]
+    },
+    {
+     "key": "lymph",
+     "name": "Lymphocytes",
+     "printed": [
+      "Linfocitos"
+     ]
+    },
+    {
+     "key": "mono",
+     "name": "Monocytes",
+     "printed": [
+      "Monocitos"
+     ]
+    },
+    {
+     "key": "eos",
+     "name": "Eosinophils",
+     "printed": [
+      "Eosinófilos"
+     ]
+    },
+    {
+     "key": "baso",
+     "name": "Basophils",
+     "printed": [
+      "Basófilos"
+     ]
+    },
+    {
+     "key": "neutp",
+     "name": "Neutrophils %",
+     "printed": [
+      "Neutrófilos %",
+      "Neutrófilos segmentados %"
+     ]
+    },
+    {
+     "key": "lymphp",
+     "name": "Lymphocytes %",
+     "printed": [
+      "Linfocitos %"
+     ]
+    },
+    {
+     "key": "monop",
+     "name": "Monocytes %",
+     "printed": [
+      "Monocitos %"
+     ]
+    },
+    {
+     "key": "eosp",
+     "name": "Eosinophils %",
+     "printed": [
+      "Eosinófilos %"
+     ]
+    },
+    {
+     "key": "basop",
+     "name": "Basophils %",
+     "printed": [
+      "Basófilos %"
+     ]
+    },
+    {
+     "key": "band",
+     "name": "Band neutrophils",
+     "printed": [
+      "Band neutrophils"
+     ]
+    },
+    {
+     "key": "bandp",
+     "name": "Band neutrophils %",
+     "printed": [
+      "Band neutrophils %"
+     ]
     }
-  ]
+   ]
+  },
+  {
+   "name": "Metabolic",
+   "tests": [
+    {
+     "key": "glucose",
+     "name": "Glucose",
+     "printed": [
+      "Glucosa"
+     ]
+    },
+    {
+     "key": "insulin",
+     "name": "Insulin",
+     "printed": [
+      "Insulina en suero"
+     ]
+    },
+    {
+     "key": "a1c",
+     "name": "HbA1c",
+     "printed": [
+      "Hemoglobina glucosilada"
+     ]
+    },
+    {
+     "key": "homa",
+     "name": "HOMA-IR (lab reported)",
+     "printed": [
+      "Índice de resistencia"
+     ]
+    },
+    {
+     "key": "uric",
+     "name": "Uric acid",
+     "printed": [
+      "Ácido úrico"
+     ]
+    },
+    {
+     "key": "c_homa",
+     "name": "HOMA-IR",
+     "printed": []
+    }
+   ]
+  },
+  {
+   "name": "Lipids",
+   "tests": [
+    {
+     "key": "chol",
+     "name": "Total cholesterol",
+     "printed": [
+      "Colesterol",
+      "Colesterol total"
+     ]
+    },
+    {
+     "key": "hdl",
+     "name": "HDL cholesterol",
+     "printed": [
+      "Colesterol HDL"
+     ]
+    },
+    {
+     "key": "ldl",
+     "name": "LDL cholesterol",
+     "printed": [
+      "Colesterol LDL"
+     ]
+    },
+    {
+     "key": "vldl",
+     "name": "VLDL cholesterol",
+     "printed": [
+      "Colesterol VLDL",
+      "VLDL colesterol"
+     ]
+    },
+    {
+     "key": "tg",
+     "name": "Triglycerides",
+     "printed": [
+      "Triglicéridos"
+     ]
+    },
+    {
+     "key": "nonhdl",
+     "name": "Non-HDL cholesterol",
+     "printed": [
+      "Colesterol no HDL",
+      "Colesterol no-HDL"
+     ]
+    },
+    {
+     "key": "ldlhdl",
+     "name": "LDL/HDL ratio",
+     "printed": [
+      "Relación LDL/HDL"
+     ]
+    },
+    {
+     "key": "tghdlr",
+     "name": "TG/HDL ratio (lab reported)",
+     "printed": [
+      "Relación TG/HDL"
+     ]
+    },
+    {
+     "key": "athero",
+     "name": "Atherogenic index",
+     "printed": [
+      "Índice aterogénico"
+     ]
+    },
+    {
+     "key": "lipids",
+     "name": "Total lipids",
+     "printed": [
+      "Lípidos totales"
+     ]
+    },
+    {
+     "key": "phosl",
+     "name": "Phospholipids",
+     "printed": [
+      "Fosfolípidos"
+     ]
+    },
+    {
+     "key": "c_tghdl",
+     "name": "Triglyceride/HDL ratio",
+     "printed": []
+    },
+    {
+     "key": "c_nonhdl",
+     "name": "Non-HDL cholesterol",
+     "printed": []
+    },
+    {
+     "key": "sdldl",
+     "name": "Small dense LDL",
+     "printed": [
+      "sd-LDL"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Liver",
+   "tests": [
+    {
+     "key": "alt",
+     "name": "ALT",
+     "printed": [
+      "TGP (ALT)",
+      "TGP / Alanino aminotransferasa"
+     ]
+    },
+    {
+     "key": "ast",
+     "name": "AST",
+     "printed": [
+      "TGO (AST)",
+      "TGO / Aspartato aminotransferasa"
+     ]
+    },
+    {
+     "key": "astalt",
+     "name": "AST/ALT ratio",
+     "printed": [
+      "Relación AST/ALT"
+     ]
+    },
+    {
+     "key": "ggt",
+     "name": "GGT",
+     "printed": [
+      "Gama glutamil transpeptidasa",
+      "Gammaglutamil transpeptidasa"
+     ]
+    },
+    {
+     "key": "alp",
+     "name": "Alkaline phosphatase",
+     "printed": [
+      "F. Alcalina total",
+      "Fosfatasa alcalina"
+     ]
+    },
+    {
+     "key": "bili",
+     "name": "Total bilirubin",
+     "printed": [
+      "Bilirrubina total"
+     ]
+    },
+    {
+     "key": "bilid",
+     "name": "Direct bilirubin",
+     "printed": [
+      "Bilirrubina directa"
+     ]
+    },
+    {
+     "key": "bilii",
+     "name": "Indirect bilirubin",
+     "printed": [
+      "Bilirrubina indirecta"
+     ]
+    },
+    {
+     "key": "ldh",
+     "name": "LDH",
+     "printed": [
+      "Deshidrogenasa láctica"
+     ]
+    },
+    {
+     "key": "tprot",
+     "name": "Total protein",
+     "printed": [
+      "Proteínas totales"
+     ]
+    },
+    {
+     "key": "alb",
+     "name": "Albumin",
+     "printed": [
+      "Albúmina"
+     ]
+    },
+    {
+     "key": "glob",
+     "name": "Globulin",
+     "printed": [
+      "Globulina",
+      "Globulinas"
+     ]
+    },
+    {
+     "key": "ag",
+     "name": "Albumin/globulin ratio",
+     "printed": [
+      "Relación A/G"
+     ]
+    },
+    {
+     "key": "c_fib4",
+     "name": "FIB-4 liver scarring score",
+     "printed": []
+    }
+   ]
+  },
+  {
+   "name": "Kidney",
+   "tests": [
+    {
+     "key": "creat",
+     "name": "Creatinine",
+     "printed": [
+      "Creatinina",
+      "Creatinina en suero",
+      "Creatinine"
+     ]
+    },
+    {
+     "key": "urea",
+     "name": "Urea",
+     "printed": []
+    },
+    {
+     "key": "bun",
+     "name": "Blood urea nitrogen",
+     "printed": [
+      "Nitrógeno de urea en sangre (BUN)",
+      "Nitrógeno ureico (BUN)"
+     ]
+    },
+    {
+     "key": "buncr",
+     "name": "BUN/creatinine ratio",
+     "printed": [
+      "Relación BUN/creat",
+      "Relación BUN/creatinina"
+     ]
+    },
+    {
+     "key": "egfr",
+     "name": "eGFR (lab reported)",
+     "printed": [
+      "Filtración glomerular"
+     ]
+    },
+    {
+     "key": "c_egfr",
+     "name": "Kidney filtration (eGFR)",
+     "printed": []
+    }
+   ]
+  },
+  {
+   "name": "Minerals",
+   "tests": [
+    {
+     "key": "ca",
+     "name": "Calcium",
+     "printed": [
+      "Calcio"
+     ]
+    },
+    {
+     "key": "phos",
+     "name": "Phosphorus",
+     "printed": [
+      "Fósforo"
+     ]
+    },
+    {
+     "key": "mg",
+     "name": "Magnesium",
+     "printed": [
+      "Magnesio",
+      "Magnesio en sangre"
+     ]
+    },
+    {
+     "key": "na",
+     "name": "Sodium",
+     "printed": [
+      "Sodio"
+     ]
+    },
+    {
+     "key": "k",
+     "name": "Potassium",
+     "printed": [
+      "Potasio"
+     ]
+    },
+    {
+     "key": "cl",
+     "name": "Chloride",
+     "printed": [
+      "Cloro"
+     ]
+    },
+    {
+     "key": "fe",
+     "name": "Iron",
+     "printed": [
+      "Hierro"
+     ]
+    },
+    {
+     "key": "uibc",
+     "name": "UIBC",
+     "printed": []
+    },
+    {
+     "key": "tibc",
+     "name": "Iron binding capacity",
+     "printed": [
+      "Captación de hierro"
+     ]
+    },
+    {
+     "key": "iron_sat",
+     "name": "Iron saturation",
+     "printed": [
+      "Porcentaje de saturación de Hierro"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Pancreas",
+   "tests": [
+    {
+     "key": "lipase",
+     "name": "Lipase",
+     "printed": [
+      "Lipasa"
+     ]
+    },
+    {
+     "key": "amylase",
+     "name": "Amylase",
+     "printed": [
+      "Amilasa"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Hormones",
+   "tests": [
+    {
+     "key": "tsh",
+     "name": "TSH",
+     "printed": [
+      "Hormona estimulante de la tiroides"
+     ]
+    },
+    {
+     "key": "ft3",
+     "name": "Free T3",
+     "printed": [
+      "T3 libre"
+     ]
+    },
+    {
+     "key": "tt3",
+     "name": "Total T3",
+     "printed": [
+      "T3 total"
+     ]
+    },
+    {
+     "key": "ft4",
+     "name": "Free T4",
+     "printed": [
+      "T4 libre"
+     ]
+    },
+    {
+     "key": "tt4",
+     "name": "Total T4",
+     "printed": [
+      "T4 total"
+     ]
+    },
+    {
+     "key": "testo",
+     "name": "Total testosterone",
+     "printed": [
+      "Testosterona total"
+     ]
+    },
+    {
+     "key": "ftesto",
+     "name": "Free testosterone",
+     "printed": [
+      "Testosterona libre"
+     ]
+    },
+    {
+     "key": "antitg",
+     "name": "Anti-thyroglobulin antibodies",
+     "printed": [
+      "Ac. anti tiroglobulina"
+     ]
+    },
+    {
+     "key": "prl",
+     "name": "Prolactin",
+     "printed": [
+      "Prolactina"
+     ]
+    },
+    {
+     "key": "dhea",
+     "name": "DHEA",
+     "printed": []
+    },
+    {
+     "key": "cort",
+     "name": "Cortisol",
+     "printed": []
+    },
+    {
+     "key": "vitd",
+     "name": "Vitamin D",
+     "printed": [
+      "Vitamina D (25-hidroxi)"
+     ]
+    },
+    {
+     "key": "fsh",
+     "name": "FSH",
+     "printed": [
+      "FSH (follicle-stimulating hormone)"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Immune",
+   "tests": [
+    {
+     "key": "crp",
+     "name": "High-sensitivity CRP",
+     "printed": [
+      "PCR ultrasensible",
+      "Proteína C Reactiva ultrasensible"
+     ]
+    },
+    {
+     "key": "iga",
+     "name": "Immunoglobulin A",
+     "printed": [
+      "IgA",
+      "Inmunoglobulina A"
+     ]
+    },
+    {
+     "key": "igg",
+     "name": "Immunoglobulin G",
+     "printed": [
+      "IgG",
+      "Inmunoglobulina G"
+     ]
+    },
+    {
+     "key": "igm",
+     "name": "Immunoglobulin M",
+     "printed": [
+      "IgM",
+      "Inmunoglobulina M"
+     ]
+    },
+    {
+     "key": "tpo",
+     "name": "Anti-TPO antibodies",
+     "printed": [
+      "Anti-TPO"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Clotting",
+   "tests": [
+    {
+     "key": "pt",
+     "name": "Prothrombin time",
+     "printed": [
+      "Tiempo de protrombina"
+     ]
+    },
+    {
+     "key": "ptt",
+     "name": "Partial thromboplastin time",
+     "printed": [
+      "TTP"
+     ]
+    },
+    {
+     "key": "inr",
+     "name": "INR",
+     "printed": []
+    },
+    {
+     "key": "pt_control",
+     "name": "Prothrombin time, control sample",
+     "printed": [
+      "Testigo TP"
+     ]
+    },
+    {
+     "key": "ptt_control",
+     "name": "Partial thromboplastin time, control sample",
+     "printed": [
+      "Testigo TTP"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Urinalysis",
+   "show": "words",
+   "tests": [
+    {
+     "key": "urine_appearance",
+     "name": "Appearance",
+     "printed": [
+      "ASPECTO"
+     ]
+    },
+    {
+     "key": "urine_colour",
+     "name": "Colour",
+     "printed": [
+      "COLOR"
+     ]
+    },
+    {
+     "key": "usg",
+     "name": "Urine specific gravity",
+     "printed": [
+      "Densidad",
+      "Gravedad específica"
+     ]
+    },
+    {
+     "key": "urine_ph",
+     "name": "Urine pH",
+     "printed": [
+      "pH",
+      "Reacción pH"
+     ]
+    },
+    {
+     "key": "urine_glucose",
+     "name": "Glucose, urine",
+     "printed": [
+      "GLUCOSA"
+     ]
+    },
+    {
+     "key": "urine_protein",
+     "name": "Protein, urine",
+     "printed": [
+      "PROTEINAS",
+      "Proteínas"
+     ]
+    },
+    {
+     "key": "urine_ketones",
+     "name": "Ketones",
+     "printed": [
+      "CETONAS"
+     ]
+    },
+    {
+     "key": "urine_bilirubin",
+     "name": "Bilirubin, urine",
+     "printed": [
+      "BILIRRUBINA",
+      "Bilirrubinas"
+     ]
+    },
+    {
+     "key": "urine_urobilinogen",
+     "name": "Urobilinogen",
+     "printed": [
+      "UROBILINOGENO",
+      "Urobilinógeno"
+     ]
+    },
+    {
+     "key": "urine_blood",
+     "name": "Blood, urine",
+     "printed": [
+      "HEMOGLOBINA",
+      "Sangre (erit. lisados)"
+     ]
+    },
+    {
+     "key": "urine_nitrites",
+     "name": "Nitrites",
+     "printed": [
+      "NITRITOS"
+     ]
+    },
+    {
+     "key": "urine_le",
+     "name": "Leukocyte esterase",
+     "printed": [
+      "Esterasa leucocitaria"
+     ]
+    },
+    {
+     "key": "urine_wbc",
+     "name": "White blood cells, urine",
+     "printed": [
+      "LEUCOCITOS"
+     ]
+    },
+    {
+     "key": "urine_rbc",
+     "name": "Red blood cells, urine",
+     "printed": [
+      "ERITROCITOS"
+     ]
+    },
+    {
+     "key": "urine_dysmorphic_rbc",
+     "name": "Dysmorphic red blood cells",
+     "printed": [
+      "ERITROCITOS DISMORFICOS"
+     ]
+    },
+    {
+     "key": "urine_squamous",
+     "name": "Squamous epithelial cells",
+     "printed": [
+      "CELULAS EPITELIALES ESCAMOSAS",
+      "CELULAS PAVIMENTOSAS",
+      "Células Epiteliales Escamosas"
+     ]
+    },
+    {
+     "key": "urine_nonsquamous",
+     "name": "Non-squamous epithelial cells",
+     "printed": [
+      "CELULAS EPITELIALES NO ESCAMOSAS",
+      "Células Epiteliales No Escamosas"
+     ]
+    },
+    {
+     "key": "urine_transitional",
+     "name": "Transitional cells",
+     "printed": [
+      "CELULAS DE TRANSICION"
+     ]
+    },
+    {
+     "key": "urine_renal_tubular",
+     "name": "Renal tubular cells",
+     "printed": [
+      "CELULAS TUBULARES RENALES"
+     ]
+    },
+    {
+     "key": "urine_casts",
+     "name": "Casts",
+     "printed": [
+      "CILINDROS"
+     ]
+    },
+    {
+     "key": "urine_hyaline_casts",
+     "name": "Hyaline casts",
+     "printed": [
+      "CILINDROS HIALINOS"
+     ]
+    },
+    {
+     "key": "urine_pathological_casts",
+     "name": "Pathological casts",
+     "printed": [
+      "CILINDROS PATOLOGICOS",
+      "Cilindros Patológicos"
+     ]
+    },
+    {
+     "key": "urine_crystals",
+     "name": "Crystals",
+     "printed": [
+      "CRISTALES"
+     ]
+    },
+    {
+     "key": "urine_bacteria",
+     "name": "Bacteria",
+     "printed": [
+      "BACTERIAS"
+     ]
+    },
+    {
+     "key": "urine_yeasts",
+     "name": "Yeasts",
+     "printed": [
+      "LEVADURAS"
+     ]
+    },
+    {
+     "key": "urine_mucus",
+     "name": "Mucus threads",
+     "printed": [
+      "Filamento mucoide",
+      "REDES MUCOIDES"
+     ]
+    },
+    {
+     "key": "urine_sperm",
+     "name": "Sperm",
+     "printed": [
+      "ESPERMATOZOIDES"
+     ]
+    }
+   ],
+   "printed_under": [
+    "Examen Físico",
+    "Examen Químico",
+    "Examen Microscopico",
+    "Examen Microscópico",
+    "Examen General de Orina",
+    "Urinalysis",
+    "Urine"
+   ]
+  },
+  {
+   "name": "Urine catecholamines, 24 h",
+   "show": "markers",
+   "tests": [
+    {
+     "key": "metanephrine",
+     "name": "Metanephrine",
+     "printed": [
+      "Metanephrine"
+     ]
+    },
+    {
+     "key": "normetanephrine",
+     "name": "Normetanephrine",
+     "printed": [
+      "Normetanephrine"
+     ]
+    },
+    {
+     "key": "total_metanephrines",
+     "name": "Total metanephrines",
+     "printed": [
+      "Total metanephrines"
+     ]
+    },
+    {
+     "key": "epinephrine",
+     "name": "Epinephrine",
+     "printed": [
+      "Adrenaline (epinephrine)"
+     ]
+    },
+    {
+     "key": "norepinephrine",
+     "name": "Norepinephrine",
+     "printed": [
+      "Noradrenaline (norepinephrine)"
+     ]
+    },
+    {
+     "key": "dopamine",
+     "name": "Dopamine",
+     "printed": [
+      "Dopamine"
+     ]
+    },
+    {
+     "key": "vma",
+     "name": "Vanillylmandelic acid",
+     "printed": [
+      "Vanillylmandelic acid (VMA)"
+     ]
+    },
+    {
+     "key": "metanephrine_conc",
+     "name": "Metanephrine, concentration",
+     "printed": [
+      "Metanephrine, concentration"
+     ]
+    },
+    {
+     "key": "normetanephrine_conc",
+     "name": "Normetanephrine, concentration",
+     "printed": [
+      "Normetanephrine, concentration"
+     ]
+    },
+    {
+     "key": "urine_volume_24h",
+     "name": "Urine volume, 24 h",
+     "printed": [
+      "Urine volume, 24 h"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Infection tests",
+   "show": "words",
+   "tests": [
+    {
+     "key": "hiv",
+     "name": "HIV",
+     "printed": [
+      "Anticuerpos anti-HIV 1-2/ antígeno P24",
+      "Anticuerpos contra el VIH-1 y el VIH-2",
+      "Antígeno p24 del VIH-1",
+      "HIV 1/2 antibodies, rapid",
+      "HIV PRINCIPAL",
+      "HIV-1/2 antibodies",
+      "HIV-1/2 p24 antigen",
+      "HIV-1/2 p24 antigen and antibodies",
+      "Interpretación Prueba de VIH",
+      "Prueba de Ag p24/Ac anti-VIH 1/2",
+      "Prueba de anticuerpos anti VIH 1/2"
+     ]
+    },
+    {
+     "key": "hepatitis_a_igm",
+     "name": "Hepatitis A IgM",
+     "printed": [
+      "Hepatitis A IgM (HAV-M)"
+     ]
+    },
+    {
+     "key": "hepatitis_a_antibodies_total",
+     "name": "Hepatitis A antibodies, total",
+     "printed": [
+      "Hepatitis A antibodies, total (HAV-Total)"
+     ]
+    },
+    {
+     "key": "hepatitis_b_core_igm",
+     "name": "Hepatitis B core IgM",
+     "printed": [
+      "Hepatitis B core IgM"
+     ]
+    },
+    {
+     "key": "hepatitis_b_surface_antigen",
+     "name": "Hepatitis B surface antigen",
+     "printed": [
+      "Hepatitis B surface antigen",
+      "Prueba de antigeno \"s\" del VHB"
+     ]
+    },
+    {
+     "key": "hepatitis_c_antibodies",
+     "name": "Hepatitis C antibodies",
+     "printed": [
+      "Hepatitis C antibodies, rapid",
+      "Hepatitis C antibodies, total",
+      "Prueba de anticuerpos anti-VHC"
+     ]
+    },
+    {
+     "key": "syphilis",
+     "name": "Syphilis",
+     "printed": [
+      "Prueba de anticuerpos anti-T.pallidum",
+      "Syphilis (T. pallidum) antibodies, rapid",
+      "VDRL"
+     ]
+    },
+    {
+     "key": "sars_cov_2_antigen",
+     "name": "SARS-CoV-2 antigen",
+     "printed": [
+      "SARS-CoV-2 antigen, rapid test"
+     ]
+    },
+    {
+     "key": "urine_culture",
+     "name": "Urine culture",
+     "printed": [
+      "Urine culture, bacterial isolation"
+     ]
+    },
+    {
+     "key": "semen_culture",
+     "name": "Semen culture",
+     "printed": [
+      "Semen culture, bacterial isolation"
+     ]
+    },
+    {
+     "key": "urethral_culture",
+     "name": "Urethral culture",
+     "printed": [
+      "Urethral culture, bacterial isolation"
+     ]
+    },
+    {
+     "key": "semen_gram_positive_cocci",
+     "name": "Semen Gram stain: Gram-positive cocci",
+     "printed": [
+      "Gram-positive cocci"
+     ]
+    },
+    {
+     "key": "semen_gram_other",
+     "name": "Semen Gram stain: other organisms and white cells",
+     "printed": [
+      "Gram-negative cocci, Gram-positive and Gram-negative bacilli, yeasts, white cells"
+     ]
+    }
+   ]
+  }
+ ]
 }
