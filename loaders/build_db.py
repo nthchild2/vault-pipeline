@@ -40,6 +40,16 @@ def drop(*names):
         r = con.execute('SELECT type FROM sqlite_master WHERE name=?', (n,)).fetchone()
         if r: con.execute(f'DROP {r[0].upper()} {n}')
 def meta(k, v): con.execute('INSERT OR REPLACE INTO _about VALUES (?,?)', (k, str(v)))
+def is_table(t): return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone() is not None
+def cols_of(t): return [r[1] for r in con.execute(f'PRAGMA table_info("{t}")')]
+# one table of facts about the person. The record writes its own (profile.json); Apple Health writes the characteristics set on the phone,
+# under keys that start with 'apple_health.'. Each stage replaces only its own rows
+FACTS = 'CREATE TABLE IF NOT EXISTS profile_facts (key TEXT PRIMARY KEY, value TEXT, basis TEXT, source TEXT, source_file TEXT, as_of TEXT, note TEXT, label TEXT, section TEXT)'
+APPLE_FACT = 'apple_health.'
+# one table of appointments. source says which list a row came from: 'record' (calendar, email, messages, maps) or 'doctoralia' (the booking
+# site's own list and its emails). Columns after source belong to one of them and are empty for the other
+APPOINTMENTS = '''CREATE TABLE IF NOT EXISTS appointments (date TEXT, time TEXT, start TEXT, who TEXT, kind TEXT, place TEXT, status TEXT, basis TEXT, source TEXT,
+    import_id TEXT, specialty TEXT, online INTEGER, service TEXT, mail_status TEXT, site_list TEXT, emails INTEGER, in_record TEXT)'''
 con.execute('CREATE TABLE IF NOT EXISTS _about (key TEXT PRIMARY KEY, value TEXT)')
 
 # ---------------------------------------------------------------- Apple Health
@@ -59,7 +69,7 @@ def device(s):
     return ' '.join(x.group(1).strip() for x in (n, h) if x)
 
 def load_apple():
-    drop('records', 'record_meta', 'hrv_beats', 'correlations', 'workouts', 'workout_stats', 'workout_events', 'workout_meta', 'workout_zones', 'activity_summaries', 'me', 'ecg', 'route_points', 'daily_quantity', 'blood_pressure', 'sleep_stages')
+    drop('records', 'record_meta', 'hrv_beats', 'correlations', 'workouts', 'workout_stats', 'workout_events', 'workout_meta', 'workout_zones', 'activity_summaries', 'ecg', 'route_points', 'daily_quantity', 'blood_pressure', 'sleep_stages')
     con.executescript('''
     CREATE TABLE records (id INTEGER PRIMARY KEY, type TEXT, source TEXT, source_version TEXT, device TEXT, unit TEXT,
       value REAL, value_text TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER, created TEXT, corr_id INTEGER);
@@ -72,8 +82,9 @@ def load_apple():
     CREATE TABLE workout_meta (workout_id INTEGER, key TEXT, value TEXT);
     CREATE TABLE workout_zones (workout_id INTEGER, zone_type TEXT, zone_source TEXT, unit TEXT, zone_index INTEGER, minimum REAL, maximum REAL, duration_min REAL);
     CREATE TABLE activity_summaries (date TEXT PRIMARY KEY, energy REAL, energy_goal REAL, move_min REAL, move_min_goal REAL, exercise_min REAL, exercise_goal REAL, stand_hours REAL, stand_goal REAL);
-    CREATE TABLE me (key TEXT PRIMARY KEY, value TEXT);
     ''')
+    if is_table('me'): con.execute('DROP TABLE me')
+    con.execute(FACTS); con.execute('DELETE FROM profile_facts WHERE key LIKE ?', (APPLE_FACT + '%',))
     rec_rows, meta_rows, beat_rows = [], [], []
     rid = 0; corr = None; wk = None; cur = None; n_corr = 0; n_wk = 0
     def flush():
@@ -129,7 +140,10 @@ def load_apple():
                 f = lambda k: float(a[k]) if a.get(k) else None
                 con.execute('INSERT OR REPLACE INTO activity_summaries VALUES (?,?,?,?,?,?,?,?,?)', (a.get('dateComponents'), f('activeEnergyBurned'), f('activeEnergyBurnedGoal'), f('appleMoveTime'), f('appleMoveTimeGoal'), f('appleExerciseTime'), f('appleExerciseTimeGoal'), f('appleStandHours'), f('appleStandHoursGoal')))
             elif tag == 'Me':
-                for k, v in a.items(): con.execute('INSERT OR REPLACE INTO me VALUES (?,?)', (k.replace('HKCharacteristicTypeIdentifier', ''), strip(v.replace('HKBiologicalSex', '').replace('HKBloodType', '').replace('HKFitzpatrickSkinType', ''))))
+                for k, v in a.items():
+                    k = k.replace('HKCharacteristicTypeIdentifier', '')
+                    con.execute('INSERT OR REPLACE INTO profile_facts (key, value, basis, source, label, section) VALUES (?,?,?,?,?,?)',
+                                (APPLE_FACT + k, strip(v.replace('HKBiologicalSex', '').replace('HKBloodType', '').replace('HKFitzpatrickSkinType', '')), 'device', 'Apple Health profile', k, 'apple_health'))
         else:
             stack.pop()
             if tag == 'Record': cur = None
@@ -342,11 +356,11 @@ def load_cpap():
 # ---------------------------------------------------------------- records built by the dashboard pipeline
 def load_record():
     drop('results', 'lab_reports', 'timeline', 'labs', 'events', 'conditions', 'treatments', 'treatment_effects', 'symptoms', 'reported_lists', 'followups', 'to_confirm', 'profile', 'studies', 'serology', 'catecholamines', 'documents', 'dicom_files', 'notes',
-         'imaging_studies', 'imaging_series', 'imaging_extras', 'dental', 'vault_notes', 'profile_facts', 'care_team', 'profile_devices', 'surgeries',
-         'import_items', 'appointments', 'purchases', 'own_words', 'record_conflicts', 'record_corrections')
+         'imaging_studies', 'imaging_series', 'imaging_extras', 'dental', 'vault_notes', 'care_team', 'profile_devices', 'surgeries',
+         'import_items', 'purchases', 'own_words', 'record_conflicts', 'record_corrections')
     C = json.load(open(os.path.join(PIPE, 'core_built.json')))
     # facts about the person that no data source holds on its own (edited by hand in profile.json)
-    con.execute('CREATE TABLE profile_facts (key TEXT PRIMARY KEY, value TEXT, basis TEXT, source TEXT, source_file TEXT, as_of TEXT, note TEXT, label TEXT, section TEXT)')
+    con.execute(FACTS); con.execute('DELETE FROM profile_facts WHERE key NOT LIKE ?', (APPLE_FACT + '%',))
     con.execute('CREATE TABLE care_team (name TEXT, role TEXT, organization INTEGER, note TEXT, match TEXT, basis TEXT, source TEXT)')
     con.execute('CREATE TABLE profile_devices (name TEXT, detail TEXT, basis TEXT, source TEXT)')
     con.execute('CREATE TABLE surgeries (name TEXT, date TEXT, date_note TEXT, detail TEXT, by TEXT, "where" TEXT, basis TEXT, source TEXT, source_file TEXT)')
@@ -364,13 +378,11 @@ def load_record():
     con.executemany('INSERT INTO history_check VALUES (?,?,?,?,?)', [(i, r['topic'], r['hist'], r['rec'], r['kind']) for i, r in enumerate(C.get('reconcile', []))])
     con.execute('CREATE TABLE vault_notes (kind TEXT, text TEXT)')
     con.executemany('INSERT INTO vault_notes VALUES (?,?)', [('excluded', x) for x in C['sources'].get('excluded', [])])
-    # scan studies and their preview images (previews are JPEG copies; the DICOM originals stay in their folders)
-    con.execute('CREATE TABLE imaging_studies (id TEXT PRIMARY KEY, title TEXT, date TEXT, modality TEXT, report_file TEXT, summary TEXT, has_report INTEGER, rot_dir TEXT, rot_n INTEGER, rot_label TEXT)')
+    # scan studies and their preview images (previews are JPEG copies; the DICOM originals stay in their folders). A scan study is a row of
+    # studies (below) with its image columns filled; its series and extras point at it by image_id
     con.execute('CREATE TABLE imaging_series (study TEXT, idx INTEGER, dir TEXT, name TEXT, what TEXT, plane TEXT, n INTEGER, orig INTEGER, thick REAL)')
     con.execute('CREATE TABLE imaging_extras (study TEXT, kind TEXT, path TEXT, title TEXT, note TEXT)')
     for st in C['img']['studies']:
-        r = st.get('rot') or {}
-        con.execute('INSERT INTO imaging_studies VALUES (?,?,?,?,?,?,?,?,?,?)', (st['id'], st['title'], st['d'], st['mod'], st.get('file'), st.get('summary'), 1 if st.get('report') else 0, r.get('dir'), r.get('n'), r.get('label')))
         for i, se in enumerate(st['series']):
             con.execute('INSERT INTO imaging_series VALUES (?,?,?,?,?,?,?,?,?)', (st['id'], i, se['dir'], se['name'], se.get('what'), se.get('plane'), se['n'], se.get('orig'), se.get('thick')))
     # pictures that belong with the scans and are not a series of slices: a view rebuilt from one, or a loose image. The record lists them
@@ -381,7 +393,6 @@ def load_record():
     con.execute('CREATE TABLE dental (tooth TEXT, finding TEXT, treatment TEXT, kind TEXT, source_file TEXT, source_title TEXT)')
     con.executemany('INSERT INTO dental VALUES (?,?,?,?,?,?)', [(k, v['dx'], v['tx'], v['kind'], dn.get('file'), f"{dn.get('dentist', '')} quote, {dn.get('date', 'undated').lower()}") for k, v in (dn.get('teeth') or {}).items()])
     con.executescript('''
-    CREATE TABLE labs (test_key TEXT, test TEXT, test_es TEXT, grp TEXT, unit TEXT, date TEXT, value REAL, raw TEXT, ref_low REAL, ref_high REAL, source_file TEXT, calculated INTEGER, how TEXT);
     CREATE TABLE events (date TEXT, category TEXT, title TEXT, text TEXT, source_file TEXT, reported INTEGER);
     CREATE TABLE conditions (name TEXT, since TEXT, status TEXT, reported INTEGER, state TEXT, basis TEXT, match TEXT, metrics TEXT);
     CREATE TABLE treatments (name TEXT, grp TEXT, kind TEXT, start TEXT, end TEXT, start_unknown INTEGER, start_approx INTEGER, end_approx INTEGER, basis TEXT, note TEXT);
@@ -389,14 +400,11 @@ def load_record():
     CREATE TABLE symptoms (area TEXT, area_order INTEGER, item TEXT, item_order INTEGER, context TEXT, note TEXT);
     CREATE TABLE reported_lists (kind TEXT, position INTEGER, text TEXT);
     CREATE TABLE followups (level TEXT, title TEXT, found TEXT, gap TEXT, ask TEXT, date TEXT, source_file TEXT, reported INTEGER);
-    CREATE TABLE profile (detail TEXT, value TEXT, basis TEXT, source TEXT);
-    CREATE TABLE studies (date TEXT, type TEXT, name TEXT, result TEXT, source_file TEXT, state TEXT);
+    CREATE TABLE studies (date TEXT, type TEXT, name TEXT, result TEXT, source_file TEXT, state TEXT,
+      image_id TEXT, image_title TEXT, modality TEXT, report_file TEXT, summary TEXT, has_report INTEGER, rot_dir TEXT, rot_n INTEGER, rot_label TEXT);
     CREATE TABLE serology (test TEXT, dates TEXT, result TEXT, state TEXT);
     CREATE TABLE catecholamines (marker TEXT, apr_2024 TEXT, apr_range TEXT, sep_2024 TEXT, sep_range TEXT, high INTEGER);
     ''')
-    for a in C['labs']:
-        for p in a['pts']:
-            con.execute('INSERT INTO labs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (a['key'], a['name'], a.get('es'), a.get('group'), a.get('unit'), p['d'], p.get('v'), p.get('raw'), p.get('lo'), p.get('hi'), p.get('src'), 1 if (a.get('calc') or p.get('calc')) else 0, a.get('how')))
     # ---- every result in one table: numeric labs, word results, hand-read panels, email-only results
     con.execute("""CREATE TABLE results (id INTEGER PRIMARY KEY, date TEXT, panel TEXT, test TEXT, test_es TEXT, test_key TEXT, kind TEXT,
         value_num REAL, value_text TEXT, unit TEXT, ref TEXT, ref_low REAL, ref_high REAL, flag TEXT, specimen TEXT, method TEXT,
@@ -454,8 +462,8 @@ def load_record():
     for key, kind in (('goals', 'goal'), ('wanted', 'test_wanted'), ('hypotheses', 'idea'), ('discussed', 'discussed'), ('unknowns', 'unknown')):
         con.executemany('INSERT INTO reported_lists VALUES (?,?,?)', [(kind, i, x) for i, x in enumerate(T.get(key, []))])
     con.executemany('INSERT INTO followups VALUES (?,?,?,?,?,?,?,?)', [(f['level'], f['title'], f.get('found'), f.get('gap'), f.get('ask'), f.get('date'), f.get('file'), 1 if f.get('reported') else 0) for f in C['followup']])
-    con.executemany('INSERT INTO profile VALUES (?,?,?,?)', [tuple(r) for r in C['profile'].get('rows', [])])
-    con.executemany('INSERT INTO studies VALUES (?,?,?,?,?,?)', [(s.get('d'), s.get('type'), s.get('name'), s.get('result'), s.get('file'), s.get('state')) for s in C['studies']])
+    con.executemany('INSERT INTO studies (date, type, name, result, source_file, state) VALUES (?,?,?,?,?,?)', [(s.get('d'), s.get('type'), s.get('name'), s.get('result'), s.get('file'), s.get('state')) for s in C['studies']])
+    attach_scans(C['img']['studies'])
     con.executemany('INSERT INTO serology VALUES (?,?,?,?)', [(s['name'], s['dates'], s['result'], s.get('state')) for s in C['serology']])
     con.executemany('INSERT INTO catecholamines VALUES (?,?,?,?,?,?)', [(c['name'], c.get('apr'), c.get('aprRange'), c.get('sep'), c.get('sepRange'), 1 if c.get('high') else 0) for c in C['catechol']])
     # documents with full extracted text (the list already leaves out ID, bank and payment files)
@@ -502,8 +510,9 @@ def load_record():
     con.executemany('INSERT INTO import_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [(x['id'], x['category'], x['date'], x['title'], x.get('context'), x.get('certainty'), x.get('approved'), x['status'], x['where'], x.get('note'),
                     J(x.get('facts')), J(x.get('other')), J(x.get('files')), I.get('source')) for x in I.get('items', [])])
     # a visit, booking, enquiry or lookup known from a calendar, an email, a message or a map search; status says how sure it is. Doctoralia's own list is in doctoralia_appointments
-    con.execute('CREATE TABLE appointments (date TEXT, time TEXT, start TEXT, who TEXT, kind TEXT, place TEXT, status TEXT, basis TEXT, import_id TEXT)')
-    con.executemany('INSERT INTO appointments VALUES (?,?,?,?,?,?,?,?,?)', [(x['date'], x.get('time'), f"{x['date']} {x['time']}:00" if x.get('time') else None, x['who'], x['kind'], x.get('place'), x['status'], x['basis'], x.get('item')) for x in I.get('appointments', [])])
+    con.execute(APPOINTMENTS); con.execute("DELETE FROM appointments WHERE source='record'")
+    con.executemany("INSERT INTO appointments (date, time, start, who, kind, place, status, basis, source, import_id) VALUES (?,?,?,?,?,?,?,?,'record',?)",
+                    [(x['date'], x.get('time'), f"{x['date']} {x['time']}:00" if x.get('time') else None, x['who'], x['kind'], x.get('place'), x['status'], x['basis'], x.get('item')) for x in I.get('appointments', [])])
     # what was bought, from an invoice or an order email. A purchase is evidence of buying, not of taking; no amounts
     con.execute('CREATE TABLE purchases (date TEXT, item TEXT, quantity TEXT, seller TEXT, basis TEXT, source_file TEXT, note TEXT, import_id TEXT)')
     con.executemany('INSERT INTO purchases VALUES (?,?,?,?,?,?,?,?)', [(x['date'], x['item'], x.get('quantity'), x['seller'], x['basis'], x.get('file'), x.get('note'), x.get('import_id')) for x in I.get('purchases', [])])
@@ -515,8 +524,22 @@ def load_record():
     con.executemany('INSERT INTO record_conflicts VALUES (?,?,?,?,?,?,?)', [(i, x['topic'], x['record'], x['imported'], x['left'], x.get('item'), x.get('settled')) for i, x in enumerate(I.get('conflicts', []))])
     con.execute('CREATE TABLE record_corrections (topic TEXT, was TEXT, now TEXT, basis TEXT, import_id TEXT)')
     con.executemany('INSERT INTO record_corrections VALUES (?,?,?,?,?)', [(x['topic'], x['was'], x['now'], x['basis'], x.get('item')) for x in I.get('corrected', [])])
-    con.execute('CREATE INDEX ix_labs ON labs(test_key, date)'); con.execute('CREATE INDEX ix_events ON events(date)')
-    log('record done', con.execute('SELECT count(*) FROM labs').fetchone()[0], 'lab values')
+    con.execute('CREATE INDEX ix_results ON results(test_key, date)'); con.execute('CREATE INDEX ix_events ON events(date)')
+    log('record done', con.execute('SELECT count(*) FROM results').fetchone()[0], 'results')
+
+SCAN_TYPE = {'CBCT': 'Cone-beam CT'}   # how a scan's modality is written in the list of studies, where the two differ
+def attach_scans(scans):
+    """Fill the image columns of the study each scan belongs to: same day and same kind. A scan with no study listed gets a row of its own."""
+    for st in scans:
+        r = st.get('rot') or {}; kind = SCAN_TYPE.get(st['mod'], st['mod'])
+        rows = [x[0] for x in con.execute('SELECT rowid FROM studies WHERE date=? AND type=? AND image_id IS NULL ORDER BY rowid', (st['d'], kind))]
+        vals = (st['id'], st['title'], st['mod'], st.get('file'), st.get('summary'), 1 if st.get('report') else 0, r.get('dir'), r.get('n'), r.get('label'))
+        if rows:
+            con.execute('UPDATE studies SET image_id=?, image_title=?, modality=?, report_file=?, summary=?, has_report=?, rot_dir=?, rot_n=?, rot_label=? WHERE rowid=?', vals + (rows[0],))
+        else:
+            log('scan', st['id'], 'has no study listed on', st['d'], '- added as its own row')
+            con.execute('INSERT INTO studies (date, type, name, image_id, image_title, modality, report_file, summary, has_report, rot_dir, rot_n, rot_label) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                        (st['d'], kind, st['title']) + vals)
 
 # ---------------------------------------------------------------- what was kept from the WhatsApp chats
 def load_kept():
@@ -546,7 +569,7 @@ def load_imported():
     searches each worry episode carries, no content of any activity, and no amounts (listed prices are dropped and amounts quoted inside an
     insurer's note are masked). The folder's four 'indirect' files (rides, food orders, bank notices, transfers) were not copied and are not loaded."""
     import csv
-    drop('doctoralia_appointments', 'worry_daily', 'worry_monthly', 'worry_episodes', 'worry_themes', 'worry_illnesses', 'worry_medicine_searches', 'worry_medicines',
+    drop('worry_daily', 'worry_monthly', 'worry_episodes', 'worry_themes', 'worry_illnesses', 'worry_medicine_searches', 'worry_medicines',
          'online_moments', 'online_nights', 'online_monthly', 'online_hourly', 'online_vs_measured', 'insurance_claims', 'insurance_claim_lines')
     P = lambda *a: os.path.join(IMPORTED, *a)
     def table(name, path, types, rename=None, extra=''):
@@ -560,9 +583,11 @@ def load_imported():
     N_ = 'INTEGER'; R_ = 'REAL'
     # ---- Doctoralia: every appointment, from the site and from its emails
     D = json.load(open(P('doctoralia', 'doctoralia_appointments.json'), encoding='utf-8'))
-    con.execute('CREATE TABLE doctoralia_appointments (date TEXT, time TEXT, start TEXT, doctor TEXT, specialty TEXT, place TEXT, online INTEGER, service TEXT, status TEXT, basis TEXT, mail_status TEXT, site_list TEXT, emails INTEGER, in_record TEXT)')
+    if is_table('doctoralia_appointments'): con.execute('DROP TABLE doctoralia_appointments')
+    drop('doctoralia_appointments'); con.execute(APPOINTMENTS); con.execute("DELETE FROM appointments WHERE source='doctoralia'")
     for a in D['appointments']:
-        con.execute('INSERT INTO doctoralia_appointments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (a['date'], a.get('time'), f"{a['date']} {a['time']}:00" if a.get('time') else None, a['doctor'], a.get('specialty'), a.get('place'),
+        con.execute("INSERT INTO appointments (date, time, start, who, specialty, place, online, service, status, basis, mail_status, site_list, emails, in_record, source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'doctoralia')",
+                    (a['date'], a.get('time'), f"{a['date']} {a['time']}:00" if a.get('time') else None, a['doctor'], a.get('specialty'), a.get('place'),
                     1 if a.get('online') else 0, a.get('service'), a['status'], a.get('basis'), a.get('mail_status'), ', '.join(sorted({x.get('list') for x in a.get('site') or [] if x.get('list')})) or None,
                     len(a.get('mail_ids') or []), '; '.join(a.get('health') or []) or None))
     meta('doctoralia_limits', D.get('site_limits'))
@@ -601,7 +626,8 @@ def load_imported():
         con.executemany('INSERT INTO insurance_claim_lines VALUES (?,?,?,?,?,?,?,?,?,?,?)', ((x['folio'], x['received'] or None, x['issued'] or None, x['diagnosis'] or None, x['invoice_ending'] or None, x['insurer_category'] or None, x['outcome'] or None,
                         mask(x['insurer_note']) or None, x['health_invoice_date'] or None, x['health_invoice_title'] or None, x['health_invoice_file'] or None) for x in csv.DictReader(f)))
     meta('imported_folder', IMPORTED)
-    log('imported', ', '.join(f"{t} {con.execute(f'SELECT count(*) FROM {t}').fetchone()[0]}" for t in ('doctoralia_appointments', 'worry_daily', 'worry_episodes', 'online_moments', 'online_nights', 'insurance_claims', 'insurance_claim_lines')))
+    log('imported', 'doctoralia appointments', con.execute("SELECT count(*) FROM appointments WHERE source='doctoralia'").fetchone()[0])
+    log('imported', ', '.join(f"{t} {con.execute(f'SELECT count(*) FROM {t}').fetchone()[0]}" for t in ('worry_daily', 'worry_episodes', 'online_moments', 'online_nights', 'insurance_claims', 'insurance_claim_lines')))
 
 # ---------------------------------------------------------------- archive of originals
 def load_archive():
@@ -746,7 +772,7 @@ def load_sources():
         n, a, b = one("SELECT count(*), min(date), max(date) FROM results WHERE source='email'")
         if n: S('email', 'Email', 'Results by email', None, a, b, n, 'results', None, '')
     if has('dicom_files'):
-        titles = {r[0]: r[1] for r in con.execute('SELECT date, title FROM imaging_studies')} if has('imaging_studies') else {}
+        titles = {r[0]: r[1] for r in con.execute('SELECT date, image_title FROM studies WHERE image_id IS NOT NULL ORDER BY rowid')} if has('studies') and 'image_id' in cols_of('studies') else {}
         # one source per study and day: the same kind of study on another day is another source
         reports = {}
         if has('doc_meta'):
@@ -760,15 +786,15 @@ def load_sources():
             while one('SELECT 1 FROM sources WHERE id=?', sid): sid += '+'   # two different studies on one day each keep their own row
             S(sid, 'Scan (DICOM)', name, f'{nser} series', iso, iso, n, 'images', held.get(sample, 'imaging'), '')
     arch = 'personal-database-import'
-    if has('doctoralia_appointments'):
-        n, a, b = one('SELECT count(*), min(date), max(date) FROM doctoralia_appointments')
+    if has('appointments') and one("SELECT count(*) FROM appointments WHERE source='doctoralia'")[0]:
+        n, a, b = one("SELECT count(*), min(date), max(date) FROM appointments WHERE source='doctoralia'")
         S('doctoralia', 'Booking site', 'Doctoralia appointments', 'The site\'s own list and the emails it sent', a, b, n, 'appointments', arch, '')
-        for st, k, x, y in con.execute('SELECT status, count(*), min(date), max(date) FROM doctoralia_appointments GROUP BY status ORDER BY 2 DESC').fetchall(): P('doctoralia', st[0].upper() + st[1:], None, x, y, k, 'appointments')
+        for st, k, x, y in con.execute("SELECT status, count(*), min(date), max(date) FROM appointments WHERE source='doctoralia' GROUP BY status ORDER BY 2 DESC").fetchall(): P('doctoralia', st[0].upper() + st[1:], None, x, y, k, 'appointments')
     if has('appointments'):
-        n, a, b = one('SELECT count(*), min(date), max(date) FROM appointments')
+        n, a, b = one("SELECT count(*), min(date), max(date) FROM appointments WHERE source='record'")
         if n:
             S('appointments', 'Calendar, email and maps', 'Other appointments and contacts', 'Each with how sure it is', a, b, n, 'entries', None, '')
-            for st, k, x, y in con.execute('SELECT status, count(*), min(date), max(date) FROM appointments GROUP BY status ORDER BY 2 DESC').fetchall(): P('appointments', st[0].upper() + st[1:], None, x, y, k, 'entries')
+            for st, k, x, y in con.execute("SELECT status, count(*), min(date), max(date) FROM appointments WHERE source='record' GROUP BY status ORDER BY 2 DESC").fetchall(): P('appointments', st[0].upper() + st[1:], None, x, y, k, 'entries')
     if has('worry_daily'):
         n, a, b = one('SELECT count(*), min(date), max(date) FROM worry_daily')
         S('searches', 'Search history (counts only)', 'Health searches', 'A measure of worry, not of symptoms', a, b, n, 'days', arch, '')
@@ -811,8 +837,8 @@ def load_fts():
     con.execute("INSERT INTO search SELECT 'follow-up', level, date, title, coalesce(found,'')||' '||coalesce(gap,'')||' '||coalesce(ask,'') FROM followups")
     has = lambda t: con.execute("SELECT 1 FROM sqlite_master WHERE name=?", (t,)).fetchone() is not None
     if has('own_words'): con.execute("INSERT INTO search SELECT 'your words', source, date, period, text FROM own_words")
-    if has('appointments'): con.execute("INSERT INTO search SELECT 'appointment', status, date, who, coalesce(kind,'')||' '||coalesce(place,'')||' '||coalesce(basis,'') FROM appointments")
-    if has('doctoralia_appointments'): con.execute("INSERT INTO search SELECT 'appointment', status, date, doctor, coalesce(specialty,'')||' '||coalesce(service,'')||' '||coalesce(place,'') FROM doctoralia_appointments")
+    if has('appointments'): con.execute("""INSERT INTO search SELECT 'appointment', status, date, who, CASE WHEN source='doctoralia'
+        THEN coalesce(specialty,'')||' '||coalesce(service,'')||' '||coalesce(place,'') ELSE coalesce(kind,'')||' '||coalesce(place,'')||' '||coalesce(basis,'') END FROM appointments""")
     if has('purchases'): con.execute("INSERT INTO search SELECT 'purchase', seller, date, item, coalesce(quantity,'')||' '||coalesce(note,'') FROM purchases")
     if has('import_items'): con.execute("INSERT INTO search SELECT 'imported item', id, date, title, coalesce(context,'')||' '||coalesce(facts,'')||' '||coalesce(other,'') FROM import_items")
     if has('record_conflicts'): con.execute("INSERT INTO search SELECT 'conflict', import_id, NULL, topic, record||' '||imported||' '||left_as FROM record_conflicts")
@@ -1057,7 +1083,7 @@ def load_times():
     derived = 'worked out in the personal database from ' + HOME_TZ + ' clock times'
     for t, colnames in (('online_nights', ('last_active', 'first_active', 'last_video_inside')), ('online_vs_measured', ('asleep_from', 'asleep_to', 'last_active', 'first_active'))):
         for col in colnames: fill(t, col, f'home_utc("{col}")', ASSUMED, derived)
-    for t in ('appointments', 'doctoralia_appointments'): fill(t, 'start', 'home_utc("start")', ASSUMED, 'an appointment has a clock time only')
+    fill('appointments', 'start', 'home_utc("start")', ASSUMED, 'an appointment has a clock time only')
 
     # Trips. Apple Health writes every local time in the zone of the phone that made the export, so a trip shows on the home clock.
     # Some records also carry the zone the device was really in (HKTimeZone). Where those name another zone, the local clock times
@@ -1140,13 +1166,55 @@ def load_times():
         drop('blood_pressure', 'sleep_stages'); con.execute(VIEW_BLOOD_PRESSURE); con.execute(VIEW_SLEEP_STAGES)
     con.commit(); log('times', len(basis), 'time columns have a universal time')
 
+def merge_duplicates():
+    """Tables from before the merge, left by a stage that did not run this time: their rows move into the merged tables."""
+    if is_table('me'):
+        con.execute(FACTS)
+        for k, v in con.execute('SELECT key, value FROM me').fetchall():
+            con.execute('INSERT OR REPLACE INTO profile_facts (key, value, basis, source, label, section) VALUES (?,?,?,?,?,?)', (APPLE_FACT + k, v, 'device', 'Apple Health profile', k, 'apple_health'))
+        con.execute('DROP TABLE me'); log('merged', 'me into profile_facts')
+    if is_table('appointments') and 'source' not in cols_of('appointments'):
+        con.execute('ALTER TABLE appointments RENAME TO appointments_before_merge'); con.execute(APPOINTMENTS)
+        keep = [c for c in cols_of('appointments_before_merge') if c in ('date', 'time', 'start', 'who', 'kind', 'place', 'status', 'basis', 'import_id', 'start_utc')]
+        if 'start_utc' in keep: con.execute('ALTER TABLE appointments ADD COLUMN start_utc INTEGER')
+        con.execute(f"INSERT INTO appointments ({', '.join(keep)}, source) SELECT {', '.join(keep)}, 'record' FROM appointments_before_merge")
+        con.execute('DROP TABLE appointments_before_merge'); log('merged', 'appointments gained a source column')
+    if is_table('doctoralia_appointments'):
+        con.execute(APPOINTMENTS)
+        old = cols_of('doctoralia_appointments'); keep = [c for c in old if c not in ('doctor',)]
+        if 'start_utc' in old and 'start_utc' not in cols_of('appointments'): con.execute('ALTER TABLE appointments ADD COLUMN start_utc INTEGER')
+        con.execute("DELETE FROM appointments WHERE source='doctoralia'")
+        con.execute(f"INSERT INTO appointments (who, {', '.join(keep)}, source) SELECT doctor, {', '.join(keep)}, 'doctoralia' FROM doctoralia_appointments")
+        con.execute('DROP TABLE doctoralia_appointments'); log('merged', 'doctoralia_appointments into appointments')
+
+def old_names():
+    """The names readers knew before the merge, as views over the merged tables. A name that is still a table (its stage has not run since) is left alone."""
+    def view(name, sql, needs):
+        if is_table(name) or not all(is_table(t) for t in needs): return
+        drop(name); con.execute(f'CREATE VIEW {name} AS {sql}')
+    if is_table('labs') and is_table('results'): con.execute('DROP TABLE labs')
+    view('labs', """SELECT test_key, test, test_es, panel AS grp, unit, date, value_num AS value, raw, ref_low, ref_high, source_file,
+        kind = 'calculated' AS calculated, CASE WHEN kind = 'calculated' THEN source_note END AS how FROM results WHERE test_key IS NOT NULL AND value_num IS NOT NULL""", ['results'])
+    if is_table('profile') and is_table('profile_facts'): con.execute('DROP TABLE profile')
+    view('profile', "SELECT coalesce(label, key) AS detail, value, basis, source FROM profile_facts WHERE key NOT LIKE 'apple_health.%'", ['profile_facts'])
+    view('me', "SELECT substr(key, 14) AS key, value FROM profile_facts WHERE key LIKE 'apple_health.%'", ['profile_facts'])
+    if 'image_id' in (cols_of('studies') if is_table('studies') else []):
+        if is_table('imaging_studies'): con.execute('DROP TABLE imaging_studies')
+        view('imaging_studies', 'SELECT image_id AS id, image_title AS title, date, modality, report_file, summary, has_report, rot_dir, rot_n, rot_label FROM studies WHERE image_id IS NOT NULL', ['studies'])
+    utc = ', start_utc' if is_table('appointments') and 'start_utc' in cols_of('appointments') else ''
+    view('doctoralia_appointments', f"""SELECT date, time, start, who AS doctor, specialty, place, online, service, status, basis, mail_status, site_list, emails, in_record{utc}
+        FROM appointments WHERE source = 'doctoralia'""", ['appointments'])
+
 NEEDS = {'apple': AH, 'cpap': CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
 meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
+merge_duplicates(); con.commit()   # a vault built before the merge: its tables take the merged shape before any stage writes to them
 for st_ in STAGES:
     if st_ in NEEDS and not (NEEDS[st_] and os.path.exists(NEEDS[st_])):
         log('skip', st_, '- originals not here (see archive/); keeping the tables already loaded'); continue
     log('stage', st_); globals()['load_' + st_](); con.commit()
+merge_duplicates(); con.commit()   # a vault built before the merge, or by a run that skipped a stage, gets the merged shape
 if 'times' not in STAGES: log('stage', 'times'); load_times(); con.commit()   # every build ends by giving each time its universal form
+old_names(); con.commit()   # the names the tables had before the merge, as views, for readers that still use them
 meta('built', dt.datetime.now().isoformat(timespec='seconds')); meta('build_state', 'done'); con.commit()
 con.execute('PRAGMA wal_checkpoint(TRUNCATE)'); con.execute('VACUUM'); con.close()
 log('done', DB, round(os.path.getsize(DB) / 1e6), 'MB')
