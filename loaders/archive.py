@@ -5,7 +5,7 @@
   python3 -I archive.py NAME ...   build only the named collections; the others stay untouched
   python3 -I archive.py verify     re-verify existing archives against the manifest
 
-Writes ~/Desktop/laboratorios/archive/<collection>.zip and archive/manifest.json.
+Writes <originals>/archive/<collection>.zip and archive/manifest.json, in the folder of originals that sources.json names.
 Each file's SHA-256 is recorded before zipping, and after zipping every member is read
 back and compared. Nothing is deleted: removing an original stays a separate, manual step.
 """

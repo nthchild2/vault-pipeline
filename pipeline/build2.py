@@ -1,6 +1,5 @@
 import json,os,re,sys,glob,math,collections,statistics as st,datetime as dt,unicodedata,hashlib
 SP=os.path.dirname(os.path.abspath(__file__))
-HOME=os.path.expanduser('~/Desktop/laboratorios')
 # This script writes the record file (core.json) and the list of documents (docs_list.json) that build_db.py loads.
 # It used to write a single-file dashboard as well; that was retired on 11 Nov 2026 and is kept in archive/old-dashboard.zip.
 # Everything personal is read from the record folder (health-data/record/*.json); this file holds only the method.
@@ -110,6 +109,9 @@ slN=[d for d in DAILY['sleep'] if nd[0]<=d<=nd[-1]] if nd else []; noMask=sum(d 
 covAll=div(sum(N[d]['mins']/60 for d in slN if d in N),sum(DAILY['sleep'][d] for d in slN))
 ge4=sum(N[d]['mins']>=240 for d in nd)
 S={k:(lambda q:q)(STR[PERSON['cpap_settings_row']][k][0]) for k in('Mode','S.AS.MinPress','S.AS.MaxPress','S.EPR.Level','S.RampTime','S.HumLevel')} if STR else None
+# p50 and p95 are the pressure measured at the mask, which reads lower than what the machine delivers whenever it eases off on breathing out;
+# d50 is the pressure delivered, the one the machine's limit applies to (cpap/full.py)
+dpm=st.median(N[d]['d50'] for d in nd) if nd and all('d50' in N[d] for d in nd) else None
 pm=st.median(N[d]['p50'] for d in nd) if nd else None; p95m=st.median(N[d]['p95'] for d in nd) if nd else None; plow=sum(N[d]['p50']<5 for d in nd)/len(nd)*100 if nd else None
 def mcai(m):
     x=[d for d in nd if d[:7]==m]; return round(T('C',x)/hours(x),1) if x else None
@@ -128,7 +130,7 @@ def _cai(m):
 hc=sum(1 for d in N if N[d]['mins']>=120 and N[d]['C']/(N[d]['mins']/60)>=5); n2=sum(1 for d in N if N[d]['mins']>=120)
 # ---------- the record's own text, with live numbers filled in
 # A template is ordinary text with {what args|format} in it, for example {month rhr 2026-01|.0f} or {fact ahi|.1f}.
-FACT=dict(ahi=ahi,cai=cai,cov_pct=covAll*100 if covAll is not None else None,nights=len(nd),mask_hours=tot,mask_hours_avg=div(tot,len(nd)),watch_nights=len(slN),no_mask=noMask,
+FACT=dict(ahi=ahi,cai=cai,press_median=dpm,mask_press_median=pm,cov_pct=covAll*100 if covAll is not None else None,nights=len(nd),mask_hours=tot,mask_hours_avg=div(tot,len(nd)),watch_nights=len(slN),no_mask=noMask,
           bp_n=bpn,bp_sys=bps,bp_dia=bpd,bp_130=bp130,bp_140=bp140,central_high_nights=hc,nights_2h=n2,
           workouts=len(ALL['workouts']),routes=len(work('ah/routes.json',[])),ecgs=len(EC))
 def _spo2(path):

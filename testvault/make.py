@@ -266,7 +266,8 @@ def record(hd, home):
             dict(d='2026-05-20', cat='visit', title='Internal medicine visit', text='Afternoon tiredness. Started on iron and vitamin D; levothyroxine from 10 June.', file=note),
             dict(d='2026-06-03', cat='study', title='Thyroid ultrasound', text='A 4 mm nodule with benign features.', file=echo),
             dict(d='2026-08-10', cat='travel', title='Trip to Madrid', text='Ten days, seven hours ahead of home.', reported=True),
-            dict(d='2026-09-14', cat='illness', title='A cold', text='About a week. No tests.', reported=True)]),
+            dict(d='2026-09-14', cat='illness', title='A cold', text='About a week. No tests. Her resting heart rate was {day rhr 2026-09-16|.0f} on the third day, '
+                 'against {month rhr 2026-08|.0f} on average in August; she logged {fact workouts} workouts in the half year.', reported=True)]),
         dict(section='studies', add=[dict(d='2026-06-03', type='Ultrasound', name='Thyroid', result='A 4 mm solid nodule in the right lobe with benign features (TI-RADS 2)', file=echo, state='done')]),
     ]))
     write_json(os.path.join(hd, 'profile.json'), dict(schema=1, about='A made-up person for the test vault', facts=[
@@ -305,6 +306,8 @@ def make(folder, empty=False):
             write(os.path.join(hd, 'pipeline', 'txt', file + '.txt'), text); docs.append([file, 1, 1, len(text), text[:70]])
         write_json(os.path.join(hd, 'pipeline', 'docs_unique.json'), docs)
         record(hd, home)
+    for script in ('pipeline/ah/all.py', 'pipeline/ah/ecg.py', 'pipeline/ah/routes.py', 'pipeline/cpap/str.py', 'pipeline/cpap/full.py', 'pipeline/img/us2jpg.py'):
+        run(hd, script)   # what they work out from the originals, for the record's live numbers; with no such source each writes an empty file
     run(hd, 'pipeline/build2.py')
     run(hd, 'loaders/build_db.py')
     return os.path.join(hd, 'health.sqlite')

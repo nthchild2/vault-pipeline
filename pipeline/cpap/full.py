@@ -1,7 +1,11 @@
 import struct,json,sys,os,re,glob,datetime as dt,collections,statistics as st
-root=os.path.expanduser('~/Desktop/laboratorios/cpap/DATALOG')
-OUT=os.path.expanduser('~/Desktop/laboratorios/health-dashboard-assets/cpap')
-os.makedirs(OUT,exist_ok=True)
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals   # where this person's originals are
+# Each night's summary from the CPAP card's DATALOG, written to cpap/nights2.json for build2.py. The old dashboard's night files are no longer written.
+# p50 and p95 are the pressure measured at the mask; d50 and d95 the pressure the machine delivered, which is what its limit applies to.
+card=originals.need('cpap','the CPAP card from archive/')   # the CPAP card's folder, or None for someone with no CPAP
+out=originals.out('cpap/nights2.json')
+if not card: json.dump({},open(out,'w')); print('No CPAP card in sources.json: wrote an empty '+out); sys.exit()   # nothing to read is not an error
+root=os.path.join(card,'DATALOG')
 def head(p,full=True):
     b=open(p,'rb').read() if full else open(p,'rb').read(8192)
     h=b[:256]; ns=int(h[252:256]); nrec=int(h[236:244]); drec=float(h[244:252]); start=h[168:184].decode()
@@ -26,60 +30,25 @@ def events(p):
     return h['t'],out
 def q(a,pc): 
     a=sorted(a); return a[min(len(a)-1,int(len(a)*pc))] if a else None
-CODE={'Obstructive Apnea':'O','Central Apnea':'C','Hypopnea':'H','Apnea':'A','Arousal':'R'}
 nights={}
-bytes_total=0
 for day in sorted(os.listdir(root)):
     dp=os.path.join(root,day)
     if not os.path.isdir(dp): continue
     d=f"{day[:4]}-{day[4:6]}-{day[6:]}"
     all_={k:[] for k in('MaskPress','Press','Leak','RespRate','TidVol','MinVent','Snore','FlowLim')}
-    sess=[];det=[]
+    sess=[]
     for p in sorted(glob.glob(dp+'/*_PLD.edf')):
         h=head(p); S=signals(h); dur=h['nrec']*h['drec']
         if dur<60: continue
         for k in all_: all_[k]+=S.get(k,[])
-        mn=lambda a,f,sc,rnd=0:[round(f(a[i:i+30])*sc,rnd) if rnd else int(round(f(a[i:i+30])*sc)) for i in range(0,len(a),30)]
-        det.append(dict(t=h['t'].strftime('%Y-%m-%dT%H:%M'),m=round(dur/60),p=mn(S['MaskPress'],st.median,10),l=mn(S['Leak'],st.median,60),r=mn(S['RespRate'],st.median,10),v=mn(S['TidVol'],st.median,100),mv=mn(S['MinVent'],st.median,10),sn=mn(S['Snore'],max,100),fl=mn(S['FlowLim'],max,100)))
         sess.append((h['t'].strftime('%Y-%m-%dT%H:%M'),round(dur/60)))
     mins=sum(x[1] for x in sess)
     if not mins: continue
-    brp=[]
-    for p in sorted(glob.glob(dp+'/*_BRP.edf')):
-        h=head(p,False)
-        brp.append((p,h['t'],h['nrec'],h['drec'],h['spr'],h['o'],h['lab'],h['pmin'],h['pmax'],h['dmin'],h['dmax']))
-    ev=collections.Counter();E=[]
+    ev=collections.Counter()
     for p in sorted(glob.glob(dp+'/*_EVE.edf')):
-        t0,es=events(p)
-        for s,du,n in es:
-            if n.startswith('Recording'): continue
-            c=CODE.get(n,n[:1]); ev[n]+=1
-            t=t0+dt.timedelta(seconds=s)
-            flow=[]
-            for (bp,bt,nr,dr,spr,o,lab,a,b_,c1,d1) in brp:
-                if bt<=t<=bt+dt.timedelta(seconds=nr*dr):
-                    w0=max(0,(t-bt).total_seconds()-25); w1=min(nr*dr,(t-bt).total_seconds()+max(du,10)+20)
-                    i=lab.index(next(x for x in lab if x.startswith('Flow')))
-                    per=spr[i]/dr
-                    rs=sum(spr)*2
-                    with open(bp,'rb') as fh:
-                        vals=[]
-                        rec0=int(w0//dr);rec1=int(w1//dr)
-                        off_i=sum(spr[:i])*2
-                        for r in range(rec0,min(rec1+1,nr)):
-                            fh.seek(o+r*rs+off_i); raw=fh.read(spr[i]*2)
-                            if len(raw)<spr[i]*2: break
-                            vals+=struct.unpack('<%dh'%spr[i],raw)
-                    start=int((w0-rec0*dr)*per); end=start+int((w1-w0)*per); vals=vals[start:end]
-                    g=(b_[i]-a[i])/(d1[i]-c1[i]) if d1[i]!=c1[i] else 1
-                    stp=max(1,int(per/5))
-                    flow=[int(round(((sum(vals[k:k+stp])/len(vals[k:k+stp]))-c1[i])*g+a[i])*50) if False else int(round((((sum(vals[k:k+stp])/len(vals[k:k+stp]))-c1[i])*g+a[i])*50)) for k in range(0,len(vals),stp)]
-                    pre=round((t-bt).total_seconds()-w0,1)
-                    break
-            E.append([t.strftime('%Y-%m-%dT%H:%M:%S'),round(du),c]+([pre,flow] if flow else []))
-    js='__night('+json.dumps(dict(d=d,s=det,e=E),separators=(',',':'))+');'
-    open(f'{OUT}/{day}.js','w').write(js); bytes_total+=len(js)
+        for s_,du,n in events(p)[1]:
+            if not n.startswith('Recording'): ev[n]+=1
     h_=mins/60
-    nights[d]=dict(mins=mins,s=sess,O=ev['Obstructive Apnea'],C=ev['Central Apnea'],H=ev['Hypopnea'],A=ev['Apnea'],R=ev['Arousal'],p50=round(q(all_['MaskPress'],.5),1),p95=round(q(all_['MaskPress'],.95),1),l50=round(q(all_['Leak'],.5)*60,1),l95=round(q(all_['Leak'],.95)*60,1),rr=round(q(all_['RespRate'],.5),1),tv=round(q(all_['TidVol'],.5),2),mv=round(q(all_['MinVent'],.5),1),fl=round(q(all_['FlowLim'],.95),2),sn=round(q(all_['Snore'],.95),2))
-json.dump(nights,open(sys.argv[1],'w'),separators=(',',':'))
-print(len(nights),'nights',round(bytes_total/1e6,1),'MB')
+    nights[d]=dict(mins=mins,s=sess,O=ev['Obstructive Apnea'],C=ev['Central Apnea'],H=ev['Hypopnea'],A=ev['Apnea'],R=ev['Arousal'],p50=round(q(all_['MaskPress'],.5),1),p95=round(q(all_['MaskPress'],.95),1),d50=round(q(all_['Press'],.5),1),d95=round(q(all_['Press'],.95),1),l50=round(q(all_['Leak'],.5)*60,1),l95=round(q(all_['Leak'],.95)*60,1),rr=round(q(all_['RespRate'],.5),1),tv=round(q(all_['TidVol'],.5),2),mv=round(q(all_['MinVent'],.5),1),fl=round(q(all_['FlowLim'],.95),2),sn=round(q(all_['Snore'],.95),2))
+json.dump(nights,open(out,'w'),separators=(',',':'))
+print(len(nights),'nights')

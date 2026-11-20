@@ -3,17 +3,18 @@
 
   python3 -I us2jpg.py
 
-Reads every salud-digna-<date>-dicom folder whose images are ultrasound (US) or X-ray (DX, CR), writes one JPEG per image to
+Reads every folder of scans named by scan_folder_pattern in sources.json (<starts><date><ends>) whose images are ultrasound (US) or
+X-ray (DX, CR), writes one JPEG per image to
 health-data/previews/imaging/<id>/images/NNNN.jpg, in the order the images were taken, and lists what it made in us_meta.json
 (read by build2.py). The DICOM originals are not changed. Pixels are either stored plain or as lossless JPEG; both are read here
 without any outside library, and the picture is then handed to macOS `sips` to be saved as a JPEG.
 """
 import os, sys, json, zlib, struct, subprocess, tempfile, array
 
-HOME = os.path.expanduser('~/Desktop/laboratorios')
-OUT = os.path.join(HOME, 'health-data', 'previews', 'imaging')
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import dcmscan
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import dcmscan, originals
+HOME = originals.HOME   # the folder of originals
+OUT = os.path.join(originals.HD, 'previews', 'imaging')
 
 KIND = {'US': ('ultrasound', 'Ultrasound'), 'DX': ('xray', 'X-ray'), 'CR': ('xray', 'X-ray')}
 
@@ -116,7 +117,7 @@ def picture(p, r):
 
 def main():
     meta = []
-    for top in sorted(d for d in os.listdir(HOME) if d.startswith('salud-digna-') and d.endswith('-dicom')):
+    for top, date in originals.scan_folders():
         items = []
         for root, _, fs in os.walk(os.path.join(HOME, top)):
             for f in fs:
@@ -126,7 +127,7 @@ def main():
                 except Exception: continue
                 if r.get('mod') in KIND and r.get('rows'): items.append((int(r.get('inst') or 0), p, r))
         if not items: continue
-        items.sort(key=lambda x: (x[0], x[1])); mod = items[0][2]['mod']; date = top[len('salud-digna-'):-len('-dicom')]
+        items.sort(key=lambda x: (x[0], x[1])); mod = items[0][2]['mod']
         sid = f'{KIND[mod][0]}-{date}'; out = os.path.join(OUT, sid, 'images'); os.makedirs(out, exist_ok=True)
         for i, (_, p, r) in enumerate(items):
             dst = os.path.join(out, f'{i:04d}.jpg')

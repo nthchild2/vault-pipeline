@@ -1,9 +1,12 @@
 import glob,os,json,sys,statistics as st
-root=os.path.expanduser('~/Desktop/laboratorios/apple_health_export_2026-11-07/electrocardiograms')
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals   # where this person's originals are
+X=originals.Files('apple_health','apple_health_zip')   # the Apple Health export, from its folder or, when that is gone, its archive
+out=originals.out('ah/ecg.json')
+if not X.here: json.dump([],open(out,'w')); print('No Apple Health export in sources.json: wrote an empty '+out); sys.exit()   # nothing to read is not an error
 R=[]
-for p in sorted(glob.glob(root+'/*.csv')):
+for p in X.names('electrocardiograms/*.csv'):
     m={};v=[]
-    for l in open(p,encoding='utf-8',errors='replace'):
+    for l in X.open(p):
         l=l.strip()
         if ',' in l and not v and not l[0].isdigit() and not l[0]=='-':
             k,x=l.split(',',1); m[k.strip('"')]=x.strip('"')
@@ -23,9 +26,9 @@ for p in sorted(glob.glob(root+'/*.csv')):
     # 10 s strip from the middle at 128 Hz
     s=len(v)//3; strip=[round(sum(v[i:i+4])/4/10) for i in range(s,min(s+5120,len(v)),4)]
     R.append(dict(t=m.get('Recorded Date','')[:16],c=m.get('Classification',''),hr=hr,cv=irr,s=strip))
-json.dump(R,open(sys.argv[1],'w'),separators=(',',':'))
+json.dump(R,open(out,'w'),separators=(',',':'))
 import collections
-print(len(R),os.path.getsize(sys.argv[1]),collections.Counter(r['c'] for r in R))
+print(len(R),os.path.getsize(out),collections.Counter(r['c'] for r in R))
 for c in set(r['c'] for r in R): 
     x=[r['hr'] for r in R if r['c']==c and r['hr']]; print(c,min(x),st.median(x),max(x))
 print([(r['t'],r['c'],r['hr'],r['cv']) for r in R[-4:]])

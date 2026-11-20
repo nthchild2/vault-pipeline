@@ -1,5 +1,9 @@
 import struct,json,sys,os,re,glob,datetime as dt,collections,statistics as st
-root=os.path.expanduser('~/Desktop/laboratorios/cpap/DATALOG')
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals   # where this person's originals are
+card=originals.need('cpap','the CPAP card from archive/')   # the CPAP card's folder, or None for someone with no CPAP
+out,out_detail=originals.out('cpap/nights.json'),originals.out('cpap/detail.json',2)
+if not card: json.dump({},open(out,'w')); json.dump({},open(out_detail,'w')); print('No CPAP card in sources.json: wrote an empty '+out); sys.exit()   # nothing to read is not an error
+root=os.path.join(card,'DATALOG')
 def head(p):
     b=open(p,'rb').read()
     h=b[:256]; ns=int(h[252:256]); nrec=int(h[236:244]); drec=float(h[244:252]); start=h[168:184].decode()
@@ -61,5 +65,5 @@ for day in sorted(os.listdir(root)):
     N['ev']=dict(N['ev'])
     nights[N['d']]=N; detail[N['d']]=dict(s=det,e=evs)
 print(evnames.most_common())
-json.dump(nights,open(sys.argv[1],'w')); json.dump(detail,open(sys.argv[2],'w'))
-print(len(nights),min(nights),max(nights),os.path.getsize(sys.argv[2]))
+json.dump(nights,open(out,'w')); json.dump(detail,open(out_detail,'w'))
+print(len(nights),min(nights),max(nights),os.path.getsize(out_detail))

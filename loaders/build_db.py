@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build health.sqlite from the original files in ~/Desktop/laboratorios.
+"""Build health.sqlite from a person's original files, in the folder that the record's sources.json names.
 
 Usage:  python3 -I build_db.py [stage ...]
 Stages: apple cpap fit record docfacts chats archive sources fts   (default: all, in that order)

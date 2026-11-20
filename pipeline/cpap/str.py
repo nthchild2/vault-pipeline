@@ -1,5 +1,9 @@
 import struct,json,sys,os,datetime as dt,collections
-p=os.path.expanduser('~/Desktop/laboratorios/cpap/STR.edf')
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals   # where this person's originals are
+card=originals.need('cpap','the CPAP card from archive/')   # the CPAP card's folder, or None for someone with no CPAP
+out=originals.out('cpap/str.json')
+if not card: json.dump([],open(out,'w')); print('No CPAP card in sources.json: wrote an empty '+out); sys.exit()   # nothing to read is not an error
+p=os.path.join(card,'STR.edf')
 b=open(p,'rb').read()
 hdr=b[:256]; ns=int(hdr[252:256]); nrec=int(hdr[236:244]); drec=float(hdr[244:252])
 start=hdr[168:184].decode(); 
@@ -18,7 +22,7 @@ for r in range(nrec):
         rec[lab[i]]=[ (x-dmin[i])*g+pmin[i] for x in v]
     rec['_d']=(d0+dt.timedelta(days=r)).isoformat()
     days.append(rec)
-json.dump(days,open(sys.argv[1],'w'))
+json.dump(days,open(out,'w'))
 used=[d for d in days if d.get('Duration',[0])[0]>0]
 print(len(days),'days',len(used),'used',days[0]['_d'],days[-1]['_d'])
 for d in used[-5:]:

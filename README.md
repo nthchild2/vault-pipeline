@@ -13,6 +13,7 @@ The repository is the `health-data` folder, which sits inside the folder of orig
 | `loaders/build_db.py` | Builds `health.sqlite` in stages, one per source | Yes |
 | `loaders/archive.py` | Packs the originals into zip files and verifies every file by SHA-256 | Yes |
 | `pipeline/build2.py` | Writes the record file (`core.json`) and the document list that `build_db.py` loads | Yes |
+| `pipeline/originals.py` | Where a person's originals are, from `sources.json`, for the scripts below | Yes |
 | `pipeline/ah`, `cpap`, `spo2`, `watch` | Read the Apple Health export and the CPAP card into the files `build2.py` uses | Scripts only |
 | `pipeline/labs`, `extract` | Read lab values and facts out of document text | Scripts only |
 | `catalogue` | The lab catalogue: standard panels and tests, and the names reports print for them. Holds no one's data | Reference data |
@@ -83,6 +84,17 @@ python3 -I testvault/make.py /tmp/elena
 - ID documents, bank and payment details, and amounts are left out.
 - Where two sources disagree, both are kept.
 
-## Not yet moved to the record
+## The scripts that read the originals
 
-A few scripts in `pipeline/ah` and `pipeline/cpap` still name the folder of originals and the export folder directly. They hold no data about the person, and they should read `sources.json` like the rest.
+The scripts in `pipeline/ah`, `pipeline/cpap` and `pipeline/img` find a person's originals through `pipeline/originals.py`, which reads `sources.json` as the builders do. Each writes its usual file in `pipeline/` (or the path given as its argument), and a person without that source gets an empty file:
+
+```bash
+python3 -I pipeline/ah/all.py
+```
+
+- `ah/all.py`, `ah/ecg.py`, `ah/routes.py`: daily values, ECGs and workout routes from the Apple Health export, read from its folder or, when that is gone, from `apple_health_zip`.
+- `cpap/str.py` and `cpap/full.py`: the CPAP card's daily summary and each night's summary, including the pressure delivered (`d50`, `d95`) beside the pressure at the mask (`p50`, `p95`). The card has to be a folder; unpack it from the archive first if it is only there.
+- `img/us2jpg.py`: previews for the ultrasound and X-ray folders that match `scan_folder_pattern`.
+- `cpap/datalog.py` reads the card too, but nothing reads what it writes.
+
+`pipeline/spo2` and `pipeline/watch` still work from the retired dashboard's files, so they only run for the first vault.

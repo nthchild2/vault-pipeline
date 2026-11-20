@@ -5,7 +5,7 @@
 
 Two vaults: the made-up person from make.py, and a person with no data and no record. Bitácora's own tests open every screen on both.
 """
-import os, sys, glob, json, hashlib, sqlite3, tempfile, subprocess, unittest
+import os, sys, glob, json, hashlib, sqlite3, zipfile, tempfile, subprocess, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -102,6 +102,27 @@ class Vaults(unittest.TestCase):
         self.assertEqual(self.one("SELECT count(*) FROM events WHERE source_file IS NULL"), 2)   # events with no document are kept
         self.assertEqual(self.one("SELECT type FROM studies"), 'Ultrasound')
 
+    def test_the_record_quotes_live_numbers(self):
+        # the scripts in pipeline/ read her export from sources.json, and the record's text fills in numbers worked out from it
+        text = self.one("SELECT text FROM events WHERE title = 'A cold'")
+        self.assertNotIn('{', text)
+        self.assertRegex(text, r'was \d+ on the third day, against \d+ on average in August; she logged 75 workouts')
+
+    def test_the_export_is_read_from_its_archive_when_the_folder_is_gone(self):
+        hd = os.path.dirname(self.path); home = os.path.dirname(hd)
+        with tempfile.TemporaryDirectory() as t:
+            # the export archived the way loaders/archive.py does, under its folder's name, and no folder beside it
+            os.makedirs(os.path.join(t, 'archive')); os.makedirs(os.path.join(t, 'record'))
+            with zipfile.ZipFile(os.path.join(t, 'archive', 'apple-health.zip'), 'w', zipfile.ZIP_DEFLATED) as z:
+                for root, _, files in os.walk(os.path.join(home, 'apple_health_export')):
+                    for f in files: z.write(os.path.join(root, f), os.path.relpath(os.path.join(root, f), home))
+            with open(os.path.join(t, 'record', 'sources.json'), 'w') as fh:
+                json.dump(dict(originals=t, home_time_zone=make.HOME_TZ, apple_health='apple_health_export', apple_health_zip='archive/apple-health.zip'), fh)
+            out = os.path.join(t, 'all.json')
+            subprocess.run([sys.executable, '-I', os.path.join(hd, 'pipeline', 'ah', 'all.py'), out], env={**os.environ, 'VAULT_RECORD': os.path.join(t, 'record')},
+                           check=True, stdout=subprocess.DEVNULL)
+            with open(out) as a, open(os.path.join(hd, 'pipeline', 'ah', 'all.json')) as b: self.assertEqual(json.load(a), json.load(b))
+
     def test_no_optional_module_without_its_data(self):
         self.assertEqual(self.one('SELECT count(*) FROM modules'), 0)
 
@@ -119,6 +140,10 @@ class Vaults(unittest.TestCase):
                 and self.one(f'SELECT count(*) FROM "{t}"', self.empty)]
         self.assertEqual(full, [])
         self.assertEqual(self.one('SELECT count(*) FROM modules', self.empty), 0)
+        # with no sources, the scripts in pipeline/ wrote their empty files
+        pipe = os.path.join(os.path.dirname(self.empty_path), 'pipeline')
+        for f, empty in (('ah/all.json', {}), ('ah/ecg.json', []), ('ah/routes.json', []), ('cpap/str.json', []), ('cpap/nights2.json', {}), ('img/us_meta.json', [])):
+            with open(os.path.join(pipe, f), encoding='utf-8') as fh: self.assertEqual(json.load(fh), empty, f)
 
 
 if __name__ == '__main__':

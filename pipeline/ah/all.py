@@ -1,6 +1,8 @@
 import re,json,sys,collections,datetime as dt,os,glob,math
-root=os.path.expanduser('~/Desktop/laboratorios/apple_health_export_2026-11-07')
-out=sys.argv[1]
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals   # where this person's originals are
+X=originals.Files('apple_health','apple_health_zip')   # the Apple Health export, from its folder or, when that is gone, its archive
+out=originals.out('ah/all.json')
+if not X.here: json.dump({},open(out,'w')); print('No Apple Health export in sources.json: wrote an empty '+out); sys.exit()   # nothing to read is not an error
 attr=re.compile(r'(\w+)="([^"]*)"')
 P='HKQuantityTypeIdentifier'
 SUM={P+'StepCount':'steps',P+'ActiveEnergyBurned':'energy',P+'BasalEnergyBurned':'basal',P+'AppleExerciseTime':'exercise',P+'DistanceWalkingRunning':'distance',P+'DistanceCycling':'cycling',P+'FlightsClimbed':'flights',P+'AppleStandTime':'standmin',P+'TimeInDaylight':'daylight'}
@@ -12,7 +14,7 @@ events=[];bp=collections.defaultdict(dict);glu=[];workouts=[];rings=[];counts=co
 CAT={'HKCategoryTypeIdentifierHighHeartRateEvent':'High heart rate alert','HKCategoryTypeIdentifierLowCardioFitnessEvent':'Low cardio fitness alert','HKCategoryTypeIdentifierMindfulSession':'Mindful session','HKCategoryTypeIdentifierAudioExposureEvent':'Loud noise alert'}
 hand=collections.Counter()
 def parse(d): return dt.datetime.strptime(d[:19],'%Y-%m-%d %H:%M:%S')
-with open(os.path.join(root,'export.xml'),encoding='utf-8',errors='replace') as f:
+with X.open('export.xml') as f:
     wk=None
     for line in f:
         s=line.lstrip()

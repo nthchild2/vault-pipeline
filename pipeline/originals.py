@@ -1,0 +1,73 @@
+"""Where this person's originals are, for the scripts in pipeline/. Read from the record's sources.json, as the builders read it.
+
+  import originals                       (after putting pipeline/ on sys.path)
+  originals.source('cpap')               the folder, or None when the person has no such source
+  originals.Files('apple_health', 'apple_health_zip')   a source's files, from its folder or from its archive when the folder is gone
+  originals.scan_folders()               the folders of scans that match sources.json's scan_folder_pattern, with the date each name carries
+
+Nothing about the person is written here. VAULT_RECORD names another person's record folder.
+"""
+import os, io, json, glob, fnmatch, zipfile
+
+HD = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # health-data
+REC = os.environ.get('VAULT_RECORD') or os.path.join(HD, 'record')
+SRC = json.load(open(os.path.join(REC, 'sources.json'), encoding='utf-8'))
+HOME = os.path.expanduser(SRC['originals'])
+PIPE = os.path.join(HD, 'pipeline')
+
+
+def source(key):
+    """The path of a source inside the folder of originals, or None when sources.json doesn't name one."""
+    return os.path.join(HOME, SRC[key]) if SRC.get(key) else None
+
+
+def need(key, unpack=None):
+    """The folder of a source the person has, or None when they have none. A source that is named but not on disk stops the script,
+    since its output would come out empty by mistake."""
+    p = source(key)
+    if p and not os.path.isdir(p):
+        raise SystemExit(f'{key}: {p} is not here' + (f'. Unpack {unpack} there first' if unpack else ''))
+    return p
+
+
+class Files:
+    """A source's files by their path inside it ('export.xml', 'electrocardiograms/a.csv'), read from its folder, or from its archive
+    when the folder is gone. here is False when the person has neither."""
+    def __init__(self, folder_key, zip_key=None):
+        self.folder = source(folder_key); self.zip = None; self.prefix = ''
+        if self.folder and os.path.isdir(self.folder): return
+        z = source(zip_key) if zip_key else None
+        if z and os.path.exists(z):
+            self.zip = zipfile.ZipFile(z)
+            top = os.path.basename(self.folder or '') + '/'
+            self.prefix = top if any(n.startswith(top) for n in self.zip.namelist()) else ''
+        elif self.folder:
+            raise SystemExit(f'{folder_key}: neither {self.folder} nor its archive is here')
+        self.folder = None
+
+    @property
+    def here(self): return bool(self.folder or self.zip)
+
+    def names(self, pattern):
+        if self.folder: return sorted(os.path.relpath(p, self.folder) for p in glob.glob(os.path.join(self.folder, pattern)))
+        if self.zip: return sorted(n[len(self.prefix):] for n in self.zip.namelist() if n.startswith(self.prefix) and fnmatch.fnmatch(n[len(self.prefix):], pattern))
+        return []
+
+    def open(self, name):
+        """A text file, decoded as UTF-8 with bad bytes replaced."""
+        if self.folder: return open(os.path.join(self.folder, name), encoding='utf-8', errors='replace')
+        return io.TextIOWrapper(self.zip.open(self.prefix + name), encoding='utf-8', errors='replace')
+
+
+def scan_folders():
+    """(folder name, date) for each folder of scans that matches scan_folder_pattern: the name is <starts><date><ends>."""
+    pat = SRC.get('scan_folder_pattern') or {}
+    if not pat or not os.path.isdir(HOME): return []
+    a, b = pat['starts'], pat['ends']
+    return [(d, d[len(a):len(d) - len(b)]) for d in sorted(os.listdir(HOME)) if d.startswith(a) and d.endswith(b) and os.path.isdir(os.path.join(HOME, d))]
+
+
+def out(default, i=1):
+    """Where a script writes: its argument, or its usual file beside it in pipeline/."""
+    import sys
+    return sys.argv[i] if len(sys.argv) > i else os.path.join(PIPE, default)
