@@ -15,6 +15,7 @@ The repository is the `health-data` folder, which sits inside the folder of orig
 | `pipeline/build2.py` | Writes the record file (`core.json`) and the document list that `build_db.py` loads | Yes |
 | `pipeline/ah`, `cpap`, `spo2`, `watch` | Read the Apple Health export and the CPAP card into the files `build2.py` uses | Scripts only |
 | `pipeline/labs`, `extract` | Read lab values and facts out of document text | Scripts only |
+| `catalogue` | The lab catalogue: standard panels and tests, and the names reports print for them. Holds no one's data | Reference data |
 | `pipeline/img` | Read scan headers and make slice previews | Scripts only |
 | `pipeline/*.swift`, `pipeline/tools` | Text recognition and PDF tools for macOS (Vision, PDFKit) | Source only, not the built tools |
 | `record/` | The person: profile, treatments, timeline edits, where their originals are, and how each batch of documents was read | No |

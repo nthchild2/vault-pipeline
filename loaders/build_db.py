@@ -46,8 +46,8 @@ def cols_of(t): return [r[1] for r in con.execute(f'PRAGMA table_info("{t}")')]
 # under keys that start with 'apple_health.'. Each stage replaces only its own rows
 FACTS = 'CREATE TABLE IF NOT EXISTS profile_facts (key TEXT PRIMARY KEY, value TEXT, basis TEXT, source TEXT, source_file TEXT, as_of TEXT, note TEXT, label TEXT, section TEXT)'
 APPLE_FACT = 'apple_health.'
-# one table of appointments. source says which list a row came from: 'record' (calendar, email, messages, maps) or 'doctoralia' (the booking
-# site's own list and its emails). Columns after source belong to one of them and are empty for the other
+# one table of appointments. source says which list a row came from: 'record' (calendar, email, messages, maps), 'doctoralia' (the booking
+# site's own list and its emails) or 'sessions' (therapy session dates kept from chats). Columns after source belong to some lists only
 APPOINTMENTS = '''CREATE TABLE IF NOT EXISTS appointments (date TEXT, time TEXT, start TEXT, who TEXT, kind TEXT, place TEXT, status TEXT, basis TEXT, source TEXT,
     import_id TEXT, specialty TEXT, online INTEGER, service TEXT, mail_status TEXT, site_list TEXT, emails INTEGER, in_record TEXT)'''
 con.execute('CREATE TABLE IF NOT EXISTS _about (key TEXT PRIMARY KEY, value TEXT)')
@@ -402,13 +402,12 @@ def load_record():
     CREATE TABLE followups (level TEXT, title TEXT, found TEXT, gap TEXT, ask TEXT, date TEXT, source_file TEXT, reported INTEGER);
     CREATE TABLE studies (date TEXT, type TEXT, name TEXT, result TEXT, source_file TEXT, state TEXT,
       image_id TEXT, image_title TEXT, modality TEXT, report_file TEXT, summary TEXT, has_report INTEGER, rot_dir TEXT, rot_n INTEGER, rot_label TEXT);
-    CREATE TABLE serology (test TEXT, dates TEXT, result TEXT, state TEXT);
-    CREATE TABLE catecholamines (marker TEXT, apr_2024 TEXT, apr_range TEXT, sep_2024 TEXT, sep_range TEXT, high INTEGER);
     ''')
     # ---- every result in one table: numeric labs, word results, hand-read panels, email-only results
     con.execute("""CREATE TABLE results (id INTEGER PRIMARY KEY, date TEXT, panel TEXT, test TEXT, test_es TEXT, test_key TEXT, kind TEXT,
         value_num REAL, value_text TEXT, unit TEXT, ref TEXT, ref_low REAL, ref_high REAL, flag TEXT, specimen TEXT, method TEXT,
-        source TEXT, source_file TEXT, source_note TEXT, copies TEXT, raw TEXT, verified INTEGER)""")
+        source TEXT, source_file TEXT, source_note TEXT, copies TEXT, raw TEXT, verified INTEGER,
+        std_panel TEXT, std_test TEXT, std_rank INTEGER, std_value TEXT)""")
     texts = {}
     for sub in ('txt', 'txt2', 'ocr'):   # a scanned report has only recognised text
         for f in glob.glob(os.path.join(PIPE, sub, '*.txt')): texts.setdefault(os.path.basename(f)[:-4], open(f, errors='replace').read())
@@ -431,6 +430,7 @@ def load_record():
                   q.get('unit'), q.get('ref'), q.get('ref_low'), q.get('ref_high'), q.get('flag'), q.get('specimen'), q.get('method'), src, q.get('file'), q.get('source_note') or q.get('note'),
                   json.dumps(q.get('copies') or []), q.get('raw'), ok(q.get('file'), q.get('raw')) if src == 'document' else None))
     con.executemany('INSERT INTO results (date,panel,test,test_es,test_key,kind,value_num,value_text,unit,ref,ref_low,ref_high,flag,specimen,method,source,source_file,source_note,copies,raw,verified) VALUES (' + ','.join('?' * 21) + ')', R)
+    catalogue_results()
     con.execute("""CREATE TABLE lab_reports AS
         SELECT date, coalesce(source_file, source_note) AS report, source AS source_kind, count(*) AS results,
                sum(flag IN ('high','low','abnormal','positive')) AS flagged, group_concat(DISTINCT panel) AS panels
@@ -464,8 +464,6 @@ def load_record():
     con.executemany('INSERT INTO followups VALUES (?,?,?,?,?,?,?,?)', [(f['level'], f['title'], f.get('found'), f.get('gap'), f.get('ask'), f.get('date'), f.get('file'), 1 if f.get('reported') else 0) for f in C['followup']])
     con.executemany('INSERT INTO studies (date, type, name, result, source_file, state) VALUES (?,?,?,?,?,?)', [(s.get('d'), s.get('type'), s.get('name'), s.get('result'), s.get('file'), s.get('state')) for s in C['studies']])
     attach_scans(C['img']['studies'])
-    con.executemany('INSERT INTO serology VALUES (?,?,?,?)', [(s['name'], s['dates'], s['result'], s.get('state')) for s in C['serology']])
-    con.executemany('INSERT INTO catecholamines VALUES (?,?,?,?,?,?)', [(c['name'], c.get('apr'), c.get('aprRange'), c.get('sep'), c.get('sepRange'), 1 if c.get('high') else 0) for c in C['catechol']])
     # documents with full extracted text (the list already leaves out ID, bank and payment files)
     con.execute('CREATE TABLE documents (file TEXT PRIMARY KEY, kind TEXT, date TEXT, title TEXT, pages INTEGER, duplicates INTEGER, text TEXT, text_source TEXT)')
     for d in work('docs_list.json', empty=[]):
@@ -527,6 +525,21 @@ def load_record():
     con.execute('CREATE INDEX ix_results ON results(test_key, date)'); con.execute('CREATE INDEX ix_events ON events(date)')
     log('record done', con.execute('SELECT count(*) FROM results').fetchone()[0], 'results')
 
+CATALOGUE = os.path.join(HD, 'catalogue', 'labs.json')
+def catalogue_results():
+    """Give each result the catalogue's standard test and panel, matched on the name the report printed, and one wording for a result in words.
+    std_rank orders panels and the tests within them as the catalogue lists them."""
+    if not os.path.exists(CATALOGUE): return
+    K = json.load(open(CATALOGUE, encoding='utf-8')); words = {k.lower(): v for k, v in K.get('values', {}).items()}
+    for i, panel in enumerate(K.get('panels', [])):
+        for j, t in enumerate(panel['tests']):
+            for name in t['printed']:
+                con.execute('UPDATE results SET std_panel=?, std_test=?, std_rank=? WHERE lower(test)=lower(?)', (panel['name'], t['name'], i * 1000 + j, name))
+    for raw, std in words.items():
+        con.execute('UPDATE results SET std_value=? WHERE std_test IS NOT NULL AND lower(trim(value_text))=?', (std, raw))
+    con.execute('UPDATE results SET std_value=value_text WHERE std_test IS NOT NULL AND std_value IS NULL AND value_text IS NOT NULL')
+    log('catalogue', con.execute('SELECT count(*) FROM results WHERE std_test IS NOT NULL').fetchone()[0], 'results matched to a standard test')
+
 SCAN_TYPE = {'CBCT': 'Cone-beam CT'}   # how a scan's modality is written in the list of studies, where the two differ
 def attach_scans(scans):
     """Fill the image columns of the study each scan belongs to: same day and same kind. A scan with no study listed gets a row of its own."""
@@ -553,15 +566,17 @@ def load_kept():
     for x in kept('contacts.json'):
         con.execute('INSERT INTO contacts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (x['name'], x.get('role'), '; '.join(x.get('phones') or []) or None, '; '.join(x.get('emails') or []) or None, x.get('organization'),
                     x.get('title'), '; '.join(x.get('links') or []) or None, x.get('care_team'), x.get('shared_by'), x.get('shared_on'), x.get('basis'), json.dumps(x['card'], ensure_ascii=False) if x.get('card') else None))
-    con.execute('CREATE TABLE therapy_sessions (clinician TEXT, date TEXT)')
-    con.executemany('INSERT INTO therapy_sessions VALUES (?,?)', [(x['clinician'], x['date']) for x in kept('sessions.json')])
+    # the dates of therapy sessions, kept from the chats with the clinician: appointments that took place
+    con.execute(APPOINTMENTS); con.execute("DELETE FROM appointments WHERE source='sessions'")
+    con.executemany("INSERT INTO appointments (date, who, kind, status, basis, source) VALUES (?,?,'therapy session','took place','a session date kept from the chats','sessions')",
+                    [(x['date'], x['clinician']) for x in kept('sessions.json')])
     con.execute('CREATE TABLE images (file TEXT PRIMARY KEY, origin TEXT, sent TEXT, kind TEXT, title TEXT, fields TEXT, note TEXT, text TEXT)')
     for r in kept('images.json'):
         con.execute('INSERT INTO images VALUES (?,?,?,?,?,?,?,?)', (r['file'], r['origin'], r['sent'], r['kind'], r['title'], json.dumps(r['fields'], ensure_ascii=False), r.get('note'), r.get('text')))
     con.execute('CREATE TABLE vital_signs (time TEXT, systolic REAL, diastolic REAL, pulse REAL, resp_rate REAL, temp_c REAL, weight_kg REAL, height_cm REAL, source TEXT, source_file TEXT, note TEXT)')
     for v in kept('vitals.json'):
         con.execute('INSERT INTO vital_signs VALUES (?,?,?,?,?,?,?,?,?,?,?)', (v['time'], v.get('systolic'), v.get('diastolic'), v.get('pulse'), v.get('resp_rate'), v.get('temp_c'), v.get('weight_kg'), v.get('height_cm'), v.get('source'), v.get('source_file'), v.get('note')))
-    log('kept', con.execute('SELECT count(*) FROM contacts').fetchone()[0], 'contacts,', con.execute('SELECT count(*) FROM therapy_sessions').fetchone()[0], 'session dates')
+    log('kept', con.execute('SELECT count(*) FROM contacts').fetchone()[0], 'contacts,', con.execute("SELECT count(*) FROM appointments WHERE source='sessions'").fetchone()[0], 'session dates')
 
 # ---------------------------------------------------------------- data sets prepared in the personal database (12 Nov 2026)
 def load_imported():
@@ -1179,6 +1194,12 @@ def merge_duplicates():
         if 'start_utc' in keep: con.execute('ALTER TABLE appointments ADD COLUMN start_utc INTEGER')
         con.execute(f"INSERT INTO appointments ({', '.join(keep)}, source) SELECT {', '.join(keep)}, 'record' FROM appointments_before_merge")
         con.execute('DROP TABLE appointments_before_merge'); log('merged', 'appointments gained a source column')
+    if is_table('therapy_sessions') and is_table('appointments'):
+        con.execute("DELETE FROM appointments WHERE source='sessions'")
+        con.execute("INSERT INTO appointments (date, who, kind, status, basis, source) SELECT date, clinician, 'therapy session', 'took place', 'a session date kept from the chats', 'sessions' FROM therapy_sessions")
+        con.execute('DROP TABLE therapy_sessions'); log('merged', 'therapy_sessions into appointments')
+    for t in ('serology', 'catecholamines'):   # panels kept as tables of their own; their results are in results, with a standard panel
+        if is_table(t) and is_table('results') and 'std_panel' in cols_of('results'): con.execute(f'DROP TABLE {t}'); log('merged', t, 'is read from results')
     if is_table('doctoralia_appointments'):
         con.execute(APPOINTMENTS)
         old = cols_of('doctoralia_appointments'); keep = [c for c in old if c not in ('doctor',)]
@@ -1201,9 +1222,24 @@ def old_names():
     if 'image_id' in (cols_of('studies') if is_table('studies') else []):
         if is_table('imaging_studies'): con.execute('DROP TABLE imaging_studies')
         view('imaging_studies', 'SELECT image_id AS id, image_title AS title, date, modality, report_file, summary, has_report, rot_dir, rot_n, rot_label FROM studies WHERE image_id IS NOT NULL', ['studies'])
+    view('therapy_sessions', "SELECT who AS clinician, date FROM appointments WHERE source = 'sessions'", ['appointments'])
     utc = ', start_utc' if is_table('appointments') and 'start_utc' in cols_of('appointments') else ''
     view('doctoralia_appointments', f"""SELECT date, time, start, who AS doctor, specialty, place, online, service, status, basis, mail_status, site_list, emails, in_record{utc}
         FROM appointments WHERE source = 'doctoralia'""", ['appointments'])
+
+MODULES = [   # tables that only some people will have, grouped as optional modules. A reader shows a module only when its tables are there
+    ('teeth', 'Teeth', ['dental'], 'Findings and treatment per tooth, from a dentist\'s quote or chart.'),
+    ('own_words', 'Your own words', ['own_words'], 'What the person wrote at the time (posts, a message) or declared on a form. Never a finding.'),
+    ('health_searches', 'Health searches', ['worry_daily', 'worry_monthly', 'worry_episodes', 'worry_themes', 'worry_illnesses', 'worry_medicine_searches', 'worry_medicines'],
+     'Counts of health searches from a search history: by day and month, runs of heavy searching, themes and illnesses named. No search text beyond a few examples per run.'),
+    ('time_online', 'Time online', ['online_moments', 'online_nights', 'online_monthly', 'online_hourly', 'online_vs_measured'],
+     'When the person was active online, from account activity: the last and first moments of each night, set beside measured sleep.'),
+]
+def name_modules():
+    drop('modules'); con.execute('CREATE TABLE modules (name TEXT PRIMARY KEY, title TEXT, tables TEXT, about TEXT)')
+    for name, title, tables, about in MODULES:
+        held = [t for t in tables if is_table(t) and con.execute(f'SELECT 1 FROM "{t}" LIMIT 1').fetchone()]   # a module counts when it holds something
+        if held: con.execute('INSERT INTO modules VALUES (?,?,?,?)', (name, title, ', '.join(held), about))
 
 NEEDS = {'apple': AH, 'cpap': CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
 meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
@@ -1215,6 +1251,7 @@ for st_ in STAGES:
 merge_duplicates(); con.commit()   # a vault built before the merge, or by a run that skipped a stage, gets the merged shape
 if 'times' not in STAGES: log('stage', 'times'); load_times(); con.commit()   # every build ends by giving each time its universal form
 old_names(); con.commit()   # the names the tables had before the merge, as views, for readers that still use them
+name_modules(); con.commit()   # which optional modules this vault has
 meta('built', dt.datetime.now().isoformat(timespec='seconds')); meta('build_state', 'done'); con.commit()
 con.execute('PRAGMA wal_checkpoint(TRUNCATE)'); con.execute('VACUUM'); con.close()
 log('done', DB, round(os.path.getsize(DB) / 1e6), 'MB')

@@ -12,6 +12,8 @@
 !/pipeline/*/*.py
 !/pipeline/*/*.swift
 !/pipeline/*/*.js
+# reference data that holds no one's data: the lab catalogue
+!/catalogue/*.json
 
 # never: the record (profile, treatments, timeline, readings), the vault, previews, and anything Python caches
 /record/

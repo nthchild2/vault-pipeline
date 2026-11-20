@@ -1,0 +1,40 @@
+{
+  "about": "The standard lab catalogue: panels, the tests in each, and the names a report may print for a test. A result whose printed name is listed here gets the standard test and panel (results.std_test, std_panel). Names are matched without regard to case. Values gives one wording for results that are words. This file holds no one's data; add names as new reports bring them.",
+  "values": {
+    "no reactivo": "Non-reactive", "non-reactive": "Non-reactive", "nonreactive": "Non-reactive",
+    "reactivo": "Reactive", "reactive": "Reactive",
+    "negativo": "Negative", "negative": "Negative",
+    "positivo": "Positive", "positive": "Positive"
+  },
+  "panels": [
+    {
+      "name": "Urine catecholamines, 24 h",
+      "tests": [
+        {"name": "Metanephrine", "printed": ["Metanephrine"]},
+        {"name": "Normetanephrine", "printed": ["Normetanephrine"]},
+        {"name": "Total metanephrines", "printed": ["Total metanephrines"]},
+        {"name": "Epinephrine", "printed": ["Adrenaline (epinephrine)"]},
+        {"name": "Norepinephrine", "printed": ["Noradrenaline (norepinephrine)"]},
+        {"name": "Dopamine", "printed": ["Dopamine"]},
+        {"name": "Vanillylmandelic acid", "printed": ["Vanillylmandelic acid (VMA)"]}
+      ]
+    },
+    {
+      "name": "Infection tests",
+      "tests": [
+        {"name": "HIV", "printed": ["Anticuerpos anti-HIV 1-2/ antígeno P24", "Anticuerpos contra el VIH-1 y el VIH-2", "Antígeno p24 del VIH-1", "HIV 1/2 antibodies, rapid", "HIV PRINCIPAL",
+          "HIV-1/2 antibodies", "HIV-1/2 p24 antigen", "HIV-1/2 p24 antigen and antibodies", "Interpretación Prueba de VIH", "Prueba de Ag p24/Ac anti-VIH 1/2", "Prueba de anticuerpos anti VIH 1/2"]},
+        {"name": "Hepatitis A IgM", "printed": ["Hepatitis A IgM (HAV-M)"]},
+        {"name": "Hepatitis A antibodies, total", "printed": ["Hepatitis A antibodies, total (HAV-Total)"]},
+        {"name": "Hepatitis B core IgM", "printed": ["Hepatitis B core IgM"]},
+        {"name": "Hepatitis B surface antigen", "printed": ["Hepatitis B surface antigen", "Prueba de antigeno \"s\" del VHB"]},
+        {"name": "Hepatitis C antibodies", "printed": ["Hepatitis C antibodies, rapid", "Hepatitis C antibodies, total", "Prueba de anticuerpos anti-VHC"]},
+        {"name": "Syphilis", "printed": ["Syphilis (T. pallidum) antibodies, rapid", "Prueba de anticuerpos anti-T.pallidum", "VDRL"]},
+        {"name": "SARS-CoV-2 antigen", "printed": ["SARS-CoV-2 antigen, rapid test"]},
+        {"name": "Urine culture", "printed": ["Urine culture, bacterial isolation"]},
+        {"name": "Semen culture", "printed": ["Semen culture, bacterial isolation"]},
+        {"name": "Urethral culture", "printed": ["Urethral culture, bacterial isolation"]}
+      ]
+    }
+  ]
+}
