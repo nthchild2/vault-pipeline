@@ -13,13 +13,17 @@ account numbers, and the CT viewer link file in any .meta folder.
 """
 import os, re, sys, json, glob, zlib, struct, sqlite3, unicodedata, datetime as dt, collections, xml.etree.ElementTree as ET
 
-HD = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # health-data, the folder this one sits in
-REC = os.environ.get('VAULT_RECORD') or os.path.join(HD, 'record')
+HD = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # this repository: the code, and the lab catalogue
+# the person's folder: their record, the files worked out from their originals, previews and the vault. VAULT_HOME names it; without it,
+# it is this repository's folder, as for the first vault
+ME = os.path.abspath(os.environ.get('VAULT_HOME') or HD)
+REC = os.environ.get('VAULT_RECORD') or os.path.join(ME, 'record')
 SRC = json.load(open(os.path.join(REC, 'sources.json'), encoding='utf-8'))   # where this person's originals are, and their home time zone
 HOME = os.path.expanduser(SRC['originals'])
 in_originals = lambda k: os.path.join(HOME, SRC[k]) if SRC.get(k) else None   # None: this person has no such source
-DB = os.path.join(HD, 'health.sqlite')
-PIPE = os.path.join(HD, 'pipeline')
+DB = os.path.join(ME, 'health.sqlite')
+PIPE = os.path.join(ME, 'pipeline')   # files worked out from the originals
+sys.path.insert(0, os.path.join(HD, 'pipeline')); import originals   # the Apple export from its folder or its archive
 AH = in_originals('apple_health')
 AH_ZIP = in_originals('apple_health_zip')   # the archived export; route files can be read straight from it
 AH_EARLIER = in_originals('apple_health_earlier')   # records an earlier export held and the latest one no longer does, as small export-format files
@@ -92,7 +96,8 @@ def load_apple():
         con.executemany('INSERT INTO record_meta VALUES (?,?,?)', meta_rows); meta_rows.clear()
         con.executemany('INSERT INTO hrv_beats VALUES (?,?,?)', beat_rows); beat_rows.clear()
     stack = []; root = None; zg = None; zi = 0
-    for ev, el in ET.iterparse(os.path.join(AH, 'export.xml'), events=('start', 'end')):
+    X = originals.Files('apple_health', 'apple_health_zip')   # the export's folder or, when that is gone, its archive
+    for ev, el in ET.iterparse(X.open('export.xml', binary=True), events=('start', 'end')):
         tag = el.tag
         if root is None: root = el
         if ev == 'start':
@@ -155,10 +160,10 @@ def load_apple():
     log('records done', rid, 'correlations', n_corr, 'workouts', n_wk)
     # ECG
     con.execute('CREATE TABLE ecg (id INTEGER PRIMARY KEY, file TEXT, recorded TEXT, classification TEXT, symptoms TEXT, software TEXT, device TEXT, sample_rate_hz REAL, lead TEXT, unit TEXT, n_samples INTEGER, samples BLOB)')
-    ecgs = sorted(glob.glob(os.path.join(AH, 'electrocardiograms', '*.csv')))   # none for someone who never recorded one
+    ecgs = X.names('electrocardiograms/*.csv')   # none for someone who never recorded one
     for i, p in enumerate(ecgs, 1):
         m = {}; vals = []
-        for line in open(p, encoding='utf-8-sig', errors='replace'):
+        for line in X.open(p, encoding='utf-8-sig'):
             line = line.strip()
             if not line: continue
             parts = [x.strip().strip('"') for x in line.split(',', 1)]
@@ -179,7 +184,7 @@ def load_apple():
       FROM records WHERE value IS NOT NULL AND corr_id IS NULL GROUP BY type, day, unit;
     ''')
     con.execute(VIEW_BLOOD_PRESSURE); con.execute(VIEW_SLEEP_STAGES)   # defined with the universal-time stage, below
-    meta('apple_export', AH); meta('apple_records', rid)
+    meta('apple_export', X.where); meta('apple_records', rid)
     load_apple_earlier()
 
 def load_apple_routes():
@@ -270,7 +275,7 @@ def load_cpap_earlier():
     if 'file' not in cols:
         con.execute('ALTER TABLE cpap_str ADD COLUMN file TEXT'); con.execute("UPDATE cpap_str SET file='STR.edf'")
     con.execute("DELETE FROM cpap_str WHERE file <> 'STR.edf'")
-    for p in sorted(glob.glob(os.path.join(CPAP_EARLIER, 'STR*.edf')), reverse=True):   # newest copy first
+    for p in sorted(glob.glob(os.path.join(CPAP_EARLIER, 'STR*.edf')), reverse=True) if CPAP_EARLIER else []:   # newest copy first; most people keep none
         have = {r[0] for r in con.execute('SELECT DISTINCT date FROM cpap_str')}
         rows = str_rows(p); last = max(r[0] for r in rows)   # a copy's last day was still in progress when the card was read
         add = [r + (os.path.basename(p),) for r in rows if r[0] not in have and r[0] != last]
@@ -280,7 +285,7 @@ def load_cpap_earlier():
     # settings files and logs as they stood when an earlier copy was made (only the ones that differ from the latest card copy are kept)
     if con.execute("SELECT 1 FROM sqlite_master WHERE name='cpap_files'").fetchone():
         con.execute("DELETE FROM cpap_files WHERE path LIKE 'cpap-earlier/%'")
-        for p in sorted(glob.glob(os.path.join(CPAP_EARLIER, 'SETTINGS-*', '*'))):
+        for p in sorted(glob.glob(os.path.join(CPAP_EARLIER, 'SETTINGS-*', '*'))) if CPAP_EARLIER else []:
             b = open(p, 'rb').read(); rel = os.path.relpath(p, HOME)
             try: txt = b.decode('ascii')
             except UnicodeDecodeError: txt = None
@@ -366,7 +371,7 @@ def load_record():
     con.execute('CREATE TABLE care_team (name TEXT, role TEXT, organization INTEGER, note TEXT, match TEXT, basis TEXT, source TEXT)')
     con.execute('CREATE TABLE profile_devices (name TEXT, detail TEXT, basis TEXT, source TEXT)')
     con.execute('CREATE TABLE surgeries (name TEXT, date TEXT, date_note TEXT, detail TEXT, by TEXT, "where" TEXT, basis TEXT, source TEXT, source_file TEXT)')
-    pf = os.path.join(HD, 'profile.json')
+    pf = os.path.join(ME, 'profile.json')
     if os.path.exists(pf):
         P = json.load(open(pf, encoding='utf-8'))
         con.executemany('INSERT INTO profile_facts VALUES (?,?,?,?,?,?,?,?,?)', [(f['key'], f.get('value'), f.get('basis'), f.get('source'), f.get('source_file'), f.get('as_of'), f.get('note'), f.get('label'), f.get('section')) for f in P.get('facts', [])])
@@ -390,7 +395,7 @@ def load_record():
     # pictures that belong with the scans and are not a series of slices: a view rebuilt from one, or a loose image. The record lists them
     ip = os.path.join(REC, 'imaging.json'); extras = json.load(open(ip, encoding='utf-8')).get('extras', []) if os.path.exists(ip) else []
     con.executemany('INSERT INTO imaging_extras VALUES (?,?,?,?,?)', [(x.get('study'), x['kind'], x['path'], x['title'], x.get('note')) for x in extras])
-    meta('imaging_previews', os.path.join(HD, 'previews', 'imaging'))
+    meta('imaging_previews', os.path.join(ME, 'previews', 'imaging'))
     dn = C.get('dental') or {}
     con.execute('CREATE TABLE dental (tooth TEXT, finding TEXT, treatment TEXT, kind TEXT, source_file TEXT, source_title TEXT)')
     con.executemany('INSERT INTO dental VALUES (?,?,?,?,?,?)', [(k, v['dx'], v['tx'], v['kind'], dn.get('file'), f"{dn.get('dentist', '')} quote, {dn.get('date', 'undated').lower()}") for k, v in (dn.get('teeth') or {}).items()])
@@ -443,7 +448,7 @@ def load_record():
         UNION ALL SELECT date, 'lab', 'Lab results: ' || coalesce(panels,'tests'), results || ' results, ' || coalesce(flagged,0) || ' flagged', report, 0 FROM lab_reports
         ORDER BY date""")
     # conditions: from the editable profile when it lists them, otherwise from the older build data
-    PC = json.load(open(os.path.join(HD, 'profile.json'), encoding='utf-8')).get('conditions') if os.path.exists(os.path.join(HD, 'profile.json')) else None
+    PC = json.load(open(os.path.join(ME, 'profile.json'), encoding='utf-8')).get('conditions') if os.path.exists(os.path.join(ME, 'profile.json')) else None
     if PC:
         con.executemany('INSERT INTO conditions VALUES (?,?,?,?,?,?,?,?)', [(c['name'], c.get('since'), c.get('status'), 1 if c.get('basis') == 'reported' else 0, c.get('state', 'active'), c.get('basis'),
                                                                           json.dumps(c.get('match') or [], ensure_ascii=False), json.dumps(c.get('metrics') or [])) for c in PC])
@@ -481,7 +486,7 @@ def load_record():
         elif d.get('w'): txt = ''; src = f"withheld ({d['w']})"   # insurer letters that are mostly amounts, and policy pages
         con.execute('INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?,?)', (unicodedata.normalize('NFC', d['f']), d['k'], d.get('d'), d['t'], d.get('p'), d.get('dup'), txt, src))
     # DICOM headers (pixels stay in the original files)
-    sys.path.insert(0, os.path.join(PIPE, 'img')); import dcmscan
+    sys.path.insert(0, os.path.join(HD, 'pipeline', 'img')); import dcmscan
     con.execute('CREATE TABLE dicom_files (path TEXT PRIMARY KEY, study TEXT, series TEXT, series_number TEXT, instance INTEGER, date TEXT, modality TEXT, body_part TEXT, rows INTEGER, cols INTEGER, pixel_spacing TEXT, slice_thickness TEXT, frames TEXT, transfer_syntax TEXT)')
     n = 0
     # every scan folder: those named in the record's sources, and each one whose name fits its pattern (one per study downloaded from a results viewer)
@@ -1264,7 +1269,7 @@ def name_modules():
         held = [t for t in tables if is_table(t) and con.execute(f'SELECT 1 FROM "{t}" LIMIT 1').fetchone()]   # a module counts when it holds something
         if held: con.execute('INSERT INTO modules VALUES (?,?,?,?)', (name, title, ', '.join(held), about))
 
-NEEDS = {'apple': AH, 'cpap': CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
+NEEDS = {'apple': AH if AH and os.path.isdir(AH) else AH_ZIP, 'cpap': CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
 meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
 merge_duplicates(); con.commit()   # a vault built before the merge: its tables take the merged shape before any stage writes to them
 for st_ in STAGES:

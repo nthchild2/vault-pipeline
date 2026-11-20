@@ -108,28 +108,51 @@ class Vaults(unittest.TestCase):
         self.assertNotIn('{', text)
         self.assertRegex(text, r'was \d+ on the third day, against \d+ on average in August; she logged 75 workouts')
 
-    def test_the_export_is_read_from_its_archive_when_the_folder_is_gone(self):
-        hd = os.path.dirname(self.path); home = os.path.dirname(hd)
+    def test_the_export_kept_as_given_and_read_from_the_zip(self):
+        person = os.path.dirname(self.path); home = os.path.join(person, 'originals')
+        self.assertEqual(os.listdir(home), ['apple-health-2026-11-01.zip'])   # named by its export date, never unpacked
+        with open(os.path.join(person, 'record', 'sources.json')) as fh: src = json.load(fh)
+        self.assertEqual((src['home_time_zone'], src['apple_health_zip']), ('America/Bogota', 'apple-health-2026-11-01.zip'))   # the zone her watch named most
+
+    def test_the_export_reads_the_same_from_a_folder(self):
+        person = os.path.dirname(self.path); code = os.path.join(os.path.dirname(person), 'code')
         with tempfile.TemporaryDirectory() as t:
-            # the export archived the way loaders/archive.py does, under its folder's name, and no folder beside it
-            os.makedirs(os.path.join(t, 'archive')); os.makedirs(os.path.join(t, 'record'))
-            with zipfile.ZipFile(os.path.join(t, 'archive', 'apple-health.zip'), 'w', zipfile.ZIP_DEFLATED) as z:
-                for root, _, files in os.walk(os.path.join(home, 'apple_health_export')):
-                    for f in files: z.write(os.path.join(root, f), os.path.relpath(os.path.join(root, f), home))
+            with zipfile.ZipFile(os.path.join(person, 'originals', 'apple-health-2026-11-01.zip')) as z: z.extractall(t)
+            os.makedirs(os.path.join(t, 'record'))
             with open(os.path.join(t, 'record', 'sources.json'), 'w') as fh:
-                json.dump(dict(originals=t, home_time_zone=make.HOME_TZ, apple_health='apple_health_export', apple_health_zip='archive/apple-health.zip'), fh)
+                json.dump(dict(originals=t, home_time_zone=make.HOME_TZ, apple_health='apple_health_export'), fh)
             out = os.path.join(t, 'all.json')
-            subprocess.run([sys.executable, '-I', os.path.join(hd, 'pipeline', 'ah', 'all.py'), out], env={**os.environ, 'VAULT_RECORD': os.path.join(t, 'record')},
+            subprocess.run([sys.executable, '-I', os.path.join(code, 'pipeline', 'ah', 'all.py'), out], env={**os.environ, 'VAULT_RECORD': os.path.join(t, 'record')},
                            check=True, stdout=subprocess.DEVNULL)
-            with open(out) as a, open(os.path.join(hd, 'pipeline', 'ah', 'all.json')) as b: self.assertEqual(json.load(a), json.load(b))
+            with open(out) as a, open(os.path.join(person, 'pipeline', 'ah', 'all.json')) as b: self.assertEqual(json.load(a), json.load(b))
+
+    def test_intake_tells_exports_apart(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'loaders')); import intake
+        with tempfile.TemporaryDirectory() as t:
+            def zipped(name, files):
+                p = os.path.join(t, name)
+                with zipfile.ZipFile(p, 'w') as z:
+                    for f in files: z.writestr(f, 'x')
+                return p
+            self.assertEqual(intake.recognise(zipped('export.zip', ['apple_health_export/export.xml', 'apple_health_export/export_cda.xml'])), ('apple', 'apple_health_export'))
+            self.assertEqual(intake.recognise(zipped('card.zip', ['SD/STR.edf', 'SD/DATALOG/20260101/a_PLD.edf'])), ('cpap', 'SD'))
+            self.assertEqual(intake.recognise(zipped('takeout.zip', ['Takeout/Fit/Daily activity metrics/2026-01-01.csv'])), ('fit', ''))
+            self.assertEqual(intake.recognise(zipped('photos.zip', ['IMG_0001.jpg'])), (None, None))
+            os.makedirs(os.path.join(t, 'card', 'DATALOG')); open(os.path.join(t, 'card', 'STR.edf'), 'w').close()
+            self.assertEqual(intake.recognise(os.path.join(t, 'card')), ('cpap', ''))
+
+    def test_nothing_is_written_beside_the_code(self):
+        code = os.path.join(os.path.dirname(os.path.dirname(self.path)), 'code')
+        written = [os.path.relpath(os.path.join(r, f), code) for r, _, fs in os.walk(code) for f in fs
+                   if not f.endswith(('.py', '.js')) and '__pycache__' not in r and not r.endswith('catalogue')]
+        self.assertEqual(written, [])
 
     def test_no_optional_module_without_its_data(self):
         self.assertEqual(self.one('SELECT count(*) FROM modules'), 0)
 
     def test_a_second_build_changes_nothing(self):
         before = fingerprint(self.path)
-        hd = os.path.dirname(self.path)
-        make.run(hd, 'loaders/build_db.py')
+        make.run(os.path.dirname(self.path), 'loaders/build_db.py')
         after = fingerprint(self.path)
         changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k) and k != '_about')
         self.assertEqual(changed, [])

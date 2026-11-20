@@ -14,7 +14,7 @@ import os, sys, json, zlib, struct, subprocess, tempfile, array
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dcmscan, originals
 HOME = originals.HOME   # the folder of originals
-OUT = os.path.join(originals.HD, 'previews', 'imaging')
+OUT = os.path.join(originals.ME, 'previews', 'imaging')   # in the person's folder
 
 KIND = {'US': ('ultrasound', 'Ultrasound'), 'DX': ('xray', 'X-ray'), 'CR': ('xray', 'X-ray')}
 
@@ -139,7 +139,7 @@ def main():
                 subprocess.run(['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', '88'] + fit + [tmp, '--out', dst], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             print(sid, i + 1, 'of', len(items), flush=True)
         meta.append(dict(id=sid, folder=top, date=date, mod=KIND[mod][1], dir='images', n=len(items), study=(items[0][2].get('study') or '').strip(), rows=int(items[0][2]['rows']), cols=int(items[0][2]['cols'])))
-    json.dump(meta, open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'us_meta.json'), 'w'), ensure_ascii=False, indent=1)
+    json.dump(meta, open(originals.out('img/us_meta.json', 99), 'w'), ensure_ascii=False, indent=1)
     print(len(meta), 'studies,', sum(m['n'] for m in meta), 'images')
 
 if __name__ == '__main__': main()

@@ -11,7 +11,8 @@ back and compared. Nothing is deleted: removing an original stays a separate, ma
 """
 import os, sys, json, zipfile, hashlib, datetime as dt
 
-SRC = json.load(open(os.path.join(os.environ.get('VAULT_RECORD') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'record'), 'sources.json'), encoding='utf-8'))
+ME = os.path.abspath(os.environ.get('VAULT_HOME') or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # the person's folder
+SRC = json.load(open(os.path.join(os.environ.get('VAULT_RECORD') or os.path.join(ME, 'record'), 'sources.json'), encoding='utf-8'))
 HOME = os.path.expanduser(SRC['originals'])
 OUT = os.path.join(HOME, 'archive')
 # what goes into each archive, from the record's sources: a list of folders and files, or the loose files of given types at the top of the folder

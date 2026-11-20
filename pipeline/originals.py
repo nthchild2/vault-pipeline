@@ -5,15 +5,17 @@
   originals.Files('apple_health', 'apple_health_zip')   a source's files, from its folder or from its archive when the folder is gone
   originals.scan_folders()               the folders of scans that match sources.json's scan_folder_pattern, with the date each name carries
 
-Nothing about the person is written here. VAULT_RECORD names another person's record folder.
+Nothing about the person is written here. VAULT_HOME names a person's own folder (their record, the files worked out from their originals,
+previews and vault); without it, that is this repository's folder, as for the first vault. VAULT_RECORD names another record folder.
 """
 import os, io, json, glob, fnmatch, zipfile
 
-HD = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # health-data
-REC = os.environ.get('VAULT_RECORD') or os.path.join(HD, 'record')
+HD = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # this repository: the code
+ME = os.path.abspath(os.environ.get('VAULT_HOME') or HD)            # the person's folder
+REC = os.environ.get('VAULT_RECORD') or os.path.join(ME, 'record')
 SRC = json.load(open(os.path.join(REC, 'sources.json'), encoding='utf-8'))
 HOME = os.path.expanduser(SRC['originals'])
-PIPE = os.path.join(HD, 'pipeline')
+PIPE = os.path.join(ME, 'pipeline')   # where the files worked out from the originals go
 
 
 def source(key):
@@ -53,10 +55,16 @@ class Files:
         if self.zip: return sorted(n[len(self.prefix):] for n in self.zip.namelist() if n.startswith(self.prefix) and fnmatch.fnmatch(n[len(self.prefix):], pattern))
         return []
 
-    def open(self, name):
-        """A text file, decoded as UTF-8 with bad bytes replaced."""
-        if self.folder: return open(os.path.join(self.folder, name), encoding='utf-8', errors='replace')
-        return io.TextIOWrapper(self.zip.open(self.prefix + name), encoding='utf-8', errors='replace')
+    def open(self, name, binary=False, encoding='utf-8'):
+        """A file, as text decoded with bad bytes replaced, or as bytes."""
+        if self.folder:
+            p = os.path.join(self.folder, name)
+            return open(p, 'rb') if binary else open(p, encoding=encoding, errors='replace')
+        f = self.zip.open(self.prefix + name)
+        return f if binary else io.TextIOWrapper(f, encoding=encoding, errors='replace')
+
+    @property
+    def where(self): return self.folder or self.zip.filename
 
 
 def scan_folders():
@@ -70,4 +78,6 @@ def scan_folders():
 def out(default, i=1):
     """Where a script writes: its argument, or its usual file beside it in pipeline/."""
     import sys
-    return sys.argv[i] if len(sys.argv) > i else os.path.join(PIPE, default)
+    p = sys.argv[i] if len(sys.argv) > i else os.path.join(PIPE, default)
+    os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+    return p

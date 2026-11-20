@@ -1,16 +1,19 @@
 import json,os,re,sys,glob,math,collections,statistics as st,datetime as dt,unicodedata,hashlib
 SP=os.path.dirname(os.path.abspath(__file__))
+# the person's folder holds their record and the files worked out from their originals (in its pipeline/ folder); VAULT_HOME names it,
+# and without it that is this repository's folder, as for the first vault
+ME=os.path.abspath(os.environ.get('VAULT_HOME') or os.path.dirname(SP)); WK=os.path.join(ME,'pipeline'); os.makedirs(WK,exist_ok=True)
 # This script writes the record file (core.json) and the list of documents (docs_list.json) that build_db.py loads.
 # It used to write a single-file dashboard as well; that was retired on 11 Nov 2026 and is kept in archive/old-dashboard.zip.
 # Everything personal is read from the record folder (health-data/record/*.json); this file holds only the method.
-REC=os.environ.get('VAULT_RECORD') or os.path.join(os.path.dirname(SP),'record')
+REC=os.environ.get('VAULT_RECORD') or os.path.join(ME,'record')
 # Nothing here is required. A file of the record that isn't there counts as empty, and so does a source the person doesn't have:
 # its part of the record file is then left empty, and text in the record that quotes a number from it stops the build by name.
 def rec(name,empty):
     p=os.path.join(REC,name+'.json'); got=json.load(open(p,encoding='utf-8')) if os.path.exists(p) else {}
     return {**empty,**got} if isinstance(empty,dict) else (got or empty)
 def work(path,empty):   # a file worked out from the originals by the scripts beside this one
-    p=os.path.join(SP,path); return json.load(open(p,encoding='utf-8')) if os.path.exists(p) else empty
+    p=os.path.join(WK,path); return json.load(open(p,encoding='utf-8')) if os.path.exists(p) else empty
 div=lambda a,b:a/b if b else None                    # None where there is nothing to divide by
 rnd=lambda v,n=None:None if v is None else round(v,n)
 PERSON=rec('person',dict(today=dt.date.today().isoformat(),profile={},sleep_study=None,cpap_settings_row=-1))
@@ -54,7 +57,7 @@ for k in ORDER:
 miss=[]
 def srctext(f):
     for d in('txt','txt2','ocr'):
-        p=f'{SP}/{d}/{f}.txt'
+        p=f'{WK}/{d}/{f}.txt'
         if os.path.exists(p):
             t=open(p,errors='replace').read()
             if len(re.sub(r'--- page \d+ ---|=== .*|\s','',t))>40: return t
@@ -258,7 +261,7 @@ for a in labs:
 tlF={t['file']:t for t in tl if t.get('file')}
 def text(f):
     for d in('txt','txt2','ocr'):
-        p=f'{SP}/{d}/{f}.txt'
+        p=f'{WK}/{d}/{f}.txt'
         if os.path.exists(p):
             t=open(p,errors='replace').read()
             if len(re.sub(r'--- page \d+ ---|=== .*|\s','',t))>40: return t
@@ -293,7 +296,7 @@ docs.sort(key=lambda x:x['d'] or '0',reverse=True)
 # what was read from each document, so the dashboard can show it without the original PDF
 _N=lambda x:unicodedata.normalize('NFC',x)
 EXD,ALIAS={},{}
-for _p in sorted(glob.glob(SP+'/extract/docs/*.json')):
+for _p in sorted(glob.glob(WK+'/extract/docs/*.json')):
     for _e in json.load(open(_p,encoding='utf-8')):
         EXD[_N(_e['file'])]=_e
         for _c in _e.get('copies',[]): ALIAS[_N(_c)]=_N(_e['file'])
@@ -357,16 +360,16 @@ for s in IMGCFG['studies']:
 # studies that are single images, not slices: ultrasound and plain X-ray (previews made by img/us2jpg.py)
 SINGLE={x['d']:(x['title'],x['file'],x['summary']) for x in IMGCFG['single']}
 US=[]
-if os.path.exists(SP+'/img/us_meta.json'):
-    for m in json.load(open(SP+'/img/us_meta.json')):
+if os.path.exists(WK+'/img/us_meta.json'):
+    for m in json.load(open(WK+'/img/us_meta.json')):
         t=SINGLE.get(m['date'])
         US.append(dict(id=m['id'],title=t[0] if t else m['study'].capitalize(),d=m['date'],mod=m['mod'],file=t[1] if t else None,summary=t[2] if t else None,report=bool(t),
                        series=[dict(dir=m['dir'],name='Images as taken',what=None,plane=None,n=m['n'],orig=m['n'],thick=None)]))
 # studies made of slices whose previews come straight from their DICOM folder (img/slices2jpg.py)
 SLICED={x['id']:dict(x,series=[(y['dir'],y['name'],y['what'],y['plane']) for y in x['series']]) for x in IMGCFG['sliced']}
 SL=[]
-if os.path.exists(SP+'/img/slices_meta.json'):
-    _sm=json.load(open(SP+'/img/slices_meta.json'))
+if os.path.exists(WK+'/img/slices_meta.json'):
+    _sm=json.load(open(WK+'/img/slices_meta.json'))
     for sid,c in SLICED.items():
         got={m['dir']:m for m in _sm if m['study']==sid}
         if not got: continue
@@ -379,7 +382,7 @@ DENTAL=rec('dental',None)
 # ---------- corrections shown in the app
 core=dict(today=PERSON['today'],spo2=SPO,bystage=work('watch/bystage.json',None),profile=PERSON['profile'],
 labs=labs,single=O['single'],catechol=O['catechol'],serology=O['serology'],followup=fu,timeline=tl,studies=st_,conditions=cond,meds=O['meds'],confirm=conf,sources=src,sleepStudy=PERSON['sleep_study'],tx=TX,reconcile=reconcile,imported=dict({k:IMPR[k] for k in ('source','prepared','imported','items','purchases','own_words','corrected')},conflicts=[dict(c,settled=ANS['settled'].get(c['topic'],c.get('settled'))) for c in IMPR['conflicts']+IMPP.get('conflicts',[])],appointments=IMPR['appointments']+IMPP.get('appointments',[])),img=IMG,dental=DENTAL,corr=dict(keys=keys,m=CM),cpapS=dict(min=S['S.AS.MinPress'],max=S['S.AS.MaxPress'],epr=S['S.EPR.Level'],ramp=S['S.RampTime'],hum=S['S.HumLevel'],pm=pm,p95=p95m,plow=rnd(plow)) if S else None,excluded=excl,facts=dict(ahi=rnd(ahi,2),cai=rnd(cai,2),oai=rnd(oai,2),hi=rnd(hi,2),nights=len(nd),span=span,tot=round(tot),ge4=ge4,cov=rnd(FACT['cov_pct']),covUsed=rnd(covr*100 if covr is not None else None),covN=len(cov),covMask=rnd(div(sum(c[1] for c in cov),len(cov)),2),covSleep=rnd(div(sum(c[2] for c in cov),len(cov)),2),noMask=noMask,slN=len(slN),ecg=dict(ecgC),bp=dict(n=bpn,s=rnd(bps,1),d=rnd(bpd,1),hi=bp130,hi2=bp140),work={k:wd[k] for k in wd}))
-json.dump(core,open(SP+'/core.json','w'),ensure_ascii=False,separators=(',',':'))
-json.dump(docs,open(SP+'/docs_list.json','w'),ensure_ascii=False,separators=(',',':'))   # every document on file: name, kind, date, title, pages
-json.dump(core,open(SP+'/core_built.json','w'),ensure_ascii=False)
+json.dump(core,open(WK+'/core.json','w'),ensure_ascii=False,separators=(',',':'))
+json.dump(docs,open(WK+'/docs_list.json','w'),ensure_ascii=False,separators=(',',':'))   # every document on file: name, kind, date, title, pages
+json.dump(core,open(WK+'/core_built.json','w'),ensure_ascii=False)
 print('wrote core.json:', len(core), 'sections;', 'docs_list.json:', len(docs), 'documents')

@@ -14,7 +14,8 @@ clinic's own fused pictures use; an uncorrected one has no such scale, so its wi
 import os, sys, json, array, struct, subprocess, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import dcmscan, us2jpg
-HOME = us2jpg.HOME; OUT = us2jpg.OUT; PARTS = os.path.join(HERE, 'slices_meta')
+import originals
+HOME = us2jpg.HOME; OUT = us2jpg.OUT; PARTS = os.path.join(originals.PIPE, 'img', 'slices_meta')   # in the person's folder
 CAP = 400
 
 def num(x, d=None):
@@ -111,5 +112,5 @@ def one_series(sid, folder, sdir):
 if __name__ == '__main__':
     if sys.argv[1:] == ['merge']:
         parts = [json.load(open(os.path.join(PARTS, f))) for f in sorted(os.listdir(PARTS)) if f.endswith('.json')]
-        json.dump(parts, open(os.path.join(HERE, 'slices_meta.json'), 'w'), ensure_ascii=False, indent=1); print(len(parts), 'series,', sum(p['n'] for p in parts), 'pictures')
+        json.dump(parts, open(os.path.join(originals.PIPE, 'img', 'slices_meta.json'), 'w'), ensure_ascii=False, indent=1); print(len(parts), 'series,', sum(p['n'] for p in parts), 'pictures')
     else: one_series(*sys.argv[1:4])

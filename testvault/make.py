@@ -3,9 +3,10 @@
 
   python3 -I testvault/make.py <folder> [--empty]
 
-Writes <folder>/originals/ the way a person's folder of originals is laid out, with a copy of this repository's code inside it as
-health-data/, then runs both builders there. The vault is <folder>/originals/health-data/health.sqlite. Nothing outside <folder> is
-read or written, so the real vault next to this code is never touched. --empty builds a person with no data and no record at all.
+Writes her Apple Health export as the zip an iPhone makes, and her record, then builds her vault the way any person's is built: with
+loaders/intake.py, which keeps the zip in her folder and runs the pipeline with VAULT_HOME set to it. The code runs from a copy in
+<folder>/code and her folder is <folder>/person, so the vault is <folder>/person/health.sqlite. Nothing outside <folder> is read or
+written, so the real vault next to this code is never touched. --empty builds a person who gives nothing, with a home time zone only.
 
 Everything is drawn from a fixed seed, so every run gives the same vault. What she has:
 - Apple Health from an Apple Watch and an iPhone, 1 May to 31 Oct 2026: heart rate, resting heart rate, heart rate variability,
@@ -18,7 +19,7 @@ Everything is drawn from a fixed seed, so every run gives the same vault. What s
 - A clinical note and a thyroid ultrasound report, treatments, conditions, follow-ups and a timeline.
 - No CPAP, no Google Fit, no scans and no appointment lists: those parts stay empty, as they would for most people.
 """
-import os, sys, glob, json, random, shutil, subprocess, datetime as dt
+import os, sys, glob, json, random, shutil, zipfile, subprocess, datetime as dt
 from xml.sax.saxutils import quoteattr
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,7 +39,7 @@ CUFF = ('OMRON connect', '7.2', '<<HKDevice: 0x0>, name:BP7150, manufacturer:OMR
 
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    open(path, 'w', encoding='utf-8').write(text)
+    with open(path, 'w', encoding='utf-8') as f: f.write(text)
 
 
 def write_json(path, value):
@@ -237,10 +238,9 @@ OTHER_DOCS = {
 
 
 # ---------------------------------------------------------------- the record
-def record(hd, home):
+def record(hd):
     lab1, lab2, lab3 = (r[0] for r in REPORTS)
     note, echo = list(OTHER_DOCS)
-    write_json(os.path.join(hd, 'record', 'sources.json'), dict(originals=home, home_time_zone=HOME_TZ, apple_health='apple_health_export'))
     write_json(os.path.join(hd, 'record', 'person.json'), dict(today=TODAY, sleep_study=None, profile=dict(
         name='Elena', dob='1988-03-14', sex='Female', height='165 cm', blood='A+',
         rows=[['Name', 'Elena Prueba Sanz', 'doc', 'Lab reports'], ['Date of birth', '14 March 1988', 'doc', 'Lab reports and the Apple Health profile'],
@@ -286,31 +286,39 @@ def record(hd, home):
                     dict(name='Iron deficiency', since='2026-05', status='Iron back in range in October 2026', state='resolved', basis='documented', match=['iron', 'ferrous'], metrics=['lab:fe', 'lab:hgb'])]))
 
 
-def run(hd, *args):
+def run(person, script, *args):
+    """Run one of the code copy's scripts for the person in <folder>/person."""
     env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}   # never point at a real record
-    subprocess.run([sys.executable, '-I', *args], cwd=hd, env=env, check=True, stdout=subprocess.DEVNULL if os.environ.get('QUIET') else None)
+    env['VAULT_HOME'] = person
+    code = os.path.join(os.path.dirname(person), 'code')
+    subprocess.run([sys.executable, '-I', os.path.join(code, script), *args], cwd=person, env=env, check=True,
+                   stdout=subprocess.DEVNULL if os.environ.get('QUIET') else None)
 
 
 def make(folder, empty=False):
     folder = os.path.abspath(folder)
-    home = os.path.join(folder, 'originals'); hd = os.path.join(home, 'health-data')
+    code, person, given = (os.path.join(folder, x) for x in ('code', 'person', 'given'))
     if os.path.exists(folder) and os.listdir(folder): raise SystemExit(f'{folder} is not empty; give a new or empty folder')
-    copy_code(hd)
-    if empty:
-        write_json(os.path.join(hd, 'record', 'sources.json'), dict(originals=home, home_time_zone=HOME_TZ))
-    else:
+    copy_code(code)
+    exports = []
+    if not empty:
         r = random.Random(SEED)
-        apple_export(os.path.join(home, 'apple_health_export', 'export.xml'), r)
-        docs = lab_reports(hd)
+        # her export as the Health app hands it over: export.zip, with everything inside apple_health_export/
+        xml = os.path.join(given, 'apple_health_export', 'export.xml')
+        apple_export(xml, r)
+        exports.append(os.path.join(given, 'export.zip'))
+        with zipfile.ZipFile(exports[0], 'w', zipfile.ZIP_DEFLATED) as z: z.write(xml, 'apple_health_export/export.xml')
+        shutil.rmtree(os.path.join(given, 'apple_health_export'))
+        # her documents as a reading of them gives them, and her record
+        docs = lab_reports(person)
         for file, text in OTHER_DOCS.items():
-            write(os.path.join(hd, 'pipeline', 'txt', file + '.txt'), text); docs.append([file, 1, 1, len(text), text[:70]])
-        write_json(os.path.join(hd, 'pipeline', 'docs_unique.json'), docs)
-        record(hd, home)
-    for script in ('pipeline/ah/all.py', 'pipeline/ah/ecg.py', 'pipeline/ah/routes.py', 'pipeline/cpap/str.py', 'pipeline/cpap/full.py', 'pipeline/img/us2jpg.py'):
-        run(hd, script)   # what they work out from the originals, for the record's live numbers; with no such source each writes an empty file
-    run(hd, 'pipeline/build2.py')
-    run(hd, 'loaders/build_db.py')
-    return os.path.join(hd, 'health.sqlite')
+            write(os.path.join(person, 'pipeline', 'txt', file + '.txt'), text); docs.append([file, 1, 1, len(text), text[:70]])
+        write_json(os.path.join(person, 'pipeline', 'docs_unique.json'), docs)
+        record(person)
+    env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_HOME')}
+    subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'intake.py'), person, *exports, *(['--tz', HOME_TZ] if empty else []), '--quiet'],
+                   env=env, check=True, stdout=subprocess.DEVNULL if os.environ.get('QUIET') else None)
+    return os.path.join(person, 'health.sqlite')
 
 
 if __name__ == '__main__':

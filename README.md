@@ -11,6 +11,7 @@ The repository is the `health-data` folder, which sits inside the folder of orig
 | Path | What it is | In the repository |
 |---|---|---|
 | `loaders/build_db.py` | Builds `health.sqlite` in stages, one per source | Yes |
+| `loaders/intake.py` | Takes a person's exports and builds their vault in a folder of their own | Yes |
 | `loaders/archive.py` | Packs the originals into zip files and verifies every file by SHA-256 | Yes |
 | `pipeline/build2.py` | Writes the record file (`core.json`) and the document list that `build_db.py` loads | Yes |
 | `pipeline/originals.py` | Where a person's originals are, from `sources.json`, for the scripts below | Yes |
@@ -46,6 +47,16 @@ Text in the record can carry numbers worked out at build time, written as `{what
 Every file of the record is optional, and so is every source. With no record and no data, both builders still run and write an empty record file and an empty vault. A person with no CPAP, no scans or no lab reports gets those parts empty. `sources.json` needs only `originals` and `home_time_zone`; a source it doesn't name is skipped.
 
 If text in the record quotes a number from a source that has no data, the build stops and names the text, so a blank can't slip through.
+
+## A new person
+
+```bash
+python3 -I loaders/intake.py /path/to/their/folder export.zip
+```
+
+`intake.py` takes the files a person gives and builds their vault in a folder of their own, with nothing set up by hand. It recognises each file by what is inside it: the zip the Health app makes ("Export All Health Data"), a copy of a ResMed CPAP card (a folder or a zip), and a Google Takeout that holds Google Fit. Anything else is reported and left out. Each file is kept as given in the person's `originals/`; the Apple export is read straight from its zip, and only a zipped CPAP card is also unpacked, since its files are read in place. The home time zone is the one their watch or phone named most often, or `--tz`. The record's `sources.json` is written for them, and any other record files already in their folder are kept. The vault is `<their folder>/health.sqlite`; open it in Bitácora with `VAULT_DB`.
+
+Every script takes the person's folder from `VAULT_HOME`: their record, the files worked out from their originals, previews and vault. Without it, that folder is this repository's own, as for the first vault. Running `intake.py` again with a later Apple export keeps it beside the earlier one, under its own export date, and rebuilds from the latest.
 
 ## Build
 
