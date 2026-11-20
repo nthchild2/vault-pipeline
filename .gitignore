@@ -14,6 +14,8 @@
 !/pipeline/*/*.js
 # reference data that holds no one's data: the lab catalogue
 !/catalogue/*.json
+# the test vault: a made-up person, written by code, and its tests
+!/testvault/*.py
 
 # never: the record (profile, treatments, timeline, readings), the vault, previews, and anything Python caches
 /record/

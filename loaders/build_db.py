@@ -155,7 +155,8 @@ def load_apple():
     log('records done', rid, 'correlations', n_corr, 'workouts', n_wk)
     # ECG
     con.execute('CREATE TABLE ecg (id INTEGER PRIMARY KEY, file TEXT, recorded TEXT, classification TEXT, symptoms TEXT, software TEXT, device TEXT, sample_rate_hz REAL, lead TEXT, unit TEXT, n_samples INTEGER, samples BLOB)')
-    for i, p in enumerate(sorted(glob.glob(os.path.join(AH, 'electrocardiograms', '*.csv'))), 1):
+    ecgs = sorted(glob.glob(os.path.join(AH, 'electrocardiograms', '*.csv')))   # none for someone who never recorded one
+    for i, p in enumerate(ecgs, 1):
         m = {}; vals = []
         for line in open(p, encoding='utf-8-sig', errors='replace'):
             line = line.strip()
@@ -167,7 +168,7 @@ def load_apple():
         rate = re.match(r'([\d.]+)', m.get('Sample Rate', '') or '')
         con.execute('INSERT INTO ecg VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (i, os.path.basename(p), m.get('Recorded Date'), m.get('Classification'), m.get('Symptoms'), m.get('Software Version'), m.get('Device'),
                     float(rate.group(1)) if rate else None, m.get('Lead'), m.get('Unit'), len(vals), zlib.compress(struct.pack('<%df' % len(vals), *vals))))
-    log('ecg', i)
+    log('ecg', len(ecgs))
     load_apple_routes()
     con.executescript('''
     CREATE INDEX ix_rec_type_start ON records(type, start);
@@ -189,9 +190,10 @@ def load_apple_routes():
     con.execute('CREATE TABLE route_points (route_file TEXT, time TEXT, lat REAL, lon REAL, ele REAL, speed REAL, course REAL, h_acc REAL, v_acc REAL)')
     folder = os.path.join(AH, 'workout-routes')
     if os.path.isdir(folder): files = ((os.path.basename(p), open(p, encoding='utf-8', errors='replace').read()) for p in sorted(glob.glob(os.path.join(folder, '*.gpx'))))
-    elif os.path.exists(AH_ZIP):
+    elif AH_ZIP and os.path.exists(AH_ZIP):
         z = zipfile.ZipFile(AH_ZIP); files = ((os.path.basename(n), z.read(n).decode('utf-8', 'replace')) for n in sorted(z.namelist()) if '/workout-routes/' in n and n.endswith('.gpx'))
-    else: raise SystemExit('routes: neither the export folder nor its archive is here')
+    elif AH_ZIP: raise SystemExit('routes: neither the export folder nor its archive is here')
+    else: files = ()   # an export with no routes folder: no workout recorded a route
     g = lambda t, s: (lambda m: float(m.group(1)) if m else None)(re.search(r'<%s>([-\d.]+)</%s>' % (t, t), s))
     n = k = 0; other = collections.Counter()
     for name, txt in files:
@@ -212,7 +214,7 @@ def load_apple_earlier():
     drop('records_earlier')
     con.execute('''CREATE TABLE records_earlier (id INTEGER PRIMARY KEY, type TEXT, source TEXT, source_version TEXT, device TEXT, unit TEXT,
       value REAL, value_text TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER, created TEXT, meta TEXT, file TEXT)''')
-    for p in sorted(glob.glob(os.path.join(AH_EARLIER, '*.xml'))):
+    for p in sorted(glob.glob(os.path.join(AH_EARLIER, '*.xml'))) if AH_EARLIER else []:   # most people have no earlier export
         rows = []
         for el in ET.parse(p).getroot().iter('Record'):
             a = el.attrib; s, tz, su = ts(a.get('startDate')); e, _, eu = ts(a.get('endDate'))
@@ -1130,14 +1132,19 @@ def load_times():
         (t, (('start', 'start_utc'), ('end', 'end_utc')), 'tz') for t in ('correlations', 'workouts', 'fit_sessions', 'fit_samples', 'fit_intervals')] + [
         ('workout_events', (('start', 'start_utc'),), None), ('fit_track_laps', (('start', 'start_utc'),), 'tz'),
         ('fit_track_points', (('time', 'time_utc'),), None), ('online_moments', (('time', 'time_utc'),), None)]
-    def relocate(a, b, z):   # rewrite every local time whose instant falls in [a, b) on the clock of zone z
+    def relocate(a, b, z, by='interval'):
+        """Rewrite local times on the clock of zone z for instants in [a, b). by='interval': a row's end moves with its start, so the two are
+        always on one clock and its length stays right (a night that ends after a stretch begins stays on the clock it started on); other
+        times, such as when a record was saved, are moments of their own and move with their own instant. by='own' moves every time with its
+        own instant, and by='start' every time in a row that starts in [a, b): putting both back on the home clock undoes any earlier build."""
         n = 0
         for t, pairs, tzcol in MOVABLE:
             if not is_table(t): continue
             have_cols = cols(t)
             for i, (col, u) in enumerate(pairs):
                 if col not in have_cols or u not in have_cols: continue
-                cur = con.execute(f'UPDATE "{t}" SET "{col}" = local_at("{u}", ?) WHERE "{u}" >= ? AND "{u}" < ?', (z, a, b))
+                k = pairs[0][1] if (by == 'start' or by == 'interval' and col == 'end') and pairs[0][1] in have_cols else u   # the instant that decides whether this time moves
+                cur = con.execute(f'UPDATE "{t}" SET "{col}" = local_at("{u}", ?) WHERE "{k}" >= ? AND "{k}" < ?', (z, a, b))
                 if i == 0:   # count each row once, and give it the offset of its first time
                     n += cur.rowcount
                     if tzcol in have_cols: con.execute(f'UPDATE "{t}" SET "{tzcol}" = off_at("{u}", ?) WHERE "{u}" >= ? AND "{u}" < ?', (z, a, b))
@@ -1148,7 +1155,7 @@ def load_times():
         return n
 
     if is_table('time_zones'):   # put the last run's stretches back on the home clock before working them out again
-        for a, b in con.execute('SELECT from_utc, to_utc FROM time_zones').fetchall(): relocate(a, b, HOME_TZ)
+        for a, b in con.execute('SELECT from_utc, to_utc FROM time_zones').fetchall(): relocate(a, b, HOME_TZ, by='own'); relocate(a, b, HOME_TZ, by='start')
     drop('time_zones')
     con.execute('''CREATE TABLE time_zones (zone TEXT, from_utc INTEGER, to_utc INTEGER, from_local TEXT, to_local TEXT, rows_moved INTEGER, evidence TEXT)''')
     TRUST = 12 * 3600   # a home tag within 12 hours of a tag from elsewhere is not trusted: the iPhone's sleep schedule keeps the zone it was set in

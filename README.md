@@ -16,6 +16,7 @@ The repository is the `health-data` folder, which sits inside the folder of orig
 | `pipeline/ah`, `cpap`, `spo2`, `watch` | Read the Apple Health export and the CPAP card into the files `build2.py` uses | Scripts only |
 | `pipeline/labs`, `extract` | Read lab values and facts out of document text | Scripts only |
 | `catalogue` | The lab catalogue: standard panels and tests, and the names reports print for them. Holds no one's data | Reference data |
+| `testvault` | A made-up person who stands in for a second vault, written by `make.py` from a fixed seed, and the tests that build her | Yes |
 | `pipeline/img` | Read scan headers and make slice previews | Scripts only |
 | `pipeline/*.swift`, `pipeline/tools` | Text recognition and PDF tools for macOS (Vision, PDFKit) | Source only, not the built tools |
 | `record/` | The person: profile, treatments, timeline edits, where their originals are, and how each batch of documents was read | No |
@@ -61,6 +62,18 @@ python3 -I loaders/build_db.py
 
 ```bash
 python3 -I loaders/archive.py verify
+```
+
+## Tests
+
+```bash
+python3 -I testvault/test_build.py
+```
+
+`testvault/make.py` writes a made-up person, Elena Prueba Sanz: six months of Apple Health from a watch and a phone, a trip abroad, three lab reports, a clinical note, an ultrasound report, treatments, conditions and follow-ups. It copies this repository's code into a new folder with her originals and record, and builds her vault there, so the vault next to the code is never touched. `--empty` builds a person with nothing. The tests build both and check what is in them, including that every lab result is catalogued and quoted, that her trip is on the clock where she was, and that a second build changes nothing. Bitácora's own tests use the same script to open every screen on both.
+
+```bash
+python3 -I testvault/make.py /tmp/elena
 ```
 
 ## Rules the code keeps

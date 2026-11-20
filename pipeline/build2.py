@@ -249,11 +249,11 @@ for a in keys:
 rows=work('docs_unique.json',[])
 starts=lambda names:re.compile('^('+'|'.join(names)+')' if names else r'(?!)',re.I)   # no names: matches nothing
 EXC=starts(DOCCFG['exclude']); INVOICE=re.compile(starts(DOCCFG['invoice_names']).pattern); INSURANCE=re.compile(starts(DOCCFG['insurance_names']).pattern)
-stud={s['file']:s for s in st_}; srcD={}
+stud={s['file']:s for s in st_ if s.get('file')}; srcD={}   # a study or an event with no document is fine
 for a in labs:
     for p in a['pts']:
         if p.get('src'): srcD.setdefault(p['src'],p['d'])
-tlF={t['file']:t for t in tl}
+tlF={t['file']:t for t in tl if t.get('file')}
 def text(f):
     for d in('txt','txt2','ocr'):
         p=f'{SP}/{d}/{f}.txt'
