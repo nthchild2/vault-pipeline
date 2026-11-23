@@ -317,6 +317,82 @@ class AddLabReport(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             j = json.loads(r.stdout); self.assertIn('error', j); self.assertNotIn('needs', j)
 
+    def person(self, t):
+        """the made-up person in t, a way to make a PDF of a report's text, and the command run on one with --json"""
+        os.environ['QUIET'] = '1'
+        vault = make.make(os.path.join(t, 'made-up'))
+        person, code = os.path.dirname(vault), os.path.join(t, 'made-up', 'code')
+        def pdf_of(text, name):
+            txt, pdf = os.path.join(t, name + '.txt'), os.path.join(t, name + '.pdf')
+            with open(txt, 'w', encoding='utf-8') as f: f.write('\n\n'.join(text.splitlines()))
+            with open(pdf, 'wb') as f: subprocess.run(['cupsfilter', '-m', 'application/pdf', txt], stdout=f, stderr=subprocess.DEVNULL, check=True)
+            return pdf
+        def add(pdf, *a):
+            r = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'add_lab_report.py'), pdf, '--json', *a], capture_output=True,
+                               text=True, env=dict(os.environ, VAULT_HOME=person))
+            return r.returncode, json.loads(r.stdout)
+        return vault, person, code, pdf_of, add
+
+    def test_a_failed_add_changes_nothing(self):
+        """When a rebuild step fails, the record, the document list, the texts and the originals are as they were, the error carries the
+        step's own message, and the add works once the step is fixed."""
+        with tempfile.TemporaryDirectory(prefix='lab-add-') as t:
+            vault, person, code, pdf_of, add = self.person(t)
+            pdf = pdf_of(REPORT, 'report')
+            def state():
+                files = {}
+                for top in ('record', 'originals', 'pipeline/txt'):
+                    for root, _, names in os.walk(os.path.join(person, top)):
+                        for n in names:
+                            p = os.path.join(root, n)
+                            with open(p, 'rb') as f: files[os.path.relpath(p, person)] = hashlib.sha256(f.read()).hexdigest()
+                with open(os.path.join(person, 'pipeline', 'docs_unique.json'), 'rb') as f: files['docs'] = f.read()
+                return files
+            before, vault_before = state(), fingerprint(vault)
+            b2 = os.path.join(code, 'pipeline', 'build2.py')
+            with open(b2, encoding='utf-8') as f: good = f.read()
+            with open(b2, 'w', encoding='utf-8') as f: f.write("import sys\nsys.exit('build2 broke on purpose')\n")
+            rc, j = add(pdf, '--add')
+            self.assertEqual(rc, 1)
+            self.assertIn('build2.py failed', j['error']); self.assertIn('build2 broke on purpose', j['error'])
+            self.assertEqual(state(), before)
+            self.assertEqual(fingerprint(vault), vault_before)
+            with open(b2, 'w', encoding='utf-8') as f: f.write(good)
+            rc, j = add(pdf, '--add')
+            self.assertEqual((rc, j.get('added')), (0, 4), j)
+
+    def test_the_same_report_under_another_name_is_known(self):
+        """A report already added, chosen again under another name, is reported as known, with the name it was added under, and refused."""
+        with tempfile.TemporaryDirectory(prefix='lab-add-') as t:
+            vault, person, code, pdf_of, add = self.person(t)
+            pdf = pdf_of(REPORT, 'report')
+            self.assertEqual(add(pdf, '--add')[0], 0)
+            again = os.path.join(t, 'Química (1).pdf'); shutil.copy(pdf, again)
+            rc, j = add(again)
+            self.assertEqual((rc, j['known'], j['same_as']), (0, True, 'report.pdf'))
+            rc, j = add(again, '--add')
+            self.assertEqual(rc, 1); self.assertIn('report.pdf', j['error'])
+            self.assertFalse(os.path.exists(os.path.join(person, 'originals', 'Química (1).pdf')))
+
+    def test_values_another_report_gave_that_day_are_not_added(self):
+        """A second report of the same date: the review says which of its values the vault keeps from the first, and the add reports them."""
+        with tempfile.TemporaryDirectory(prefix='lab-add-') as t:
+            vault, person, code, pdf_of, add = self.person(t)
+            self.assertEqual(add(pdf_of(REPORT, 'report'), '--add')[0], 0)
+            second = pdf_of(REPORT.replace('COLESTEROL HDL 41.0', 'TRIGLICERIDOS 120.0').replace('FERRITINA 80.00', 'FERRITINA 95.00'), 'second')
+            rc, j = add(second)
+            self.assertEqual(rc, 0, j)
+            self.assertEqual(sorted(x['key'] for x in j['read']), ['chol', 'ferritin', 'insulin', 'tg'])
+            self.assertEqual(sorted(x['key'] for x in j['not_added']), ['chol', 'ferritin', 'insulin'])
+            self.assertTrue(all('report.pdf' in x['reason'] for x in j['not_added']))
+            self.assertEqual(next(x for x in j['read'] if x['key'] == 'ferritin')['value'], 95.0)
+            rc, j = add(second, '--add')
+            self.assertEqual((rc, j['added']), (0, 1), j)
+            self.assertEqual(sorted(x['key'] for x in j['not_added']), ['chol', 'ferritin', 'insulin'])
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            self.assertEqual(db.execute("SELECT value_num FROM results WHERE std_key='ferritin' AND source_file='report.pdf'").fetchone()[0], 80.0)
+            db.close()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
