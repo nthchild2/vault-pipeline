@@ -227,13 +227,26 @@ class LabWordings(unittest.TestCase):
             with open(os.path.join(sp, 'labs', 'all.json'), encoding='utf-8') as f: res = json.load(f)['res']
             return json.loads(r.stdout)[list(reports)[-1]], res
 
+    def test_a_lab_s_full_names_are_not_marked_loose(self):
+        """Salud Digna prints "<test> en suero" and "séricas" where other labs print the bare name, and a unit before the value on its own
+        line. Read under the full wording, none of these is worth a second look; a name with a word the catalogue doesn't know still is."""
+        j, res = self.show({'r.pdf': ('2026-11-15', '\n'.join([
+            '+ACIDO URICO EN SUERO 6.3 mg/dL 3.4 - 7.0', '+PROTEÍNAS TOTALES SÉRICAS 7.7 g/dL 6.4 - 8.3', '+ALBÚMINA EN SUERO 4.90 g/dL 3.97 - 4.94',
+            '+CALCIO EN SUERO 10.0 mg/dL 8.6 - 10.0', '+FOSFORO EN SUERO 3.9 mg/dL 2.5 - 4.5', '+MAGNESIO EN SUERO 2.2 mg/dL 1.6 - 2.6',
+            'Colesterol LDL directo 120 mg/dL 0 - 100', 'TESTOSTERONA LIBRE pg/mL', '19.8 12.3 - 46.6', 'GLUCOSA EN AYUNO 90 mg/dL 70 - 99',
+            'COLESTEROL REMANENTE 20 mg/dL 0 - 30']) + '\n')})
+        self.assertEqual({x['key']: x['loose'] for x in j['read']},
+                         {'uric': False, 'tprot': False, 'alb': False, 'ca': False, 'phos': False, 'mg': False, 'ldl': False, 'ftesto': False,
+                          'glucose': False, 'chol': True})
+        self.assertEqual(res['ftesto']['2026-11-15']['v'], 19.8)
+
     def test_a_line_goes_to_the_test_it_names(self):
         """A urine test's wording, a test the catalogue doesn't know that starts like IgG, a test the old filter dropped for "cp", and a
         second line of a test already read: none is read as a blood test, and each is listed, as skipped or as not read."""
         j, res = self.show({'r.pdf': ('2026-11-15', SERUM_AND_URINE)})
         self.assertEqual({k: v['2026-11-15']['v'] for k, v in res.items()}, {'glucose': 90.0, 'igg': 1050.0})
         self.assertEqual([(x['key'], x['line'], x['loose']) for x in j['read']],
-                         [('glucose', 'GLUCOSA EN AYUNO 90 mg/dL 70 - 99', True), ('igg', 'IgG 1050 mg/dL 700 - 1600', False)])
+                         [('glucose', 'GLUCOSA EN AYUNO 90 mg/dL 70 - 99', False), ('igg', 'IgG 1050 mg/dL 700 - 1600', False)])
         self.assertEqual([(x['line'], x['key']) for x in j['skipped']],
                          [('GLUCOSA EN ORINA 50 mg/dL 0 - 15', 'urine_glucose'), ('ERITROCITOS DISMORFICOS 0 %', 'urine_dysmorphic_rbc'),
                           ('GLUCOSA POSTPRANDIAL 120 mg/dL 70 - 140', 'glucose')])

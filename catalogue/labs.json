@@ -243,7 +243,8 @@
      "key": "glucose",
      "name": "Glucose",
      "printed": [
-      "Glucosa"
+      "Glucosa",
+      "Glucosa en ayuno"
      ],
      "es": "Glucosa"
     },
@@ -278,7 +279,8 @@
      "key": "uric",
      "name": "Uric acid",
      "printed": [
-      "Ácido úrico"
+      "Ácido úrico",
+      "Ácido úrico en suero"
      ],
      "es": "Ácido úrico"
     },
@@ -313,7 +315,8 @@
      "key": "ldl",
      "name": "LDL cholesterol",
      "printed": [
-      "Colesterol LDL"
+      "Colesterol LDL",
+      "Colesterol LDL directo"
      ],
      "es": "Colesterol LDL"
     },
@@ -510,7 +513,8 @@
      "key": "tprot",
      "name": "Total protein",
      "printed": [
-      "Proteínas totales"
+      "Proteínas totales",
+      "Proteínas totales séricas"
      ],
      "es": "Proteínas totales"
     },
@@ -518,7 +522,8 @@
      "key": "alb",
      "name": "Albumin",
      "printed": [
-      "Albúmina"
+      "Albúmina",
+      "Albúmina en suero"
      ],
      "es": "Albúmina"
     },
@@ -610,7 +615,8 @@
      "key": "ca",
      "name": "Calcium",
      "printed": [
-      "Calcio"
+      "Calcio",
+      "Calcio en suero"
      ],
      "es": "Calcio"
     },
@@ -618,7 +624,8 @@
      "key": "phos",
      "name": "Phosphorus",
      "printed": [
-      "Fósforo"
+      "Fósforo",
+      "Fósforo en suero"
      ],
      "es": "Fósforo"
     },
@@ -627,7 +634,8 @@
      "name": "Magnesium",
      "printed": [
       "Magnesio",
-      "Magnesio en sangre"
+      "Magnesio en sangre",
+      "Magnesio en suero"
      ],
      "es": "Magnesio"
     },
@@ -780,7 +788,8 @@
      "key": "ftesto",
      "name": "Free testosterone",
      "printed": [
-      "Testosterona libre"
+      "Testosterona libre",
+      "Testosterona libre pg/mL"
      ],
      "es": "Testosterona libre"
     },
