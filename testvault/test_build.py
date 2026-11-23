@@ -379,13 +379,16 @@ class AddLabReport(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='lab-add-') as t:
             vault, person, code, pdf_of, add = self.person(t)
             self.assertEqual(add(pdf_of(REPORT, 'report'), '--add')[0], 0)
-            second = pdf_of(REPORT.replace('COLESTEROL HDL 41.0', 'TRIGLICERIDOS 120.0').replace('FERRITINA 80.00', 'FERRITINA 95.00'), 'second')
+            # a second ferritin line too: the vault has ferritin for that date already, and the review lists the report's first ferritin once
+            second = pdf_of(REPORT.replace('COLESTEROL HDL 41.0', 'TRIGLICERIDOS 120.0').replace('FERRITINA 80.00', 'FERRITINA 95.00')
+                            .replace('MIOGLOBINA', 'FERRITINA SERICA 99.00 ug/L 30.00 - 400.00\nMIOGLOBINA'), 'second')
             rc, j = add(second)
             self.assertEqual(rc, 0, j)
             self.assertEqual(sorted(x['key'] for x in j['read']), ['chol', 'ferritin', 'insulin', 'tg'])
             self.assertEqual(sorted(x['key'] for x in j['not_added']), ['chol', 'ferritin', 'insulin'])
             self.assertTrue(all('report.pdf' in x['reason'] for x in j['not_added']))
             self.assertEqual(next(x for x in j['read'] if x['key'] == 'ferritin')['value'], 95.0)
+            self.assertIn('FERRITINA SERICA 99.00 ug/L 30.00 - 400.00', [x['line'] for x in j['skipped']])
             rc, j = add(second, '--add')
             self.assertEqual((rc, j['added']), (0, 1), j)
             self.assertEqual(sorted(x['key'] for x in j['not_added']), ['chol', 'ferritin', 'insulin'])

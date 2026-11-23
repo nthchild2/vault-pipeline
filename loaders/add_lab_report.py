@@ -125,6 +125,7 @@ def main():
             e = json.loads(run(*ext, '--json', env=env, stdout=subprocess.PIPE))[name]
             # a value another report of the date already gave is read, but not added; nor is one of a test the record keeps by hand only
             given = [s for s in e['skipped'] if s.get('file') not in (None, name)]
+            given = [s for i, s in enumerate(given) if all(g['key'] != s['key'] for g in given[:i])]   # its first line of each test
             read = e['read'] + [{k: s[k] for k in ('key', 'test', 'value', 'raw', 'unit', 'lo', 'hi', 'line', 'loose')} for s in given]
             not_added = [dict(key=s['key'], test=s['test'], reason=s['reason']) for s in given]
             not_added += [dict(key=x['key'], test=x['test'], reason='the record keeps only values entered by hand for this test')
