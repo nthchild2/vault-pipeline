@@ -46,7 +46,7 @@ def write_json(path, value):
     write(path, json.dumps(value, ensure_ascii=False, indent=1))
 
 
-CODE_FILES = ('loaders/*.py', 'pipeline/*.py', 'pipeline/*/*.py', 'pipeline/*/*.js', 'catalogue/*.json')   # what .gitignore lets into the repository
+CODE_FILES = ('loaders/*.py', 'pipeline/*.py', 'pipeline/*.swift', 'pipeline/*/*.py', 'pipeline/*/*.js', 'catalogue/*.json')   # what .gitignore lets into the repository
 
 
 def copy_code(hd):

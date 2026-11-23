@@ -5,7 +5,7 @@
 
 Two vaults: the made-up person from make.py, and a person with no data and no record. Bitácora's own tests open every screen on both.
 """
-import os, sys, glob, json, hashlib, sqlite3, zipfile, tempfile, subprocess, unittest
+import os, sys, glob, json, shutil, hashlib, sqlite3, zipfile, tempfile, subprocess, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -144,7 +144,7 @@ class Vaults(unittest.TestCase):
     def test_nothing_is_written_beside_the_code(self):
         code = os.path.join(os.path.dirname(os.path.dirname(self.path)), 'code')
         written = [os.path.relpath(os.path.join(r, f), code) for r, _, fs in os.walk(code) for f in fs
-                   if not f.endswith(('.py', '.js')) and '__pycache__' not in r and not r.endswith('catalogue')]
+                   if not f.endswith(('.py', '.js', '.swift')) and '__pycache__' not in r and not r.endswith('catalogue')]
         self.assertEqual(written, [])
 
     def test_no_optional_module_without_its_data(self):
@@ -167,6 +167,65 @@ class Vaults(unittest.TestCase):
         pipe = os.path.join(os.path.dirname(self.empty_path), 'pipeline')
         for f, empty in (('ah/all.json', {}), ('ah/ecg.json', []), ('ah/routes.json', []), ('cpap/str.json', []), ('cpap/nights2.json', {}), ('img/us_meta.json', [])):
             with open(os.path.join(pipe, f), encoding='utf-8') as fh: self.assertEqual(json.load(fh), empty, f)
+
+
+# a made-up report as a lab prints it: a "+" before tests in the lab's accreditation, a name that starts with another test's name, a test
+# the catalogue lists only under a wording added for it, and one test the catalogue doesn't know
+REPORT = '''LABORATORIO DE ANALISIS CLINICOS
+Fecha Toma: 15/11/2026 08:10:00AM
+QUIMICA CLINICA
++INSULINA EN SUERO 10.50 uU/mL 2.60 - 24.90
+COLESTEROL HDL 41.0 mg/dL 40.0 - 60.0
+COLESTEROL TOTAL 182.0 mg/dL 0.0 - 200.0
+FERRITINA 80.00 ug/L 30.00 - 400.00
+MIOGLOBINA 30.0 ng/mL 0.0 - 70.0
+'''
+
+
+class LabWordings(unittest.TestCase):
+    """The extractor reads only the wordings in the catalogue, the longest first, and lists what looks like a result but matches none."""
+    def test_wordings(self):
+        with tempfile.TemporaryDirectory(prefix='lab-words-') as t:
+            sp, rec = os.path.join(t, 'pipeline'), os.path.join(t, 'record')
+            for d in ('txt', 'labs'): os.makedirs(os.path.join(sp, d))
+            os.makedirs(rec)
+            with open(os.path.join(sp, 'txt', 'r.pdf.txt'), 'w', encoding='utf-8') as f: f.write(REPORT)
+            with open(os.path.join(rec, 'labs.json'), 'w') as f: json.dump(dict(reports=[dict(d='2026-11-15', file='r.pdf')]), f)
+            subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(HERE), 'pipeline', 'labs', 'extract.py'), sp], check=True,
+                           env=dict(os.environ, VAULT_RECORD=rec), stdout=subprocess.DEVNULL)
+            with open(os.path.join(sp, 'labs', 'all.json'), encoding='utf-8') as f: res = json.load(f)['res']
+            got = {k: v['2026-11-15']['v'] for k, v in res.items()}
+            self.assertEqual(got, {'insulin': 10.5, 'hdl': 41.0, 'chol': 182.0, 'ferritin': 80.0})
+            with open(os.path.join(sp, 'labs', 'unmatched.json'), encoding='utf-8') as f: unmatched = json.load(f)
+            self.assertEqual([u['line'] for u in unmatched], ['MIOGLOBINA 30.0 ng/mL 0.0 - 70.0'])
+
+
+@unittest.skipUnless(shutil.which('swift') and shutil.which('cupsfilter'), 'needs macOS: swift reads the PDF, cupsfilter makes one')
+class AddLabReport(unittest.TestCase):
+    """loaders/add_lab_report.py shows what it would read and changes nothing, then adds the report and rebuilds, and refuses it twice."""
+    def test_review_then_add(self):
+        with tempfile.TemporaryDirectory(prefix='lab-add-') as t:
+            os.environ['QUIET'] = '1'
+            vault = make.make(os.path.join(t, 'made-up'))
+            person, code = os.path.dirname(vault), os.path.join(t, 'made-up', 'code')
+            txt, pdf = os.path.join(t, 'report.txt'), os.path.join(t, 'report.pdf')
+            with open(txt, 'w', encoding='utf-8') as f: f.write('\n\n'.join(REPORT.splitlines()))   # blank lines keep cupsfilter's lines apart
+            with open(pdf, 'wb') as f: subprocess.run(['cupsfilter', '-m', 'application/pdf', txt], stdout=f, stderr=subprocess.DEVNULL, check=True)
+            add = lambda *a: subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'add_lab_report.py'), pdf, *a], capture_output=True,
+                                            text=True, env=dict(os.environ, VAULT_HOME=person))
+            before = fingerprint(vault)
+            r = add()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('sample taken 2026-11-15', r.stdout); self.assertIn('NOT READ MIOGLOBINA', r.stdout)
+            self.assertEqual(fingerprint(vault), before)
+            r = add('--add')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            got = dict(db.execute("SELECT std_key, value_num FROM results WHERE source_file='report.pdf'").fetchall())
+            self.assertEqual(got, {'insulin': 10.5, 'hdl': 41.0, 'chol': 182.0, 'ferritin': 80.0})
+            self.assertEqual(db.execute("SELECT kind FROM documents WHERE file='report.pdf'").fetchone()[0], 'Lab report')
+            db.close()
+            self.assertNotEqual(add('--add').returncode, 0)
 
 
 if __name__ == '__main__':

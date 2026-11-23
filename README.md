@@ -58,6 +58,22 @@ python3 -I loaders/intake.py /path/to/their/folder export.zip
 
 Every script takes the person's folder from `VAULT_HOME`: their record, the files worked out from their originals, previews and vault. Without it, that folder is this repository's own, as for the first vault. Running `intake.py` again with a later Apple export keeps it beside the earlier one, under its own export date, and rebuilds from the latest.
 
+## A new lab report
+
+```bash
+python3 -I loaders/add_lab_report.py report.pdf
+```
+
+```bash
+python3 -I loaders/add_lab_report.py report.pdf --add
+```
+
+The first command changes nothing. It reads the PDF's text and shows each value that would be read, with the line it came from, and every line that looks like a result but matches no test. The date is the day the sample was taken, read from the report's "Fecha Toma"; give `--date YYYY-MM-DD` when it isn't printed that way. A scanned PDF, with no text in it, isn't read yet.
+
+When a value is missing, the catalogue doesn't know the lab's wording for it: add that wording to the test's `printed` list in `catalogue/labs.json` (or add the test), and run the first command again. That file is the only list of lab names. The extractor, `pipeline/labs/extract.py`, finds values by the wordings in it, trying the longest first, so "Colesterol HDL" is never read as "Colesterol", and a "+" a lab prints before an accredited test is allowed. Lines no wording matches are kept in `pipeline/labs/unmatched.json`, so nothing is dropped without a trace.
+
+`--add` keeps the PDF as given in the folder of originals (a Salud Digna report is named by its folio, `RSV…`; any other by its own name), saves its text, lists it with the other documents, adds it to the lab reports in `record/labs.json` with its sample date, and rebuilds the lab values, the record, the source list and the search index. A file of the same name already among the originals is never replaced, and a report already added is refused. The archive isn't updated; `loaders/archive.py` takes the new file in on its next run.
+
 ## Build
 
 You need Python 3 (the vault is built with 3.14), and macOS for the Swift tools.

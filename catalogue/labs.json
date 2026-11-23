@@ -1,5 +1,5 @@
 {
- "about": "The standard lab catalogue: panels, the tests in each with a stable key, and the names reports print for them. A result gets its test from its key, or else from the name its report printed, matched without regard to case; it then carries the standard key, test and panel (results.std_key, std_test, std_panel). 'show' marks a panel the app also draws as a table of its own: markers by date, or tests in words. 'values' gives one wording for results in words. This file holds no one's data; add names as new reports bring them. 'printed_under' limits a panel's printed names to results a report printed under one of those headings, for names that mean another test elsewhere (Glucosa in a urine exam is urine glucose).",
+ "about": "The standard lab catalogue: panels, the tests in each with a stable key, and the names reports print for them. A result gets its test from its key, or else from the name its report printed, matched without regard to case; it then carries the standard key, test and panel (results.std_key, std_test, std_panel). 'show' marks a panel the app also draws as a table of its own: markers by date, or tests in words. 'values' gives one wording for results in words. This file holds no one's data; add names as new reports bring them. It is also the only list the extractor (pipeline/labs/extract.py) reads values by: a test's 'printed' names are the wordings it looks for at the start of a report's lines, the longest first, so a new lab's wording is added here and nowhere else. The extractor reads the tests of panels without 'show', plus a test marked 'read': true, and never one marked 'read': false (read by hand or by another script). 'es' is the short Spanish label shown for a test, when it isn't the English name. 'printed_under' limits a panel's printed names to results a report printed under one of those headings, for names that mean another test elsewhere (Glucosa in a urine exam is urine glucose).",
  "values": {
   "no reactivo": "Non-reactive",
   "non-reactive": "Non-reactive",
@@ -35,14 +35,16 @@
      "name": "Red blood cells",
      "printed": [
       "Eritrocitos"
-     ]
+     ],
+     "es": "Eritrocitos"
     },
     {
      "key": "hgb",
      "name": "Hemoglobin",
      "printed": [
       "Hemoglobina"
-     ]
+     ],
+     "es": "Hemoglobina"
     },
     {
      "key": "hct",
@@ -50,7 +52,8 @@
      "printed": [
       "Hematocrito",
       "Hematócrito"
-     ]
+     ],
+     "es": "Hematocrito"
     },
     {
      "key": "mcv",
@@ -58,61 +61,75 @@
      "printed": [
       "Volumen Corp. Medio",
       "Volumen corpuscular medio"
-     ]
+     ],
+     "es": "VCM"
     },
     {
      "key": "mch",
      "name": "Mean red cell hemoglobin",
      "printed": [
       "HCM",
-      "Hemoglobina Corp. Media"
-     ]
+      "Hemoglobina Corp. Media",
+      "HEMOGLOBINA CORPUSCULAR MEDIA"
+     ],
+     "es": "HCM"
     },
     {
      "key": "mchc",
      "name": "Red cell Hb concentration",
      "printed": [
       "CMHC",
-      "Conc. Media de Hemoglobina Corp."
-     ]
+      "Conc. Media de Hemoglobina Corp.",
+      "CONC. MEDIA DE HB CORPUSCULAR",
+      "CONC. MEDIA"
+     ],
+     "es": "CMHC"
     },
     {
      "key": "rdwcv",
      "name": "Red cell width (CV)",
      "printed": [
       "ADE CV",
-      "Ancho de Distrib. de Eritrocitos (CV)"
-     ]
+      "Ancho de Distrib. de Eritrocitos (CV)",
+      "ANCHO DE DISTRIBUCIÓN ERITROCITARIA (C.V.)"
+     ],
+     "es": "ADE CV"
     },
     {
      "key": "rdwsd",
      "name": "Red cell width (SD)",
      "printed": [
       "ADE DE",
-      "Ancho de Distrib. de Eritrocitos (SD)"
-     ]
+      "Ancho de Distrib. de Eritrocitos (SD)",
+      "ANCHO DE DISTRIBUCIÓN ERITROCITARIA (D.E.)"
+     ],
+     "es": "ADE DE"
     },
     {
      "key": "plt",
      "name": "Platelets",
      "printed": [
       "Plaquetas"
-     ]
+     ],
+     "es": "Plaquetas"
     },
     {
      "key": "mpv",
      "name": "Mean platelet volume",
      "printed": [
       "Volumen plaquetario medio",
-      "VPM"
-     ]
+      "VPM",
+      "VOLUMEN PLAQUETARIO"
+     ],
+     "es": "VPM"
     },
     {
      "key": "wbc",
      "name": "White blood cells",
      "printed": [
       "Leucocitos"
-     ]
+     ],
+     "es": "Leucocitos"
     },
     {
      "key": "neut",
@@ -120,85 +137,102 @@
      "printed": [
       "Neutrófilos",
       "Neutrófilos segmentados"
-     ]
+     ],
+     "es": "Neutrófilos"
     },
     {
      "key": "lymph",
      "name": "Lymphocytes",
      "printed": [
       "Linfocitos"
-     ]
+     ],
+     "es": "Linfocitos"
     },
     {
      "key": "mono",
      "name": "Monocytes",
      "printed": [
       "Monocitos"
-     ]
+     ],
+     "es": "Monocitos"
     },
     {
      "key": "eos",
      "name": "Eosinophils",
      "printed": [
       "Eosinófilos"
-     ]
+     ],
+     "es": "Eosinófilos"
     },
     {
      "key": "baso",
      "name": "Basophils",
      "printed": [
       "Basófilos"
-     ]
+     ],
+     "es": "Basófilos"
     },
     {
      "key": "neutp",
      "name": "Neutrophils %",
      "printed": [
       "Neutrófilos %",
-      "Neutrófilos segmentados %"
-     ]
+      "Neutrófilos segmentados %",
+      "NEUTRÓFILOS (%)"
+     ],
+     "es": "Neutrófilos %"
     },
     {
      "key": "lymphp",
      "name": "Lymphocytes %",
      "printed": [
-      "Linfocitos %"
-     ]
+      "Linfocitos %",
+      "LINFOCITOS (%)"
+     ],
+     "es": "Linfocitos %"
     },
     {
      "key": "monop",
      "name": "Monocytes %",
      "printed": [
-      "Monocitos %"
-     ]
+      "Monocitos %",
+      "MONOCITOS (%)"
+     ],
+     "es": "Monocitos %"
     },
     {
      "key": "eosp",
      "name": "Eosinophils %",
      "printed": [
-      "Eosinófilos %"
-     ]
+      "Eosinófilos %",
+      "EOSINÓFILOS (%)"
+     ],
+     "es": "Eosinófilos %"
     },
     {
      "key": "basop",
      "name": "Basophils %",
      "printed": [
-      "Basófilos %"
-     ]
+      "Basófilos %",
+      "BASÓFILOS (%)"
+     ],
+     "es": "Basófilos %"
     },
     {
      "key": "band",
      "name": "Band neutrophils",
      "printed": [
       "Band neutrophils"
-     ]
+     ],
+     "read": false
     },
     {
      "key": "bandp",
      "name": "Band neutrophils %",
      "printed": [
       "Band neutrophils %"
-     ]
+     ],
+     "read": false
     }
    ]
   },
@@ -210,35 +244,43 @@
      "name": "Glucose",
      "printed": [
       "Glucosa"
-     ]
+     ],
+     "es": "Glucosa"
     },
     {
      "key": "insulin",
      "name": "Insulin",
      "printed": [
       "Insulina en suero"
-     ]
+     ],
+     "es": "Insulina"
     },
     {
      "key": "a1c",
      "name": "HbA1c",
      "printed": [
-      "Hemoglobina glucosilada"
-     ]
+      "Hemoglobina glucosilada",
+      "HEMOGLOBINA GLUCOSILADA A1C",
+      "HBA1C"
+     ],
+     "es": "Hemoglobina glucosilada"
     },
     {
      "key": "homa",
      "name": "HOMA-IR (lab reported)",
      "printed": [
-      "Índice de resistencia"
-     ]
+      "Índice de resistencia",
+      "INDICE DE RESISTENCIA A LA INSULINA"
+     ],
+     "es": "Índice de resistencia"
     },
     {
      "key": "uric",
      "name": "Uric acid",
      "printed": [
       "Ácido úrico"
-     ]
+     ],
+     "es": "Ácido úrico"
     },
     {
      "key": "c_homa",
@@ -256,21 +298,24 @@
      "printed": [
       "Colesterol",
       "Colesterol total"
-     ]
+     ],
+     "es": "Colesterol total"
     },
     {
      "key": "hdl",
      "name": "HDL cholesterol",
      "printed": [
       "Colesterol HDL"
-     ]
+     ],
+     "es": "Colesterol HDL"
     },
     {
      "key": "ldl",
      "name": "LDL cholesterol",
      "printed": [
       "Colesterol LDL"
-     ]
+     ],
+     "es": "Colesterol LDL"
     },
     {
      "key": "vldl",
@@ -278,57 +323,73 @@
      "printed": [
       "Colesterol VLDL",
       "VLDL colesterol"
-     ]
+     ],
+     "es": "Colesterol VLDL"
     },
     {
      "key": "tg",
      "name": "Triglycerides",
      "printed": [
       "Triglicéridos"
-     ]
+     ],
+     "es": "Triglicéridos"
     },
     {
      "key": "nonhdl",
      "name": "Non-HDL cholesterol",
      "printed": [
       "Colesterol no HDL",
-      "Colesterol no-HDL"
-     ]
+      "Colesterol no-HDL",
+      "COLESTEROL NOHDL"
+     ],
+     "es": "Colesterol no HDL"
     },
     {
      "key": "ldlhdl",
      "name": "LDL/HDL ratio",
      "printed": [
-      "Relación LDL/HDL"
-     ]
+      "Relación LDL/HDL",
+      "RELACION COLESTEROL LDL/COLESTEROL HDL",
+      "RELACION COLESTEROL LDL/HDL",
+      "RELACION LDL/COLESTEROL HDL"
+     ],
+     "es": "Relación LDL/HDL"
     },
     {
      "key": "tghdlr",
      "name": "TG/HDL ratio (lab reported)",
      "printed": [
       "Relación TG/HDL"
-     ]
+     ],
+     "es": "Relación TG/HDL"
     },
     {
      "key": "athero",
      "name": "Atherogenic index",
      "printed": [
-      "Índice aterogénico"
-     ]
+      "Índice aterogénico",
+      "INDICE DE RIESGO ATEROGENICO",
+      "INDICE ATEROGENIC",
+      "INDICE DE RIESGO ATEROGENIC"
+     ],
+     "es": "Índice aterogénico"
     },
     {
      "key": "lipids",
      "name": "Total lipids",
      "printed": [
       "Lípidos totales"
-     ]
+     ],
+     "es": "Lípidos totales"
     },
     {
      "key": "phosl",
      "name": "Phospholipids",
      "printed": [
-      "Fosfolípidos"
-     ]
+      "Fosfolípidos",
+      "Fosfolípidos en suero"
+     ],
+     "es": "Fosfolípidos"
     },
     {
      "key": "c_tghdl",
@@ -344,8 +405,13 @@
      "key": "sdldl",
      "name": "Small dense LDL",
      "printed": [
-      "sd-LDL"
-     ]
+      "sd-LDL",
+      "COLESTEROL LDL DENSA",
+      "COLESTEROL LDL PEQUENA",
+      "LDL DENSA",
+      "LDL PEQUENA"
+     ],
+     "es": "LDL pequeña y densa"
     }
    ]
   },
@@ -357,81 +423,104 @@
      "name": "ALT",
      "printed": [
       "TGP (ALT)",
-      "TGP / Alanino aminotransferasa"
-     ]
+      "TGP / Alanino aminotransferasa",
+      "ALANINO AMINOTRANSFERASA (TGP)(ALT)",
+      "ALT (TGP)",
+      "ALANINO AMINOTRANSFERASA"
+     ],
+     "es": "TGP"
     },
     {
      "key": "ast",
      "name": "AST",
      "printed": [
       "TGO (AST)",
-      "TGO / Aspartato aminotransferasa"
-     ]
+      "TGO / Aspartato aminotransferasa",
+      "ASPARTATO AMINOTRANSFERASA (TGO)(AST)",
+      "AST (TGO)",
+      "ASPARTATO AMINOTRANSFERASA"
+     ],
+     "es": "TGO"
     },
     {
      "key": "astalt",
      "name": "AST/ALT ratio",
      "printed": [
       "Relación AST/ALT"
-     ]
+     ],
+     "es": "Relación AST/ALT"
     },
     {
      "key": "ggt",
      "name": "GGT",
      "printed": [
       "Gama glutamil transpeptidasa",
-      "Gammaglutamil transpeptidasa"
-     ]
+      "Gammaglutamil transpeptidasa",
+      "GAMMAGLUTAMIL TRANSPEPTIDASA (GGT)",
+      "GAMA GLUTAMIL"
+     ],
+     "es": "Gamma glutamil"
     },
     {
      "key": "alp",
      "name": "Alkaline phosphatase",
      "printed": [
       "F. Alcalina total",
-      "Fosfatasa alcalina"
-     ]
+      "Fosfatasa alcalina",
+      "FOSFATASA ALCALINA (ALP)",
+      "F. ALCALINA"
+     ],
+     "es": "Fosfatasa alcalina"
     },
     {
      "key": "bili",
      "name": "Total bilirubin",
      "printed": [
       "Bilirrubina total"
-     ]
+     ],
+     "es": "Bilirrubina total"
     },
     {
      "key": "bilid",
      "name": "Direct bilirubin",
      "printed": [
       "Bilirrubina directa"
-     ]
+     ],
+     "es": "Bilirrubina directa"
     },
     {
      "key": "bilii",
      "name": "Indirect bilirubin",
      "printed": [
       "Bilirrubina indirecta"
-     ]
+     ],
+     "es": "Bilirrubina indirecta"
     },
     {
      "key": "ldh",
      "name": "LDH",
      "printed": [
-      "Deshidrogenasa láctica"
-     ]
+      "Deshidrogenasa láctica",
+      "DESHIDROGENASA LACTICA (LDH)",
+      "LDH"
+     ],
+     "es": "Deshidrogenasa láctica"
     },
     {
      "key": "tprot",
      "name": "Total protein",
      "printed": [
       "Proteínas totales"
-     ]
+     ],
+     "es": "Proteínas totales"
     },
     {
      "key": "alb",
      "name": "Albumin",
      "printed": [
       "Albúmina"
-     ]
+     ],
+     "es": "Albúmina"
     },
     {
      "key": "glob",
@@ -439,14 +528,16 @@
      "printed": [
       "Globulina",
       "Globulinas"
-     ]
+     ],
+     "es": "Globulina"
     },
     {
      "key": "ag",
      "name": "Albumin/globulin ratio",
      "printed": [
       "Relación A/G"
-     ]
+     ],
+     "es": "Relación A/G"
     },
     {
      "key": "c_fib4",
@@ -465,20 +556,26 @@
       "Creatinina",
       "Creatinina en suero",
       "Creatinine"
-     ]
+     ],
+     "es": "Creatinina"
     },
     {
      "key": "urea",
      "name": "Urea",
-     "printed": []
+     "printed": [
+      "UREA"
+     ]
     },
     {
      "key": "bun",
      "name": "Blood urea nitrogen",
      "printed": [
       "Nitrógeno de urea en sangre (BUN)",
-      "Nitrógeno ureico (BUN)"
-     ]
+      "Nitrógeno ureico (BUN)",
+      "NITROGENO DE UREA",
+      "NITROGENO UREICO"
+     ],
+     "es": "BUN"
     },
     {
      "key": "buncr",
@@ -486,14 +583,18 @@
      "printed": [
       "Relación BUN/creat",
       "Relación BUN/creatinina"
-     ]
+     ],
+     "es": "Relación BUN/creatinina"
     },
     {
      "key": "egfr",
      "name": "eGFR (lab reported)",
      "printed": [
-      "Filtración glomerular"
-     ]
+      "Filtración glomerular",
+      "Tasa de filtración glomerular estimada",
+      "TASA DE FILTRACION"
+     ],
+     "es": "Filtración glomerular"
     },
     {
      "key": "c_egfr",
@@ -510,14 +611,16 @@
      "name": "Calcium",
      "printed": [
       "Calcio"
-     ]
+     ],
+     "es": "Calcio"
     },
     {
      "key": "phos",
      "name": "Phosphorus",
      "printed": [
       "Fósforo"
-     ]
+     ],
+     "es": "Fósforo"
     },
     {
      "key": "mg",
@@ -525,54 +628,74 @@
      "printed": [
       "Magnesio",
       "Magnesio en sangre"
-     ]
+     ],
+     "es": "Magnesio"
     },
     {
      "key": "na",
      "name": "Sodium",
      "printed": [
       "Sodio"
-     ]
+     ],
+     "es": "Sodio"
     },
     {
      "key": "k",
      "name": "Potassium",
      "printed": [
       "Potasio"
-     ]
+     ],
+     "es": "Potasio"
     },
     {
      "key": "cl",
      "name": "Chloride",
      "printed": [
-      "Cloro"
-     ]
+      "Cloro",
+      "CLORURO"
+     ],
+     "es": "Cloro"
     },
     {
      "key": "fe",
      "name": "Iron",
      "printed": [
       "Hierro"
-     ]
+     ],
+     "es": "Hierro"
     },
     {
      "key": "uibc",
      "name": "UIBC",
-     "printed": []
+     "printed": [
+      "UIBC"
+     ]
     },
     {
      "key": "tibc",
      "name": "Iron binding capacity",
      "printed": [
-      "Captación de hierro"
-     ]
+      "Captación de hierro",
+      "Capacidad de fijación de hierro"
+     ],
+     "es": "Captación de hierro"
     },
     {
      "key": "iron_sat",
      "name": "Iron saturation",
      "printed": [
-      "Porcentaje de saturación de Hierro"
-     ]
+      "Porcentaje de saturación de Hierro",
+      "% de saturación de transferrina"
+     ],
+     "es": "Saturación de transferrina"
+    },
+    {
+     "key": "ferritin",
+     "name": "Ferritin",
+     "printed": [
+      "Ferritina"
+     ],
+     "es": "Ferritina"
     }
    ]
   },
@@ -584,14 +707,16 @@
      "name": "Lipase",
      "printed": [
       "Lipasa"
-     ]
+     ],
+     "es": "Lipasa"
     },
     {
      "key": "amylase",
      "name": "Amylase",
      "printed": [
       "Amilasa"
-     ]
+     ],
+     "es": "Amilasa"
     }
    ]
   },
@@ -602,87 +727,113 @@
      "key": "tsh",
      "name": "TSH",
      "printed": [
-      "Hormona estimulante de la tiroides"
+      "Hormona estimulante de la tiroides",
+      "TSH (HORMONA ESTIMULANTE DE LA TIROIDES)",
+      "TSH"
      ]
     },
     {
      "key": "ft3",
      "name": "Free T3",
      "printed": [
-      "T3 libre"
-     ]
+      "T3 libre",
+      "T3 LIBRE (TRIYODOTIRONINA LIBRE)"
+     ],
+     "es": "T3 libre"
     },
     {
      "key": "tt3",
      "name": "Total T3",
      "printed": [
-      "T3 total"
-     ]
+      "T3 total",
+      "T3 TOTAL (TRIYODOTIRONINA)"
+     ],
+     "es": "T3 total"
     },
     {
      "key": "ft4",
      "name": "Free T4",
      "printed": [
-      "T4 libre"
-     ]
+      "T4 libre",
+      "T4 LIBRE (TIROXINA LIBRE)"
+     ],
+     "es": "T4 libre"
     },
     {
      "key": "tt4",
      "name": "Total T4",
      "printed": [
-      "T4 total"
-     ]
+      "T4 total",
+      "T4 TOTAL (TIROXINA)"
+     ],
+     "es": "T4 total"
     },
     {
      "key": "testo",
      "name": "Total testosterone",
      "printed": [
       "Testosterona total"
-     ]
+     ],
+     "es": "Testosterona total"
     },
     {
      "key": "ftesto",
      "name": "Free testosterone",
      "printed": [
       "Testosterona libre"
-     ]
+     ],
+     "es": "Testosterona libre"
     },
     {
      "key": "antitg",
      "name": "Anti-thyroglobulin antibodies",
      "printed": [
       "Ac. anti tiroglobulina"
-     ]
+     ],
+     "es": "Ac. anti tiroglobulina"
     },
     {
      "key": "prl",
      "name": "Prolactin",
      "printed": [
       "Prolactina"
-     ]
+     ],
+     "es": "Prolactina"
     },
     {
      "key": "dhea",
      "name": "DHEA",
-     "printed": []
+     "printed": [
+      "DEHIDROEPIANDROSTERONA DHEA",
+      "DEHIDROEPIANDROSTERONA"
+     ]
     },
     {
      "key": "cort",
      "name": "Cortisol",
-     "printed": []
+     "printed": [
+      "CORTISOL EN SUERO",
+      "CORTISOL"
+     ]
     },
     {
      "key": "vitd",
      "name": "Vitamin D",
      "printed": [
-      "Vitamina D (25-hidroxi)"
-     ]
+      "Vitamina D (25-hidroxi)",
+      "25 HIDROXI",
+      "25-HIDROXI",
+      "25HIDROXI"
+     ],
+     "es": "Vitamina D"
     },
     {
      "key": "fsh",
      "name": "FSH",
      "printed": [
-      "FSH (follicle-stimulating hormone)"
+      "FSH (follicle-stimulating hormone)",
+      "FSH",
+      "HORMONA FOLICULO"
      ]
     }
    ]
@@ -695,8 +846,10 @@
      "name": "High-sensitivity CRP",
      "printed": [
       "PCR ultrasensible",
-      "Proteína C Reactiva ultrasensible"
-     ]
+      "Proteína C Reactiva ultrasensible",
+      "PROTEINA C REACTIVA"
+     ],
+     "es": "PCR ultrasensible"
     },
     {
      "key": "iga",
@@ -704,7 +857,8 @@
      "printed": [
       "IgA",
       "Inmunoglobulina A"
-     ]
+     ],
+     "es": "IgA"
     },
     {
      "key": "igg",
@@ -712,7 +866,8 @@
      "printed": [
       "IgG",
       "Inmunoglobulina G"
-     ]
+     ],
+     "es": "IgG"
     },
     {
      "key": "igm",
@@ -720,14 +875,18 @@
      "printed": [
       "IgM",
       "Inmunoglobulina M"
-     ]
+     ],
+     "es": "IgM"
     },
     {
      "key": "tpo",
      "name": "Anti-TPO antibodies",
      "printed": [
-      "Anti-TPO"
-     ]
+      "Anti-TPO",
+      "AC. ANTI PEROXIDASA TIROIDEA",
+      "AC. ANTI PEROXIDASA"
+     ],
+     "es": "Anti-TPO"
     }
    ]
   },
@@ -738,34 +897,43 @@
      "key": "pt",
      "name": "Prothrombin time",
      "printed": [
-      "Tiempo de protrombina"
-     ]
+      "Tiempo de protrombina",
+      "TIEMPO DE PROTROMBINA (TP)"
+     ],
+     "es": "Tiempo de protrombina"
     },
     {
      "key": "ptt",
      "name": "Partial thromboplastin time",
      "printed": [
-      "TTP"
-     ]
+      "TTP",
+      "TIEMPO DE TROMBOPLASTINA PARCIAL (TTP)",
+      "TIEMPO DE TROMBOPLASTINA"
+     ],
+     "es": "TTP"
     },
     {
      "key": "inr",
      "name": "INR",
-     "printed": []
+     "printed": [
+      "INR"
+     ]
     },
     {
      "key": "pt_control",
      "name": "Prothrombin time, control sample",
      "printed": [
       "Testigo TP"
-     ]
+     ],
+     "read": false
     },
     {
      "key": "ptt_control",
      "name": "Partial thromboplastin time, control sample",
      "printed": [
       "Testigo TTP"
-     ]
+     ],
+     "read": false
     }
    ]
   },
@@ -793,7 +961,9 @@
      "printed": [
       "Densidad",
       "Gravedad específica"
-     ]
+     ],
+     "es": "Gravedad específica",
+     "read": true
     },
     {
      "key": "urine_ph",

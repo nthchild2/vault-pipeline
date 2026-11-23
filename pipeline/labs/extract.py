@@ -1,20 +1,34 @@
+"""Read lab values out of each report's text.
+
+  python3 -I pipeline/labs/extract.py pipeline [--show report.pdf ...]
+
+Which tests are read, and every wording a report may print for each, come from the lab catalogue (catalogue/labs.json), so a new lab's
+wording is added in one place. A test is read when its panel shows numbers, or when the test says "read": true, and never when it says
+"read": false (those are read by hand or by another script). A line is matched to the longest wording it starts with, so "Colesterol HDL"
+is never read as "Colesterol", and the first value of a test in a report wins. Lines that look like a result but start with no wording at
+all are listed in labs/unmatched.json, so nothing a report prints is dropped without a trace. --show prints, for the reports named, each
+value read and each line left unmatched.
+"""
 import os,re,json,sys,collections,unicodedata
 SP=sys.argv[1]
-LABCFG=json.load(open(os.path.join(os.environ.get('VAULT_RECORD') or os.path.join(os.path.dirname(os.path.abspath(SP)),'record'),'labs.json'),encoding='utf-8'))
-DOCS=[(x['d'],x['file']) for x in LABCFG['reports']]   # each lab report on file, with the date its sample was taken
-T=[ # key,name,es,group,regex on normalized (accent-free, upper) line start
-('glucose','Glucose','Glucosa','Metabolic',r'\+?GLUCOSA\b(?! EN ORINA)'),('insulin','Insulin','Insulina','Metabolic',r'INSULINA EN SUERO'),('a1c','HbA1c','Hemoglobina glucosilada','Metabolic',r'HEMOGLOBINA GLUCOSILADA A1C|HBA1C'),('homa','HOMA-IR (lab reported)','Índice de resistencia','Metabolic',r'INDICE DE RESISTENCIA A LA INSULINA'),('uric','Uric acid','Ácido úrico','Metabolic',r'\+?ACIDO URICO'),
-('chol','Total cholesterol','Colesterol total','Lipids',r'\+?COLESTEROL( TOTAL)?\b(?! (HDL|LDL|VLDL|NO))'),('hdl','HDL cholesterol','Colesterol HDL','Lipids',r'\+?COLESTEROL HDL'),('ldl','LDL cholesterol','Colesterol LDL','Lipids',r'\+?COLESTEROL LDL'),('vldl','VLDL cholesterol','Colesterol VLDL','Lipids',r'\+?(COLESTEROL VLDL|VLDL COLESTEROL)'),('tg','Triglycerides','Triglicéridos','Lipids',r'\+?TRIGLICERIDOS'),('nonhdl','Non-HDL cholesterol','Colesterol no HDL','Lipids',r'COLESTEROL NO-?\s?HDL'),('ldlhdl','LDL/HDL ratio','Relación LDL/HDL','Lipids',r'RELACION (COLESTEROL )?LDL/(COLESTEROL )?HDL'),('tghdlr','TG/HDL ratio (lab reported)','Relación TG/HDL','Lipids',r'RELACION TG/HDL'),('athero','Atherogenic index','Índice aterogénico','Lipids',r'INDICE (DE RIESGO )?ATEROGENIC'),('lipids','Total lipids','Lípidos totales','Lipids',r'LIPIDOS TOTALES'),('phosl','Phospholipids','Fosfolípidos','Lipids',r'FOSFOLIPIDOS'),('sdldl','Small dense LDL','LDL pequeña y densa','Lipids',r'(COLESTEROL )?LDL (PEQUENA|DENSA)'),
-('alt','ALT','TGP','Liver',r'\+?(ALANINO AMINOTRANSFERASA|ALT \(TGP\))'),('ast','AST','TGO','Liver',r'\+?(ASPARTATO AMINOTRANSFERASA|AST \(TGO\))'),('astalt','AST/ALT ratio','Relación AST/ALT','Liver',r'RELACION AST/ALT'),('ggt','GGT','Gamma glutamil','Liver',r'\+?(GAMMAGLUTAMIL TRANSPEPTIDASA|GAMA GLUTAMIL)'),('alp','Alkaline phosphatase','Fosfatasa alcalina','Liver',r'\+?(FOSFATASA ALCALINA|F\. ALCALINA)'),('bili','Total bilirubin','Bilirrubina total','Liver',r'\+?BILIRRUBINA TOTAL'),('bilid','Direct bilirubin','Bilirrubina directa','Liver',r'\+?BILIRRUBINA DIRECTA'),('bilii','Indirect bilirubin','Bilirrubina indirecta','Liver',r'\+?BILIRRUBINA INDIRECTA'),('ldh','LDH','Deshidrogenasa láctica','Liver',r'\+?(DESHIDROGENASA LACTICA|LDH\b)'),('tprot','Total protein','Proteínas totales','Liver',r'\+?PROTEINAS TOTALES'),('alb','Albumin','Albúmina','Liver',r'\+?ALBUMINA'),('glob','Globulin','Globulina','Liver',r'\+?GLOBULINAS?\b'),('ag','Albumin/globulin ratio','Relación A/G','Liver',r'RELACION A/G'),
-('lipase','Lipase','Lipasa','Pancreas',r'\+?LIPASA'),('amylase','Amylase','Amilasa','Pancreas',r'\+?AMILASA'),
-('creat','Creatinine','Creatinina','Kidney',r'\+?CREATININA'),('urea','Urea','Urea','Kidney',r'\+?UREA\b'),('bun','Blood urea nitrogen','BUN','Kidney',r'\+?(NITROGENO UREICO|NITROGENO DE UREA)'),('buncr','BUN/creatinine ratio','Relación BUN/creatinina','Kidney',r'RELACION BUN/CREAT'),('egfr','eGFR (lab reported)','Filtración glomerular','Kidney',r'TASA DE FILTRACION'),
-('ca','Calcium','Calcio','Minerals',r'\+?CALCIO'),('phos','Phosphorus','Fósforo','Minerals',r'\+?FOSFORO'),('mg','Magnesium','Magnesio','Minerals',r'\+?MAGNESIO'),('na','Sodium','Sodio','Minerals',r'\+?SODIO'),('k','Potassium','Potasio','Minerals',r'\+?POTASIO'),('cl','Chloride','Cloro','Minerals',r'\+?(CLORURO|CLORO)\b'),('fe','Iron','Hierro','Minerals',r'\+?HIERRO\b'),('uibc','UIBC','UIBC','Minerals',r'UIBC'),('tibc','Iron binding capacity','Captación de hierro','Minerals',r'CAPTACION DE HIERRO'),
-('rbc','Red blood cells','Eritrocitos','Blood count',r'\+?ERITROCITOS'),('hgb','Hemoglobin','Hemoglobina','Blood count',r'\+?HEMOGLOBINA\b(?! (CORPUSCULAR|GLUCO))'),('hct','Hematocrit','Hematocrito','Blood count',r'\+?HEMATOCRITO'),('mcv','Mean red cell volume','VCM','Blood count',r'\+?VOLUMEN CORPUSCULAR MEDIO'),('mch','Mean red cell hemoglobin','HCM','Blood count',r'\+?HEMOGLOBINA CORPUSCULAR MEDIA'),('mchc','Red cell Hb concentration','CMHC','Blood count',r'\+?CONC\. MEDIA'),('rdwcv','Red cell width (CV)','ADE CV','Blood count',r'\+?ANCHO DE DISTRIBUCION ERITROCITARIA \(C\.V\.\)'),('rdwsd','Red cell width (SD)','ADE DE','Blood count',r'\+?ANCHO DE DISTRIBUCION ERITROCITARIA \(D\.E\.\)'),('plt','Platelets','Plaquetas','Blood count',r'\+?PLAQUETAS'),('mpv','Mean platelet volume','VPM','Blood count',r'\+?VOLUMEN PLAQUETARIO'),('wbc','White blood cells','Leucocitos','Blood count',r'\+?LEUCOCITOS'),('neut','Neutrophils','Neutrófilos','Blood count',r'\+?NEUTROFILOS\b(?! \(%\))'),('lymph','Lymphocytes','Linfocitos','Blood count',r'\+?LINFOCITOS\b(?! \(%\))'),('mono','Monocytes','Monocitos','Blood count',r'\+?MONOCITOS\b(?! \(%\))'),('eos','Eosinophils','Eosinófilos','Blood count',r'\+?EOSINOFILOS\b(?! \(%\))'),('baso','Basophils','Basófilos','Blood count',r'\+?BASOFILOS\b(?! \(%\))'),('neutp','Neutrophils %','Neutrófilos %','Blood count',r'\+?NEUTROFILOS \(%\)'),('lymphp','Lymphocytes %','Linfocitos %','Blood count',r'\+?LINFOCITOS \(%\)'),('monop','Monocytes %','Monocitos %','Blood count',r'\+?MONOCITOS \(%\)'),('eosp','Eosinophils %','Eosinófilos %','Blood count',r'\+?EOSINOFILOS \(%\)'),('basop','Basophils %','Basófilos %','Blood count',r'\+?BASOFILOS \(%\)'),
-('pt','Prothrombin time','Tiempo de protrombina','Clotting',r'TIEMPO DE PROTROMBINA'),('ptt','Partial thromboplastin time','TTP','Clotting',r'TIEMPO DE TROMBOPLASTINA'),('inr','INR','INR','Clotting',r'INR\b'),
-('tsh','TSH','TSH','Hormones',r'TSH'),('ft3','Free T3','T3 libre','Hormones',r'T3 LIBRE'),('tt3','Total T3','T3 total','Hormones',r'T3 TOTAL'),('ft4','Free T4','T4 libre','Hormones',r'T4 LIBRE'),('tt4','Total T4','T4 total','Hormones',r'T4 TOTAL'),('testo','Total testosterone','Testosterona total','Hormones',r'TESTOSTERONA TOTAL'),('ftesto','Free testosterone','Testosterona libre','Hormones',r'TESTOSTERONA LIBRE'),('antitg','Anti-thyroglobulin antibodies','Ac. anti tiroglobulina','Hormones',r'AC\. ANTI TIROGLOBULINA'),('usg','Urine specific gravity','Gravedad específica','Kidney',r'GRAVEDAD ESPECIFICA'),('prl','Prolactin','Prolactina','Hormones',r'PROLACTINA'),('fsh','FSH','FSH','Hormones',r'(FSH|HORMONA FOLICULO)'),('dhea','DHEA','DHEA','Hormones',r'DEHIDROEPIANDROSTERONA'),('cort','Cortisol','Cortisol','Hormones',r'\+?CORTISOL'),('vitd','Vitamin D','Vitamina D','Hormones',r'(VITAMINA D|25.?HIDROXI)'),
-('crp','High-sensitivity CRP','PCR ultrasensible','Immune',r'PROTEINA C REACTIVA'),('iga','Immunoglobulin A','IgA','Immune',r'INMUNOGLOBULINA A'),('igg','Immunoglobulin G','IgG','Immune',r'INMUNOGLOBULINA G'),('igm','Immunoglobulin M','IgM','Immune',r'INMUNOGLOBULINA M'),('tpo','Anti-TPO antibodies','Anti-TPO','Immune',r'AC\. ANTI PEROXIDASA'),
-]
+SHOW=sys.argv[sys.argv.index('--show')+1:] if '--show' in sys.argv else []
+LP=os.path.join(os.environ.get('VAULT_RECORD') or os.path.join(os.path.dirname(os.path.abspath(SP)),'record'),'labs.json')
+LABCFG=json.load(open(LP,encoding='utf-8')) if os.path.exists(LP) else {}   # a person with no lab reports has none
+DOCS=[(x['d'],x['file']) for x in LABCFG.get('reports',[])]   # each lab report on file, with the date its sample was taken
+CATALOGUE=os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),'catalogue','labs.json')
 def norm(s): return ''.join(c for c in unicodedata.normalize('NFD',s) if unicodedata.category(c)!='Mn').upper()
+# the tests to read (key, name, Spanish label, panel) and every wording for them, longest first
+TESTS=[];WORDS=set()
+for p in json.load(open(CATALOGUE,encoding='utf-8'))['panels']:
+    for t in p['tests']:
+        words={(re.sub(r'\s+',' ',norm(w)).strip(),t['key']) for w in t.get('printed',[]) if w.strip()}
+        if not words or not t.get('read',not p.get('show')): continue   # a test with no wording is worked out, not read
+        TESTS.append((t['key'],t['name'],t.get('es') or t['name'],p['name'])); WORDS|=words
+WORDS=[(re.compile(r'\+?'+re.escape(w)+r'(?:[^0-9]*?)\s*(?=[<>]?\s*\d|$)'),w,k) for w,k in sorted(WORDS,key=lambda x:(-len(x[0]),x))]
+def wordings(nl):
+    """the wordings a line starts with, longest first; a shorter wording of another test that the longest one starts with is not a match"""
+    hits=[(m,w,k) for rx,w,k in WORDS for m in [rx.match(nl)] if m]
+    return [h for h in hits if h is hits[0] or h[2]==hits[0][2] or not hits[0][1].startswith(h[1])]
 N=r'\d[\d,]*\.?\d*'
 def parse_after(rest):
     """returns raw value, unit, lo, hi"""
@@ -33,8 +47,10 @@ def parse_after(rest):
     u=re.search(r'([a-zA-Zµμ%][a-zA-Zµμ%0-9/\^.³²]*(?:\s*/\s*[a-zA-Zµμ0-9.²³]+)*)',re.sub(N+r'\s*-\s*'+N,'',tail))
     if u: unit=u.group(1)
     return raw,unit,lo,hi
-res=collections.defaultdict(dict)
-miss=collections.Counter()
+# a line that looks like a result: a name, a number, and a unit or a range (the same shape parse.py lists)
+RESULT=re.compile(r'^[+*]?\s*([A-ZÁÉÍÓÚÑ%][A-ZÁÉÍÓÚÑa-záéíóúñ0-9 .,/()%\-+]{1,60}?)\s+([<>≤≥]?\s*\d[\d,]*\.?\d*)\s*(\*|↑|↓|H|L)?\s*([a-zA-Zµμ%/\^0-9.³²]+(?:\s*/\s*[a-zA-Zµμ0-9.\^³²]+)*)?\s*(?:\*\s*)?(\d[\d,]*\.?\d*\s*-\s*\d[\d,]*\.?\d*|(?:<|>|≤|≥|Menor|Mayor|Hasta)\s*(?:a\s*|de\s*)?\d[\d,]*\.?\d*)?\s*$')
+NOT_RESULT=re.compile(r'(?i)folio|cliente|edad|fecha|sexo|p[aá]gina|orden|id paciente|tel|cp|col\b|ced|c\.p\.')
+res=collections.defaultdict(dict);read=collections.defaultdict(list);unmatched=[]
 for d,f in DOCS:
     p=None
     for dd in('txt','txt2'):
@@ -43,9 +59,12 @@ for d,f in DOCS:
     lines=[l.strip() for l in open(p,errors='replace')]
     for i,l in enumerate(lines):
         nl=norm(l)
-        for key,name,es,g,rx in T:
-            m=re.match(rx+r'(?:[^0-9]*?)\s*(?=[<>]?\s*\d|$)',nl)
-            if not m: continue
+        hits=wordings(nl)
+        if not hits:
+            r=RESULT.match(l)
+            if r and (r.group(4) or r.group(5)) and not NOT_RESULT.search(r.group(1)): unmatched.append(dict(file=f,d=d,line=l))
+            continue
+        for m,w,key in hits:
             rest=l[m.end():] if len(l)==len(nl) else nl[m.end():]
             pa=parse_after(rest) if rest.strip() else None
             if pa is None and not rest.strip() and i+1<len(lines):
@@ -57,24 +76,34 @@ for d,f in DOCS:
             if lo is None and hi is None and i+1<len(lines):
                 m5=re.match(r'^('+N+r')\s*-\s*('+N+r')$',lines[i+1].replace('*','').strip())
                 if m5: lo,hi=m5.groups()
-                else:
-                    m6=re.match(r'^('+N+r')\s*-\s*$',lines[i+1])
-            if key in res and d in res[key]: 
+            if key in res and d in res[key]:
                 continue
             try: v=float(raw.replace(',',''))
             except: continue
             res[key][d]=dict(v=v,raw=raw,unit=unit,lo=float(lo.replace(',','')) if lo else None,hi=float(hi.replace(',','')) if hi else None,src=f)
+            read[f].append((key,l))
             break
 # units and ranges a report prints on other lines; the record says which, test by test
-FIX={(x['test'],x['d']):x['set'] for x in LABCFG['fixes']}
+FIX={(x['test'],x['d']):x['set'] for x in LABCFG.get('fixes',[])}
 for (k,d),v in FIX.items():
     if d in res.get(k,{}): res[k][d].update(v)
 for d in res.get('usg',{}).values(): d['unit']=d['unit'] or ''
-meta={t[0]:t[1:4] for t in T}
+meta={k:(name,es,panel) for k,name,es,panel in TESTS}
 json.dump(dict(res=res,meta=meta),open(SP+'/labs/all.json','w'),ensure_ascii=False)
+json.dump(unmatched,open(SP+'/labs/unmatched.json','w'),ensure_ascii=False,indent=1)
+if SHOW:
+    for f in SHOW:
+        d=next((d for d,x in DOCS if x==f),None)
+        if d is None: print(f'{f}: not among the lab reports in record/labs.json'); continue
+        print(f'{f} (sample taken {d})')
+        for key,l in read[f]:
+            x=res[key][d]; print(f'  read     {meta[key][0]:28s} {x["raw"]:>8s} {x["unit"] or "":10s} {"" if x["lo"] is None and x["hi"] is None else f"{x[chr(108)+chr(111)]} - {x[chr(104)+chr(105)]}"}   from: {l}')
+        for u in unmatched:
+            if u['file']==f: print(f'  NOT READ {u["line"]}')
+    sys.exit(0)
 dates=sorted({d for d,_ in DOCS})
-print('tests',len(res))
+print('tests',len(res),'| lines that look like results but match no wording:',len(unmatched),'(labs/unmatched.json)')
 print(' '*10,' '.join(x[2:7] for x in dates))
-for key,name,es,g,rx in T:
+for key,name,es,panel in TESTS:
     r=res.get(key,{})
     print(f'{key:8}',' '.join((str(r[d]['v'])[:5].rjust(5) if d in r else '    .') for d in dates),(list(r.values())[-1]['unit'],list(r.values())[-1]['lo'],list(r.values())[-1]['hi']) if r else '')
