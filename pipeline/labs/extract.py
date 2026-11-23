@@ -7,11 +7,12 @@ wording is added in one place. A test is read when its panel shows numbers, or w
 "read": false (those are read by hand or by another script). A line is matched to the longest wording it starts with, so "Colesterol HDL"
 is never read as "Colesterol", and the first value of a test in a report wins. Lines that look like a result but start with no wording at
 all are listed in labs/unmatched.json, so nothing a report prints is dropped without a trace. --show prints, for the reports named, each
-value read and each line left unmatched.
+value read and each line left unmatched; with --json it prints them as one object, {file: {date, read, unmatched}}.
 """
 import os,re,json,sys,collections,unicodedata
 SP=sys.argv[1]
-SHOW=sys.argv[sys.argv.index('--show')+1:] if '--show' in sys.argv else []
+JSON='--json' in sys.argv
+SHOW=[a for a in sys.argv[sys.argv.index('--show')+1:] if a!='--json'] if '--show' in sys.argv else []
 LP=os.path.join(os.environ.get('VAULT_RECORD') or os.path.join(os.path.dirname(os.path.abspath(SP)),'record'),'labs.json')
 LABCFG=json.load(open(LP,encoding='utf-8')) if os.path.exists(LP) else {}   # a person with no lab reports has none
 DOCS=[(x['d'],x['file']) for x in LABCFG.get('reports',[])]   # each lab report on file, with the date its sample was taken
@@ -91,6 +92,16 @@ for d in res.get('usg',{}).values(): d['unit']=d['unit'] or ''
 meta={k:(name,es,panel) for k,name,es,panel in TESTS}
 json.dump(dict(res=res,meta=meta),open(SP+'/labs/all.json','w'),ensure_ascii=False)
 json.dump(unmatched,open(SP+'/labs/unmatched.json','w'),ensure_ascii=False,indent=1)
+if SHOW and JSON:
+    out={}
+    for f in SHOW:
+        d=next((d for d,x in DOCS if x==f),None)
+        if d is None: continue
+        out[f]=dict(date=d,read=[dict(key=key,test=meta[key][0],value=res[key][d]['v'],raw=res[key][d]['raw'],unit=res[key][d]['unit'],
+                                      lo=res[key][d]['lo'],hi=res[key][d]['hi'],line=l) for key,l in read[f]],
+                    unmatched=[u['line'] for u in unmatched if u['file']==f])
+    print(json.dumps(out,ensure_ascii=False))
+    sys.exit(0)
 if SHOW:
     for f in SHOW:
         d=next((d for d,x in DOCS if x==f),None)

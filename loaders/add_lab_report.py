@@ -8,6 +8,9 @@ The values are read the way every report is, by pipeline/labs/extract.py with th
 value read with the line it came from, and every line that looks like a result but matches no wording. When something is missing, add the
 report's wording to that test's "printed" list in the catalogue (or the test itself, if the catalogue lacks it) and run this again.
 
+With --json, stdout is one JSON object and nothing else (for the app): the review, plus "added" with --add; on failure {"error": ...}
+and exit code 1, with "needs": "date" when only the sample date is missing.
+
 The date is the day the sample was taken, read from the report ("Fecha Toma"); give --date when the report doesn't say it that way.
 
 With --add: the PDF is kept as given in the folder of originals, named by its folio when it is a Salud Digna report (RSV...) and by its own
@@ -47,7 +50,8 @@ def run(*args, env=None):
 
 def main():
     args = sys.argv[1:]
-    add = '--add' in args; args = [a for a in args if a != '--add']
+    add = '--add' in args; as_json = '--json' in args; args = [a for a in args if a not in ('--add', '--json')]
+    say = (lambda *a, **k: None) if as_json else print   # in --json mode stdout carries the one object only
     date = None
     if '--date' in args:
         i = args.index('--date'); date = args[i + 1]; del args[i:i + 2]
@@ -73,9 +77,15 @@ def main():
         os.makedirs(os.path.join(rp, 'txt')); os.makedirs(os.path.join(rp, 'labs')); os.makedirs(rr)
         shutil.copy(os.path.join(tmp, os.path.basename(pdf) + '.txt'), os.path.join(rp, 'txt', name + '.txt'))
         json.dump(dict(labs, reports=[dict(d=date, file=name)]), open(os.path.join(rr, 'labs.json'), 'w', encoding='utf-8'), ensure_ascii=False)
-        print(f'{name}: {pages} page(s), sample taken {date}' + (' (already in the vault)' if known else ''), flush=True)
-        run(os.path.join(CODE, 'pipeline', 'labs', 'extract.py'), rp, '--show', name, env=dict(os.environ, VAULT_RECORD=rr))
+        say(f'{name}: {pages} page(s), sample taken {date}' + (' (already in the vault)' if known else ''), flush=True)
+        ext = [sys.executable, '-I', os.path.join(CODE, 'pipeline', 'labs', 'extract.py'), rp, '--show', name]
+        env = dict(os.environ, VAULT_RECORD=rr)
+        if as_json:
+            e = json.loads(subprocess.run(ext + ['--json'], cwd=CODE, check=True, env=env, stdout=subprocess.PIPE, text=True).stdout)[name]
+            out = dict(name=name, pages=pages, date=date, known=known, read=e['read'], unmatched=e['unmatched'])
+        else: subprocess.run(ext, cwd=CODE, check=True, env=env)
         if not add:
+            if as_json: print(json.dumps(out, ensure_ascii=False)); return
             print('\nNothing was changed. Run again with --add to add it.' if not known else '\nNothing was changed.')
             return
         if known: raise SystemExit(f'{name} is already among the lab reports in {LABS}.')
@@ -92,7 +102,7 @@ def main():
             open(dp, 'w', encoding='utf-8').write(json.dumps(docs, ensure_ascii=False))
         labs['reports'].append(dict(d=date, file=name))
         open(LABS, 'w', encoding='utf-8').write(json.dumps(labs, ensure_ascii=False, indent=1))
-        print(f'\nKept {dest}; rebuilding the lab values, the record and the search index.')
+        say(f'\nKept {dest}; rebuilding the lab values, the record and the search index.')
         quiet = dict(stdout=subprocess.DEVNULL)
         subprocess.run([sys.executable, '-I', os.path.join(CODE, 'pipeline', 'labs', 'extract.py'), PIPE], cwd=CODE, check=True, **quiet)
         subprocess.run([sys.executable, '-I', os.path.join(CODE, 'pipeline', 'build2.py')], cwd=CODE, check=True, **quiet)
@@ -100,10 +110,19 @@ def main():
         import sqlite3
         db = sqlite3.connect(f"file:{os.path.join(O.ME, 'health.sqlite')}?mode=ro", uri=True)
         n = db.execute('SELECT count(*) FROM results WHERE source_file=?', (name,)).fetchone()[0]
-        print(f'Added: {n} result(s) from {name} are in the vault.')
+        if as_json: print(json.dumps(dict(out, added=n), ensure_ascii=False))
+        else: print(f'Added: {n} result(s) from {name} are in the vault.')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == '__main__':
-    main()
+    try: main()
+    except SystemExit as e:
+        if '--json' not in sys.argv or e.code is None or isinstance(e.code, int): raise
+        msg = str(e.code); err = dict(error=msg)
+        if msg.startswith('The report does not say when the sample was taken'): err['needs'] = 'date'
+        print(json.dumps(err, ensure_ascii=False)); sys.exit(1)
+    except subprocess.CalledProcessError as e:
+        if '--json' not in sys.argv: raise
+        print(json.dumps(dict(error=f'{os.path.basename(str(e.cmd[2]))} failed (exit {e.returncode})'))); sys.exit(1)

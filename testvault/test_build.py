@@ -227,6 +227,45 @@ class AddLabReport(unittest.TestCase):
             db.close()
             self.assertNotEqual(add('--add').returncode, 0)
 
+    def test_json_review_and_add(self):
+        """--json prints one JSON object and nothing else, for the review, the add and a failure."""
+        with tempfile.TemporaryDirectory(prefix='lab-add-') as t:
+            os.environ['QUIET'] = '1'
+            vault = make.make(os.path.join(t, 'made-up'))
+            person, code = os.path.dirname(vault), os.path.join(t, 'made-up', 'code')
+            def pdf_of(text, name):
+                txt, pdf = os.path.join(t, name + '.txt'), os.path.join(t, name + '.pdf')
+                with open(txt, 'w', encoding='utf-8') as f: f.write('\n\n'.join(text.splitlines()))
+                with open(pdf, 'wb') as f: subprocess.run(['cupsfilter', '-m', 'application/pdf', txt], stdout=f, stderr=subprocess.DEVNULL, check=True)
+                return pdf
+            add = lambda pdf, *a: subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'add_lab_report.py'), pdf, '--json', *a],
+                                                 capture_output=True, text=True, env=dict(os.environ, VAULT_HOME=person))
+            pdf = pdf_of(REPORT, 'report')
+            before = fingerprint(vault)
+            r = add(pdf)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            j = json.loads(r.stdout)
+            self.assertEqual(sorted(x['key'] for x in j['read']), ['chol', 'ferritin', 'hdl', 'insulin'])
+            self.assertEqual((j['name'], j['date'], j['known']), ('report.pdf', '2026-11-15', False))
+            self.assertEqual(j['unmatched'], ['MIOGLOBINA 30.0 ng/mL 0.0 - 70.0'])
+            self.assertIsInstance(j['pages'], int)
+            lines = REPORT.splitlines()
+            for x in j['read']: self.assertIn(x['line'], lines)
+            hdl = next(x for x in j['read'] if x['key'] == 'hdl')
+            self.assertEqual((hdl['value'], hdl['raw'], hdl['unit'], hdl['lo'], hdl['hi']), (41.0, '41.0', 'mg/dL', 40.0, 60.0))
+            self.assertTrue(hdl['test'])
+            self.assertEqual(fingerprint(vault), before)
+            r = add(pdf, '--add')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            j = json.loads(r.stdout)
+            self.assertEqual(j['added'], 4); self.assertEqual(len(j['read']), 4)
+            r = add(pdf_of(REPORT.replace('Fecha Toma: 15/11/2026 08:10:00AM\n', ''), 'nodate'))
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(json.loads(r.stdout)['needs'], 'date')
+            r = add(pdf, '--add')
+            self.assertEqual(r.returncode, 1)
+            j = json.loads(r.stdout); self.assertIn('error', j); self.assertNotIn('needs', j)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
