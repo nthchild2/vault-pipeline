@@ -180,6 +180,20 @@ COLESTEROL TOTAL 182.0 mg/dL 0.0 - 200.0
 FERRITINA 80.00 ug/L 30.00 - 400.00
 MIOGLOBINA 30.0 ng/mL 0.0 - 70.0
 '''
+# lines a reading by the first word alone gets wrong: a urine glucose, a dysmorphic red cell count, a glucose after another, titres that
+# start like IgG and IgM, and a test the catalogue doesn't know whose "(CPK)" an old filter took for a postal code
+SERUM_AND_URINE = '''EXAMEN GENERAL DE ORINA
+GLUCOSA EN ORINA 50 mg/dL 0 - 15
+ERITROCITOS DISMORFICOS 0 %
+QUIMICA CLINICA
+GLUCOSA EN AYUNO 90 mg/dL 70 - 99
+GLUCOSA POSTPRANDIAL 120 mg/dL 70 - 140
+CREATINFOSFOQUINASA (CPK) 120 U/L 0 - 190
+INMUNOLOGIA
+IgG ANTI TOXOPLASMA 5.2 UI/mL 0 - 1.6
+IgM ANTI CITOMEGALOVIRUS 0.3 UI/mL 0 - 0.8
+IgG 1050 mg/dL 700 - 1600
+'''
 
 
 class LabWordings(unittest.TestCase):
@@ -198,6 +212,43 @@ class LabWordings(unittest.TestCase):
             self.assertEqual(got, {'insulin': 10.5, 'hdl': 41.0, 'chol': 182.0, 'ferritin': 80.0})
             with open(os.path.join(sp, 'labs', 'unmatched.json'), encoding='utf-8') as f: unmatched = json.load(f)
             self.assertEqual([u['line'] for u in unmatched], ['MIOGLOBINA 30.0 ng/mL 0.0 - 70.0'])
+
+    def show(self, reports):
+        """extract.py --show --json on made-up report texts, {file: (date, text)}, read in that order; the last one is shown"""
+        with tempfile.TemporaryDirectory(prefix='lab-words-') as t:
+            sp, rec = os.path.join(t, 'pipeline'), os.path.join(t, 'record')
+            for d in ('txt', 'labs'): os.makedirs(os.path.join(sp, d))
+            os.makedirs(rec)
+            for f, (d, text) in reports.items():
+                with open(os.path.join(sp, 'txt', f + '.txt'), 'w', encoding='utf-8') as fh: fh.write(text)
+            with open(os.path.join(rec, 'labs.json'), 'w') as f: json.dump(dict(reports=[dict(d=d, file=f) for f, (d, _) in reports.items()]), f)
+            r = subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(HERE), 'pipeline', 'labs', 'extract.py'), sp, '--show', list(reports)[-1], '--json'],
+                               check=True, env=dict(os.environ, VAULT_RECORD=rec), capture_output=True, text=True)
+            with open(os.path.join(sp, 'labs', 'all.json'), encoding='utf-8') as f: res = json.load(f)['res']
+            return json.loads(r.stdout)[list(reports)[-1]], res
+
+    def test_a_line_goes_to_the_test_it_names(self):
+        """A urine test's wording, a test the catalogue doesn't know that starts like IgG, a test the old filter dropped for "cp", and a
+        second line of a test already read: none is read as a blood test, and each is listed, as skipped or as not read."""
+        j, res = self.show({'r.pdf': ('2026-11-15', SERUM_AND_URINE)})
+        self.assertEqual({k: v['2026-11-15']['v'] for k, v in res.items()}, {'glucose': 90.0, 'igg': 1050.0})
+        self.assertEqual([(x['key'], x['line'], x['loose']) for x in j['read']],
+                         [('glucose', 'GLUCOSA EN AYUNO 90 mg/dL 70 - 99', True), ('igg', 'IgG 1050 mg/dL 700 - 1600', False)])
+        self.assertEqual([(x['line'], x['key']) for x in j['skipped']],
+                         [('GLUCOSA EN ORINA 50 mg/dL 0 - 15', 'urine_glucose'), ('ERITROCITOS DISMORFICOS 0 %', 'urine_dysmorphic_rbc'),
+                          ('GLUCOSA POSTPRANDIAL 120 mg/dL 70 - 140', 'glucose')])
+        self.assertIn('earlier line', j['skipped'][2]['reason'])
+        self.assertEqual(j['unmatched'], ['CREATINFOSFOQUINASA (CPK) 120 U/L 0 - 190', 'IgG ANTI TOXOPLASMA 5.2 UI/mL 0 - 1.6',
+                                          'IgM ANTI CITOMEGALOVIRUS 0.3 UI/mL 0 - 0.8'])
+
+    def test_a_value_another_report_gave_that_day_is_listed(self):
+        """The first value of a test on a date wins; a later report of the same date lists its own as skipped, with the report that gave it."""
+        j, res = self.show({'a.pdf': ('2026-11-15', 'GLUCOSA 90 mg/dL 70 - 99\n'), 'b.pdf': ('2026-11-15', 'GLUCOSA 95 mg/dL 70 - 99\nFERRITINA 80.00 ug/L 30.00 - 400.00\n')})
+        self.assertEqual((res['glucose']['2026-11-15']['v'], res['glucose']['2026-11-15']['src']), (90.0, 'a.pdf'))
+        self.assertEqual([x['key'] for x in j['read']], ['ferritin'])
+        s, = j['skipped']
+        self.assertEqual((s['key'], s['file'], s['value'], s['line']), ('glucose', 'a.pdf', 95.0, 'GLUCOSA 95 mg/dL 70 - 99'))
+        self.assertIn('a.pdf', s['reason'])
 
 
 @unittest.skipUnless(shutil.which('swift') and shutil.which('cupsfilter'), 'needs macOS: swift reads the PDF, cupsfilter makes one')

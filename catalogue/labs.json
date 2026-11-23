@@ -1,5 +1,5 @@
 {
- "about": "The standard lab catalogue: panels, the tests in each with a stable key, and the names reports print for them. A result gets its test from its key, or else from the name its report printed, matched without regard to case; it then carries the standard key, test and panel (results.std_key, std_test, std_panel). 'show' marks a panel the app also draws as a table of its own: markers by date, or tests in words. 'values' gives one wording for results in words. This file holds no one's data; add names as new reports bring them. It is also the only list the extractor (pipeline/labs/extract.py) reads values by: a test's 'printed' names are the wordings it looks for at the start of a report's lines, the longest first, so a new lab's wording is added here and nowhere else. The extractor reads the tests of panels without 'show', plus a test marked 'read': true, and never one marked 'read': false (read by hand or by another script). 'es' is the short Spanish label shown for a test, when it isn't the English name. 'printed_under' limits a panel's printed names to results a report printed under one of those headings, for names that mean another test elsewhere (Glucosa in a urine exam is urine glucose).",
+ "about": "The standard lab catalogue: panels, the tests in each with a stable key, and the names reports print for them. A result gets its test from its key, or else from the name its report printed, matched without regard to case; it then carries the standard key, test and panel (results.std_key, std_test, std_panel). 'show' marks a panel the app also draws as a table of its own: markers by date, or tests in words. 'values' gives one wording for results in words. This file holds no one's data; add names as new reports bring them. It is also the only list the extractor (pipeline/labs/extract.py) reads values by: a test's 'printed' names are the wordings it looks for at the start of a report's lines, the longest first, so a new lab's wording is added here and nowhere else. The extractor reads the tests of panels without 'show', plus a test marked 'read': true, and never one marked 'read': false (read by hand or by another script); the wordings of the tests it doesn't read still claim their lines, so 'Glucosa en orina' is never read as blood glucose. 'es' is the short Spanish label shown for a test, when it isn't the English name. 'printed_under' limits a panel's printed names to results a report printed under one of those headings, for names that mean another test elsewhere (Glucosa in a urine exam is urine glucose).",
  "values": {
   "no reactivo": "Non-reactive",
   "non-reactive": "Non-reactive",
@@ -977,7 +977,8 @@
      "key": "urine_glucose",
      "name": "Glucose, urine",
      "printed": [
-      "GLUCOSA"
+      "GLUCOSA",
+      "Glucosa en orina"
      ]
     },
     {
