@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Archive the original files into verified zip files, one per collection.
 
-  python3 -I archive.py            build every collection, then verify it (a collection keeps its existing archive if any of its archived originals are gone)
+  python3 -I archive.py            build every collection, then verify it (when some archived originals are gone, the archive keeps them and only new files are added)
   python3 -I archive.py NAME ...   build only the named collections; the others stay untouched
   python3 -I archive.py verify     re-verify existing archives against the manifest
 
@@ -9,7 +9,7 @@ Writes <originals>/archive/<collection>.zip and archive/manifest.json, in the fo
 Each file's SHA-256 is recorded before zipping, and after zipping every member is read
 back and compared. Nothing is deleted: removing an original stays a separate, manual step.
 """
-import os, sys, json, zipfile, hashlib, datetime as dt
+import os, sys, json, shutil, zipfile, hashlib, datetime as dt
 
 ME = os.path.abspath(os.environ.get('VAULT_HOME') or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # the person's folder
 SRC = json.load(open(os.path.join(os.environ.get('VAULT_RECORD') or os.path.join(ME, 'record'), 'sources.json'), encoding='utf-8'))
@@ -42,6 +42,12 @@ def sha(path):
         for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
     return h.hexdigest()
 
+def put(z, rel):
+    """Write one original into an open zip, and return its manifest entry (hash taken from the file on disk)."""
+    full = os.path.join(HOME, rel); st = os.stat(full)
+    z.write(full, rel, compress_type=zipfile.ZIP_STORED if rel.lower().endswith(STORE) else zipfile.ZIP_DEFLATED, compresslevel=6)
+    return {'path': rel, 'bytes': st.st_size, 'sha256': sha(full), 'modified': dt.datetime.fromtimestamp(st.st_mtime).isoformat(timespec='seconds')}
+
 def build(only=()):
     os.makedirs(OUT, exist_ok=True)
     mp = os.path.join(OUT, 'manifest.json'); prev = json.load(open(mp)) if os.path.exists(mp) else {}; old = prev.get('collections', {})
@@ -53,14 +59,20 @@ def build(only=()):
             continue
         rels = files_for(c); entries = []
         gone = [e['path'] for e in old.get(name, {}).get('entries', []) if not os.path.exists(os.path.join(HOME, e['path']))]
-        if gone:   # some originals were moved away after archiving: the existing archive is their only copy, so it stays as it is
-            man['collections'][name] = old[name]; print(f"{name}: {len(gone)} archived originals are no longer here, keeping the existing archive", flush=True); continue
         zp = os.path.join(OUT, name + '.zip')
+        if gone:   # some originals were moved away after archiving: the archive is their only copy, so it keeps every member as it is, and only
+            # files it doesn't hold yet are added, to a copy that replaces it once written (an archived file changed since is left as archived)
+            have = {e['path'] for e in old[name]['entries']}; new = [rel for rel in rels if rel not in have]
+            if not new:
+                man['collections'][name] = old[name]; print(f"{name}: {len(gone)} archived originals are no longer here, and nothing is new", flush=True); continue
+            shutil.copy2(zp, zp + '.part'); entries = list(old[name]['entries'])
+            with zipfile.ZipFile(zp + '.part', 'a', allowZip64=True) as z:
+                entries += [put(z, rel) for rel in new]
+            os.replace(zp + '.part', zp)
+            man['collections'][name] = {**old[name], 'updated': now, 'files': len(entries), 'bytes': sum(e['bytes'] for e in entries), 'archive_bytes': os.path.getsize(zp), 'entries': entries}
+            print(f"{name}: {len(gone)} archived originals are no longer here; kept them, added {len(new)} new files", flush=True); continue
         with zipfile.ZipFile(zp + '.part', 'w', allowZip64=True) as z:
-            for rel in rels:
-                full = os.path.join(HOME, rel); st = os.stat(full)
-                entries.append({'path': rel, 'bytes': st.st_size, 'sha256': sha(full), 'modified': dt.datetime.fromtimestamp(st.st_mtime).isoformat(timespec='seconds')})
-                z.write(full, rel, compress_type=zipfile.ZIP_STORED if rel.lower().endswith(STORE) else zipfile.ZIP_DEFLATED, compresslevel=6)
+            entries = [put(z, rel) for rel in rels]
         os.replace(zp + '.part', zp)
         man['collections'][name] = {'what': c['what'], 'created': now, 'archive': name + '.zip', 'files': len(entries), 'bytes': sum(e['bytes'] for e in entries), 'archive_bytes': os.path.getsize(zp), 'entries': entries}
         print(f"{name}: {len(entries)} files, {sum(e['bytes'] for e in entries)/1e6:.0f} MB -> {os.path.getsize(zp)/1e6:.0f} MB", flush=True)

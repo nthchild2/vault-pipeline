@@ -410,5 +410,37 @@ class AddLabReport(unittest.TestCase):
             db.close()
 
 
+class Archive(unittest.TestCase):
+    """loaders/archive.py on a collection whose archived originals were moved away: the archive is their only copy, so it keeps them, and
+    the files that are new since are added to it; a second run adds nothing; everything verifies."""
+    def test_new_files_join_an_archive_whose_originals_moved_away(self):
+        with tempfile.TemporaryDirectory(prefix='archive-') as t:
+            home, rec = os.path.join(t, 'originals'), os.path.join(t, 'record')
+            os.makedirs(home); os.makedirs(rec)
+            with open(os.path.join(rec, 'sources.json'), 'w') as f:
+                json.dump(dict(originals=home, archive_collections=dict(documents=dict(what='Loose documents', loose_files=['.pdf']))), f)
+            def put(name, text):
+                with open(os.path.join(home, name), 'w') as f: f.write(text)
+            def zipped():
+                with open(zp, 'rb') as f: return f.read()
+            put('a.pdf', 'first report'); put('b.pdf', 'second report')
+            run = lambda *a: subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(HERE), 'loaders', 'archive.py'), *a], capture_output=True,
+                                            text=True, env=dict(os.environ, VAULT_HOME=t, VAULT_RECORD=rec))
+            zp = os.path.join(home, 'archive', 'documents.zip')
+            self.assertIn('ALL VERIFIED', run().stdout)
+            os.remove(os.path.join(home, 'a.pdf'))   # moved away after archiving: the archive is its only copy now
+            put('c.pdf', 'a new report')
+            r = run('documents')
+            self.assertIn('ALL VERIFIED', r.stdout, r.stdout + r.stderr)
+            with zipfile.ZipFile(zp) as z:
+                self.assertEqual(sorted(z.namelist()), ['a.pdf', 'b.pdf', 'c.pdf'])
+                self.assertEqual(z.read('a.pdf'), b'first report')
+            with open(os.path.join(home, 'archive', 'manifest.json')) as f:
+                self.assertEqual(sorted(e['path'] for e in json.load(f)['collections']['documents']['entries']), ['a.pdf', 'b.pdf', 'c.pdf'])
+            before = zipped()
+            self.assertIn('ALL VERIFIED', run('documents').stdout)
+            self.assertEqual(zipped(), before)   # nothing new: the archive is left as it is
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
