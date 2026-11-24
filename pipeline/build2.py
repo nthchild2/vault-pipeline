@@ -177,6 +177,7 @@ def apply(e):
     hit=[x for x in items if matches(x,e['match'])]
     assert hit,('no match',e['section'],e['match'])
     x=hit[0]
+    if e.get('remove'): items.remove(x); return
     for k,v in fill(e.get('set',{})).items():
         if isinstance(x,list): x[int(k)]=v
         else: x[k]=v

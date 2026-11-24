@@ -158,8 +158,29 @@ class Vaults(unittest.TestCase):
         self.assertEqual(changed, [])
 
     # ---- a person with nothing
+    def test_lab_tests_follow_the_catalogue(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'catalogue', 'labs.json'), encoding='utf-8') as fh:
+            n = sum(len(p['tests']) for p in json.load(fh)['panels'])
+        self.assertEqual(self.one('SELECT count(*) FROM lab_tests'), n)
+        ins = lambda k: self.one(f"SELECT inputs FROM lab_tests WHERE key='{k}'")
+        self.assertEqual(json.loads(ins('homa')), ['insulin', 'glucose'])
+        self.assertEqual(json.loads(ins('iron_sat')), ['fe', 'tibc'])
+        self.assertIsNone(ins('ldl'))
+        self.assertEqual(self.one("SELECT read FROM lab_tests WHERE key='band'"), 0)
+        self.assertEqual(self.one("SELECT read FROM lab_tests WHERE key='hdl'"), 1)
+
+    def test_followups_carry_about_and_as_of(self):
+        about, as_of = self.db.execute("SELECT about, as_of FROM followups WHERE title='Repeat TSH and free T4'").fetchone()
+        self.assertEqual(json.loads(about), ['lab:tsh', 'lab:ft4'])
+        self.assertEqual(as_of, '2026-10-20')
+        self.assertEqual(self.db.execute("SELECT about, as_of FROM followups WHERE title='Thyroid nodule, 4 mm'").fetchone(), (None, None))
+
+    def test_a_record_edit_removes_a_note(self):
+        self.assertEqual(self.one('SELECT count(*) FROM followups'), 2)
+        self.assertEqual(self.one("SELECT count(*) FROM followups WHERE title='An old lab note'"), 0)
+
     def test_an_empty_vault_builds_with_nothing_in_it(self):
-        full = [t for t in tables(self.empty) if t not in ('_about', 'lab_panels', 'time_basis', 'sources') and not t.startswith('search_')   # the search index's own tables
+        full = [t for t in tables(self.empty) if t not in ('_about', 'lab_panels', 'lab_tests', 'time_basis', 'sources') and not t.startswith('search_')   # the search index's own tables
                 and self.one(f'SELECT count(*) FROM "{t}"', self.empty)]
         self.assertEqual(full, [])
         self.assertEqual(self.one('SELECT count(*) FROM modules', self.empty), 0)
