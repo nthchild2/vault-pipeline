@@ -609,8 +609,54 @@ class Compare(unittest.TestCase):
         cls.day, cls.kg = db.execute("SELECT substr(start,1,10), value FROM records WHERE type IN ('BodyMass', 'HKQuantityTypeIdentifierBodyMass') AND start < '2026-10-20' ORDER BY start DESC LIMIT 1").fetchone()
         db.close()
     @classmethod
-    def tearDownClass(cls): cls.t.cleanup()
+    def tearDownClass(cls): cls.on.close(); cls.t.cleanup()
     def cmp(self, kind, d='2026-10-02', **f): return self.c.compare(dict(kind=kind, fields=f), d, self.on)
+    def small(self, sql):
+        path = os.path.join(self.t.name, f'small-{abs(hash(sql))}.sqlite')
+        db = sqlite3.connect(path)
+        db.executescript('''CREATE TABLE treatments (name, grp, kind, start, end, dose, how_often);
+          CREATE TABLE conditions (name, since, status, reported, state, basis, match, metrics);
+          CREATE TABLE surgeries (name, date);
+          CREATE TABLE vital_signs (time, systolic, diastolic, pulse, resp_rate, temp_c, weight_kg, height_cm);
+          CREATE TABLE records (id INTEGER PRIMARY KEY, type, unit, value, start);
+          CREATE TABLE orders (test, date, state);''' + sql)
+        db.commit(); db.close()
+        on = self.c.OnFile(path); self.addCleanup(on.close)
+        return lambda kind, d='2026-10-02', **f: self.c.compare(dict(kind=kind, fields=f), d, on)
+    def test_medication_rules(self):
+        cm = self.small("""INSERT INTO treatments VALUES ('Levothyroxine 25 µg','Thyroid','span','2026-06-10',NULL,'25 µg',NULL),
+          ('Ferrous sulfate 325 mg','S','span','2026-05-21','2026-07-16','325 mg',NULL),
+          ('Vitamin D3 2,000 IU','S','span','2026-03-01','2026-04-01',NULL,NULL),
+          ('Vitamin D3 2,000 IU','S','span','2026-12-01',NULL,NULL,NULL),
+          ('Metformin 500 mg','S','span','2026-01-01','2026-02-01','500 mg',NULL),
+          ('Metformin 500 mg','S','span','2026-12-01',NULL,'500 mg',NULL);""")
+        self.assertEqual(cm('medication', name='Levotiroxina', dose='25 µg', start='2026-10-02')['compare'], 'matches')
+        r = cm('medication', name='Levotiroxina', dose='50 µg', start='2026-10-02')
+        self.assertEqual(r['compare'], 'changes'); self.assertIn('2026-10-01', r['says'])
+        r = cm('medication', name='Levotiroxina', dose='25 µg', stop='2026-11-01', start='2026-10-02')
+        self.assertEqual(r['compare'], 'changes'); self.assertIn('2026-11-01', r['says'])
+        self.assertEqual(cm('medication', name='Levotiroxina', dose='25 µg', start='2026-10-02T09:30')['compare'], 'matches')
+        self.assertEqual(cm('medication', name='Sulfato ferroso', dose='325 mg', start='2026-07-16T10:00')['compare'], 'matches')
+        self.assertEqual(cm('medication', name='Sulfato ferroso', dose='325 mg', start='2026-09-01')['compare'], 'changes')
+        self.assertEqual(cm('medication', name='Metformina', dose='500 mg', start='2026-06-01')['compare'], 'disagrees')
+        self.assertEqual(cm('medication', name='Metformina', dose='500 mg', start='2026-12-01')['compare'], 'matches')
+    def test_rules_in_a_small_vault(self):
+        cm = self.small("""INSERT INTO conditions VALUES ('Asma','2020','x',1,'active','reported',NULL,NULL), ('Gastritis','2020','x',0,'active','documented',NULL,NULL);
+          INSERT INTO surgeries VALUES ('Appendectomy', NULL);
+          INSERT INTO vital_signs VALUES ('2026-10-01 08:00', 120, 80, NULL, NULL, NULL, 70.0, NULL);
+          INSERT INTO records (type, unit, value, start) VALUES ('BodyMass','lb',154.3235,'2026-10-02 07:00:00'), ('BodyMass','stone',9,'2026-10-02 08:00:00');
+          INSERT INTO orders VALUES ('TSH y T4 libre','2026-09-20','open'), ('Holter','2026-09-20','done');""")
+        self.assertEqual(cm('condition', name='Asma', status='active')['compare'], 'upgrades')
+        self.assertEqual(cm('condition', name='Gastritis', status='past')['compare'], 'changes')
+        self.assertEqual(cm('procedure', name='Apendicectomía', date='2009-03-12')['compare'], 'upgrades')
+        self.assertEqual(cm('order', test='TSH')['compare'], 'matches')
+        self.assertEqual(cm('order', test='Holter')['compare'], 'new')
+        v = lambda **f: cm('vital', d='2026-10-01', time='2026-10-01', **f)['compare']
+        self.assertEqual(v(weight_kg=70.5), 'matches'); self.assertEqual(v(weight_kg=69.5), 'matches'); self.assertEqual(v(weight_kg=70.6), 'disagrees')
+        self.assertEqual(v(systolic=122, diastolic=78), 'matches'); self.assertEqual(v(systolic=123, diastolic=80), 'disagrees')
+        self.assertEqual(v(systolic=120, diastolic=83), 'disagrees')
+        self.assertEqual(cm('vital', time='2026-10-02', weight_kg=70.2)['compare'], 'matches')   # 154.3 lb is 70 kg; the stone row is skipped
+        self.assertEqual(cm('vital', time='2026-10-02', weight_kg=75)['compare'], 'disagrees')
     def test_medications(self):
         self.assertEqual(self.cmp('medication', name='Levotiroxina', dose='25 µg', start='2026-10-02')['compare'], 'upgrades')
         r = self.cmp('medication', name='Sulfato ferroso', dose='325 mg', start='2026-10-02')

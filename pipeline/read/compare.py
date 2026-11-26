@@ -19,6 +19,10 @@ class OnFile:
         self.db = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
         self.db.row_factory = sqlite3.Row
 
+    def close(self): self.db.close()
+    def __enter__(self): return self
+    def __exit__(self, *a): self.close()
+
     def _cols(self, table):
         return [r[1] for r in self.db.execute(f'PRAGMA table_info("{table}")')]
 
@@ -50,12 +54,23 @@ class OnFile:
                 if r[k] is not None: out[k] = r[k]     # the last reading of the day wins
         for k, t in (('weight_kg', WEIGHT), ('systolic', SYS), ('diastolic', DIA)):
             if out[k] is None:
-                r = self._rows("SELECT value FROM records WHERE type IN (?, ?) AND substr(start,1,10)=? AND value IS NOT NULL ORDER BY start DESC, id DESC LIMIT 1", (HK + t, t, day))
-                if r: out[k] = r[0]['value']
+                for r in self._rows("SELECT value, unit FROM records WHERE type IN (?, ?) AND substr(start,1,10)=? AND value IS NOT NULL ORDER BY start DESC, id DESC", (HK + t, t, day)):
+                    v = _in_unit(k, r['value'], r['unit'])
+                    if v is not None: out[k] = v; break
         return out
 
     def open_orders(self):
         return self._rows("SELECT * FROM orders WHERE state='open'")
+
+
+def _in_unit(key, value, unit):
+    """A record's value in the unit the vault compares in, or None for a unit we don't know."""
+    u = (unit or '').strip().lower()
+    if key == 'weight_kg':
+        if u in ('kg', ''): return value
+        if u in ('lb', 'lbs', '[lb_av]'): return value * 0.45359237
+        return None
+    return value if u in ('mmhg', '') else None
 
 
 def _dose(s):
@@ -79,6 +94,8 @@ def _medication(f, D, on):
     what = ' '.join(x for x in (new_dose, f.get('how_often')) if x)
     if not courses: return 'new', None, f'{nm}: not on file; starts {D}' + (f' ({what})' if what else '')
     snap = lambda c: _snap(c, ('name', 'start', 'end', 'dose'))
+    D = D[:10]
+    courses = [{**c, 'start': (c['start'] or '')[:10] or None, 'end': (c['end'] or '')[:10] or None} for c in courses]
     active = [c for c in courses if (c['start'] or '') <= D and (not c['end'] or c['end'] >= D)]
     after = [c for c in courses if (c['start'] or '') > D]
     if active:
