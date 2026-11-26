@@ -9,12 +9,12 @@ import Foundation
 import FoundationModels
 
 @Generable struct Proposal {
-    @Guide(description: "medication, condition, procedure, vital, order, finding, recommendation or note") var kind: String
+    @Guide(description: "medication, condition, procedure, vital, order, finding, recommendation or note",
+           .anyOf(["medication", "condition", "procedure", "vital", "order", "finding", "recommendation", "note"])) var kind: String
     var name: String?; var dose: String?; var howOften: String?; var start: String?; var stop: String?
     var status: String?; var since: String?; var date: String?; var by: String?; var place: String?; var test: String?
     var systolic: Int?; var diastolic: Int?; var pulse: Int?; var tempC: Double?; var weightKg: Double?; var heightCm: Double?
-    var text: String?
-    @Guide(description: "the exact words in the text this comes from, copied character for character") var quote: String
+    @Guide(description: "a short run of the text's own words this comes from, copied exactly as written") var quote: String
 }
 
 @Generable struct Reading {
@@ -28,8 +28,18 @@ You read a part of a person's own medical document, written in Spanish or Englis
 Take only what the text states: never add, guess or complete anything. Write every date as YYYY-MM-DD.
 Make one proposal for each medicine (medication), condition or diagnosis (condition), procedure or surgery (procedure), \
 vital-sign reading such as blood pressure, pulse, temperature, weight or height (vital), and test or study ordered (order).
-Everything else the text states goes in as a finding, a recommendation or a note, with its text.
-Every proposal has a quote: the exact words of the text it comes from, copied character for character, accents and abbreviations included.
+A condition is a disease or diagnosis the text says the person has: in a diagnosis, an impression or the person's history. \
+What a study saw in an organ or a part of the body, normal or not, is a finding, never a condition.
+A procedure is a surgery or procedure done to the person; an imaging study is not one. A plan, advice, something to keep doing, \
+or results still pending is a recommendation or a note, never a procedure.
+A medication, condition or procedure has its name in name, and an order its test in test. \
+A vital has its numbers in its own fields: blood pressure (TA) in systolic and diastolic, heart rate (FC) in pulse, \
+weight (Peso, Kg) in weightKg, height (Talla) in heightCm, temperature in tempC. Make a vital for each such reading, \
+also for one written inside another line, and fill only the fields the text gives a number for. \
+FR is the breathing rate, never the pulse: it and an oxygen saturation (SpO2, SatO2) are findings.
+Everything else the text states goes in as a finding, a recommendation or a note: its quote says what it is.
+Every proposal has a quote: a short run of the text's own words that shows it, copied exactly as written, with its accents, \
+abbreviations, typos and spacing; never corrected, never put in quotation marks, and never words joined from different places.
 Keep the names, doses and words in the language of the text.
 The document's kind is exactly one of: clinical note, prescription, imaging report, procedure report, lab report, other \
 (a consultation is a clinical note). Its author is the person who signs it. Its issuer is the institution's own name, \
@@ -43,13 +53,34 @@ func out(_ value: Any) {
 
 func orNull(_ v: Any?) -> Any { v ?? NSNull() }
 
+// The values a vital sign can have. The model gives 0 for a number the text didn't give, and now and then puts a number in the wrong
+// field (a breathing rate of 22 as the pulse, or as the temperature): a value outside its range is left out, as one not given.
+let ranges: [String: ClosedRange<Double>] = ["systolic": 50...300, "diastolic": 20...200, "pulse": 25...250, "tempC": 30...45,
+                                             "weightKg": 1...400, "heightCm": 30...250]
+
+/// The quote without the quotation marks or the ellipsis the model sometimes puts around it ("‘…words.’"): they are not the text's.
+func bare(_ quote: String) -> String {
+    let marks = CharacterSet(charactersIn: "\"'‘’“”«»…").union(.whitespacesAndNewlines)
+    var q = quote.trimmingCharacters(in: marks)
+    while q.hasPrefix("...") || q.hasSuffix("...") {
+        if q.hasPrefix("...") { q.removeFirst(3) }
+        if q.hasSuffix("...") { q.removeLast(3) }
+        q = q.trimmingCharacters(in: marks)
+    }
+    return q
+}
+
 func proposal(_ p: Proposal) -> [String: Any] {
-    var d: [String: Any] = ["kind": p.kind, "quote": p.quote]
+    var d: [String: Any] = ["kind": p.kind, "quote": bare(p.quote)]
     let fields: [(String, Any?)] = [("name", p.name), ("dose", p.dose), ("howOften", p.howOften), ("start", p.start), ("stop", p.stop),
         ("status", p.status), ("since", p.since), ("date", p.date), ("by", p.by), ("place", p.place), ("test", p.test),
         ("systolic", p.systolic), ("diastolic", p.diastolic), ("pulse", p.pulse), ("tempC", p.tempC), ("weightKg", p.weightKg),
-        ("heightCm", p.heightCm), ("text", p.text)]
-    for (k, v) in fields { if let v { d[k] = v } }
+        ("heightCm", p.heightCm)]
+    for (k, v) in fields {
+        guard let v else { continue }
+        if let r = ranges[k], let n = v as? NSNumber, !r.contains(n.doubleValue) { continue }
+        d[k] = v
+    }
     return d
 }
 
