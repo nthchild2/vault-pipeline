@@ -687,11 +687,120 @@ class ReadDocument(unittest.TestCase):
         vault = make.make(os.path.join(t, 'made-up'))
         return vault, os.path.dirname(vault), os.path.join(t, 'made-up', 'code')
 
-    def rebuild(self, person, code):
-        """the stages the record feeds, run for the person as an add runs them"""
-        r = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'build_db.py'), 'record', 'docfacts', 'kept', 'sources', 'fts'],
+    def rebuild(self, person, code, *stages):
+        """the stages the record feeds, run for the person as an add runs them (or the stages given)"""
+        r = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'build_db.py'), *(stages or ('record', 'docfacts', 'kept', 'sources', 'fts'))],
                            cwd=person, capture_output=True, text=True, env=dict(os.environ, VAULT_HOME=person))
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    @staticmethod
+    def proposal(n, kind, cmp, fields, on=None):
+        return dict(n=n, kind=kind, fields=fields, quote='q', found=True, compare=cmp, on_file=on, says=f'{kind} {n}')
+
+    @staticmethod
+    def confirm(person, *entries, cleared=()):
+        """record/confirmed.json with these entries, in the order they were added"""
+        with open(os.path.join(person, 'record', 'confirmed.json'), 'w', encoding='utf-8') as f:
+            json.dump(dict(schema=1, documents=list(entries), cleared_orders=list(cleared)), f, ensure_ascii=False)
+
+    def test_each_rule_of_a_confirmed_entry(self):
+        L = {'name': 'Levothyroxine 25 µg', 'start': '2026-06-10', 'end': None, 'dose': None}
+        F = {'name': 'Ferrous sulfate 325 mg', 'start': '2026-05-21', 'end': '2026-07-16', 'dose': None}
+        D3 = {'name': 'Vitamin D3 2,000 IU', 'start': '2026-05-21', 'end': None, 'dose': None}
+        P = self.proposal
+        note = 'Consulta medicina interna 2026-05-20.pdf'   # a document already in her vault
+        a = dict(file=note, added='2026-11-20', text_source='ocr', dropped=0,
+                 doc=dict(kind='clinical note', date='2026-05-20', issuer=None, author=None, title='Consulta de medicina interna'),
+                 kept=[dict(n=6, kind='recommendation', fields=dict(text='Control con TSH en 4 meses'), quote='Control con TSH en 4 meses')], proposals=[
+                     P(0, 'order', 'new', dict(test='Ecografía tiroidea', date='2026-05-20')),   # her thyroid ultrasound of 3 June registers it
+                     P(1, 'order', 'new', dict(test='TSH', date='2026-05-20')),                  # the October lab registers it
+                     P(2, 'medication', 'disagrees', dict(name='Vitamina D3', dose='1,000 UI', start='2026-03-01'), D3),   # before the course on file
+                     P(3, 'medication', 'disagrees', dict(name='Levotiroxina', dose='25 µg', start='2026-01-01'), L),
+                     P(4, 'condition', 'new', dict(name='Asma', status='active')),
+                     P(5, 'medication', 'matches', dict(name='Sulfato ferroso', dose='325 mg', start='2026-05-21'), F)],
+                 choices=[dict(n=0, take=True), dict(n=1, take=True), dict(n=2, take=True, settle='document'), dict(n=3, take=True, settle='on_file'),
+                          dict(n=4, take=False), dict(n=5, take=True)])
+        b = dict(file='Nota 2026-11-10.pdf', added='2026-11-25', text_source='pdf', dropped=0, kept=[],
+                 doc=dict(kind='other', date='2026-11-10', issuer=None, author=None, title=None), proposals=[
+                     P(0, 'medication', 'new', dict(name='Bisoprolol', dose='2.5 mg', how_often='cada 24 h', start='2026-11-10')),
+                     P(1, 'condition', 'upgrades', dict(name='HTA', status='active'), {'name': 'Hypertension', 'state': 'active', 'basis': 'reported', 'since': '2025'}),
+                     P(2, 'condition', 'changes', dict(name='Deficiencia de hierro', status='active'), {'name': 'Iron deficiency', 'state': 'resolved', 'basis': 'documented', 'since': '2026-05'}),
+                     P(3, 'procedure', 'new', dict(name='Colecistectomía', date='2015-04-01', by='Dr. Ruiz')),
+                     P(4, 'vital', 'disagrees', dict(time='2026-11-10', weight_kg=61.5)),
+                     P(5, 'vital', 'disagrees', dict(time='2026-11-09', weight_kg=70.0)),
+                     P(6, 'order', 'new', dict(test='T4 libre', date='2026-10-20'))],   # only a result of the same day: stays open
+                 choices=[*(dict(n=i, take=True) for i in range(4)), dict(n=4, take=True, settle='document'), dict(n=5, take=True, settle='on_file'), dict(n=6, take=True)])
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            pf = os.path.join(person, 'profile.json')   # a condition she reported, for the document to upgrade
+            with open(pf, encoding='utf-8') as f: p = json.load(f)
+            p['conditions'].append(dict(name='Hypertension', since='2025', status='Reported by her', state='active', basis='reported'))
+            with open(pf, 'w', encoding='utf-8') as f: json.dump(p, f, ensure_ascii=False)
+            self.confirm(person, a, b)
+            self.rebuild(person, code)
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            q = lambda s, *x: db.execute(s, x).fetchall()
+            # a course dated before the one on file, settled as the document says, ends the day before it: never two open courses
+            self.assertEqual(q("SELECT name, start, end, dose FROM treatments WHERE name LIKE 'Vitamin D3%' ORDER BY start"),
+                             [('Vitamin D3 1,000 UI', '2026-03-01', '2026-05-20', '1,000 UI'), ('Vitamin D3 2,000 IU', '2026-05-21', None, None)])
+            self.assertEqual(q("SELECT start, end FROM treatments WHERE name LIKE 'Levothyroxine%'"), [('2026-06-10', None)])   # settled as on file
+            self.assertEqual(q("SELECT start, end FROM treatments WHERE name LIKE 'Ferrous%'"), [('2026-05-21', '2026-07-16')])   # matches
+            self.assertEqual(q("SELECT name, grp, kind, start, end, dose, how_often, basis, source_file FROM treatments WHERE name LIKE 'Bisoprolol%'"),
+                             [('Bisoprolol 2.5 mg', 'Cardiometabolic', 'span', '2026-11-10', None, '2.5 mg', 'cada 24 h', 'doc', 'Nota 2026-11-10.pdf')])
+            self.assertEqual(q("SELECT basis, reported, source_file FROM conditions WHERE name='Hypertension'"), [('documented', 0, 'Nota 2026-11-10.pdf')])
+            self.assertEqual(q("SELECT state, status FROM conditions WHERE name='Iron deficiency'"), [('active', 'Came back 2026-11-10')])
+            self.assertEqual(q("SELECT count(*) FROM conditions WHERE name='Asma'"), [(0,)])   # left out
+            self.assertEqual(q("SELECT date, by, basis, source, source_file FROM surgeries WHERE name='Colecistectomía'"),
+                             [('2015-04-01', 'Dr. Ruiz', 'documented', 'Nota 2026-11-10.pdf', 'Nota 2026-11-10.pdf')])
+            self.assertEqual(q("SELECT test, state, registered_by, registered_on, source_file FROM orders ORDER BY test"),
+                             [('Ecografía tiroidea', 'registered', 'study', '2026-06-03', note), ('T4 libre', 'open', None, None, 'Nota 2026-11-10.pdf'),
+                              ('TSH', 'registered', 'lab', '2026-10-20', note)])
+            self.assertEqual(q("SELECT time, weight_kg FROM vital_signs WHERE source='document'"), [('2026-11-10', 61.5)])
+            self.assertEqual(q("SELECT * FROM confirmed_conflicts"), [])
+            # each document: an event saying what it added, its kind, date and title, and every line read, taken or not
+            self.assertEqual(q("SELECT date, category, title, text, reported FROM events WHERE source_file IN (?, ?) AND text LIKE 'Added to the record:%' ORDER BY date",
+                               note, 'Nota 2026-11-10.pdf'),
+                             [('2026-05-20', 'visit', 'Consulta de medicina interna', 'Added to the record: order 0; order 1; medication 2', 0),
+                              ('2026-11-10', 'document', 'Nota 2026-11-10.pdf', 'Added to the record: medication 0; condition 1; condition 2; procedure 3; vital 4; order 6', 0)])
+            self.assertEqual(q("SELECT kind, date, title FROM documents WHERE file=?", note), [('Clinical note', '2026-05-20', 'Consulta de medicina interna')])
+            self.assertEqual(q("SELECT file, kind, recognised, extract, facts FROM doc_meta WHERE extract='confirmed.json' ORDER BY file"),
+                             [(note, 'clinical note', 1, 'confirmed.json', 7), ('Nota 2026-11-10.pdf', 'other', 0, 'confirmed.json', 7)])
+            self.assertEqual(q("SELECT doc_kind, type, verified FROM doc_facts WHERE file=? ORDER BY type", note),
+                             [('clinical note', t, 1) for t in ('diagnosis', 'medication', 'medication', 'medication', 'order', 'order', 'recommendation')])
+            db.close()
+            # built again, and with the record stage alone (as clearing an order does): the vault is the same, the document's reading still in it
+            before = fingerprint(vault)
+            changed = lambda after: sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k) and k != '_about')   # _about has the build time
+            self.rebuild(person, code)
+            self.assertEqual(changed(fingerprint(vault)), [])
+            self.rebuild(person, code, 'record', 'sources', 'fts')
+            self.assertEqual(changed(fingerprint(vault)), [])
+
+    def test_documents_apply_in_the_order_they_were_added(self):
+        """Each document was compared with the vault as the documents added before it left it, so a document dated before another but
+        added after it is applied after it, and its snapshot is what it finds."""
+        P = self.proposal
+        L = {'name': 'Levothyroxine 25 µg', 'start': '2026-06-10', 'end': None, 'dose': None}
+        later = dict(file='Receta 2026-12-01.pdf', added='2026-11-20', text_source='pdf', dropped=0, kept=[],
+                     doc=dict(kind='prescription', date='2026-12-01', issuer=None, author=None, title='Receta médica'), proposals=[
+                         P(0, 'medication', 'changes', dict(name='Levotiroxina', dose='50 µg', start='2026-12-01'), L),
+                         P(1, 'procedure', 'upgrades', dict(name='Apendicectomía', date='2009-03-12'), {'name': 'Appendectomy', 'date': '2009'})],
+                     choices=[dict(n=0, take=True), dict(n=1, take=True)])
+        earlier = dict(file='Receta 2026-10-02.pdf', added='2026-11-25', text_source='pdf', dropped=0, kept=[],
+                       doc=dict(kind='prescription', date='2026-10-02', issuer=None, author=None, title='Receta médica'), proposals=[
+                           P(0, 'medication', 'changes', dict(name='Levotiroxina', dose='25 µg', start='2026-10-02', stop='2026-11-15'), {**L, 'end': '2026-11-30'}),
+                           P(1, 'procedure', 'disagrees', dict(name='Apendicectomía', date='2009-03-13'), {'name': 'Appendectomy', 'date': '2009-03-12'})],
+                       choices=[dict(n=0, take=True), dict(n=1, take=True, settle='document')])
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            self.confirm(person, later, earlier)
+            self.rebuild(person, code)
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            self.assertEqual(db.execute("SELECT * FROM confirmed_conflicts").fetchall(), [])
+            self.assertEqual(db.execute("SELECT name, start, end FROM treatments WHERE name LIKE 'Levothyroxine%' ORDER BY start").fetchall(),
+                             [('Levothyroxine 25 µg', '2026-06-10', '2026-11-15'), ('Levothyroxine 50 µg', '2026-12-01', None)])
+            self.assertEqual(db.execute("SELECT date FROM surgeries WHERE name='Appendectomy'").fetchall(), [('2009-03-13',)])
+            db.close()
 
     def test_confirmed_entries_shape_the_record(self):
         with tempfile.TemporaryDirectory(prefix='read-doc-') as t:

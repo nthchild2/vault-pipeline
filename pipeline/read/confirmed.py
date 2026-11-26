@@ -1,7 +1,8 @@
 """record/confirmed.json: what a person confirmed from each document they added, and how a build puts it on top of the hand-made record.
 
 The hand-made record files are never edited. Every build starts from them and applies these entries again, document by document in the
-order of the document's date, then the day it was added. Each change taken is checked against the row as it is now:
+order they were added (the file's order): each document was compared with the vault as the documents added before it had left it, so this
+order replays what the person saw. Each change taken is checked against the row as it is now:
 - the row already says what the document says: nothing is done;
 - the row is as it was when the document was reviewed (the proposal's on_file snapshot): the change is applied;
 - anything else, a hand edit since or a row that is gone: the row is left as it is and the pair is listed in confirmed_conflicts.
@@ -62,7 +63,7 @@ def taken(entry):
 
 
 def _in_order(data):
-    return sorted(data.get('documents') or [], key=lambda e: ((e.get('doc') or {}).get('date') or '', e.get('added') or ''))
+    return list(data.get('documents') or [])   # as they were added
 
 
 def _changes_something(p):
@@ -109,8 +110,8 @@ def _medication(D, p):
         con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (full, names.grp(key), 'span', start, end, 0, 0, 0, 'doc', None, x.get('dose'), x.get('how_often'), D.file))
 
-    def until_next(skip=None):   # a new course runs until the next course of the same medicine on file, if there is one
-        later = [c[2] for c in courses if c[0] != skip and c[2] and c[2] > start]
+    def until_next():   # a new course runs until the day before the next course of the same medicine on file, if there is one
+        later = [c[2] for c in courses if c[2] and c[2] > start]
         return stop or (_day_before(min(later)) if later else None)
 
     if verdict == 'new':
@@ -145,7 +146,7 @@ def _medication(D, p):
     if row[3] == want and there: return
     if row[3] not in (s_end, want): return D.clash('medication', row[1], _until(row[3]), _until(want))
     if row[3] != want: con.execute('UPDATE treatments SET end=? WHERE rowid=?', (want, row[0]))
-    if not there: course(until_next(row[0]))
+    if not there: course(until_next())
 
 
 # ---------------------------------------------------------------- conditions and procedures
@@ -258,7 +259,7 @@ def apply_docfacts(con, data):
         D = _Doc(con, e)
         took = {p.get('n'): p for p in taken(e)}
         lines = [took.get(p.get('n'), p) for p in e.get('proposals') or []] + list(e.get('kept') or [])
-        kind = KIND.get(D.doc.get('kind'), 'Other')
+        kind = D.doc.get('kind') if D.doc.get('kind') in KIND else 'other'   # the reader's own word, as the hand extracts write it
         con.execute('INSERT OR REPLACE INTO doc_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)', (D.file, kind, D.doc.get('date'), D.doc.get('issuer'), D.doc.get('author'),
                     D.doc.get('title'), None, None, 1 if e.get('text_source') == 'ocr' else 0, FILE, len(lines)))
         for p in lines:
