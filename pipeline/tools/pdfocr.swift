@@ -1,11 +1,13 @@
 // Render every page of each PDF and read its text with Apple's on-device recognition
-// (printed text and handwriting, Spanish first). Prints "=== file" then "--- page N ---" blocks.
+// (printed text and handwriting, Spanish first). Prints "=== file" then "--- page N ---" blocks. A page the recognition fails on is
+// said on stderr ("page N: <the error>") and the exit code is 1: a failure is never a page with no text.
 // Build:  swiftc -O pdfocr.swift -o pdfocr      Run:  ./pdfocr a.pdf b.pdf
 import Foundation
 import PDFKit
 import Vision
 import AppKit
 
+var failed = false
 for path in CommandLine.arguments.dropFirst() {
     print("=== \((path as NSString).lastPathComponent)")
     guard let doc = PDFDocument(url: URL(fileURLWithPath: path)) else { print("could not open"); continue }
@@ -22,8 +24,10 @@ for path in CommandLine.arguments.dropFirst() {
         guard let img = ctx.makeImage() else { continue }
         let req = VNRecognizeTextRequest()
         req.recognitionLanguages = ["es-MX", "es", "en-US"]; req.recognitionLevel = .accurate; req.usesLanguageCorrection = true
-        try? VNImageRequestHandler(cgImage: img).perform([req])
+        do { try VNImageRequestHandler(cgImage: img).perform([req]) }
+        catch { FileHandle.standardError.write("page \(i + 1): \(error)\n".data(using: .utf8)!); failed = true }
         print("--- page \(i + 1) ---")
         for r in req.results ?? [] { if let s = r.topCandidates(1).first?.string { print(s) } }
     }
 }
+exit(failed ? 1 : 0)

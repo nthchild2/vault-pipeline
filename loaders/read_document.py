@@ -7,9 +7,10 @@
 
 The file is a PDF or a photo (JPEG, PNG or HEIC). Its text is the PDF's own or, for a photo or a PDF with almost no text of its own (a
 scan), what Apple's text recognition finds in it (pipeline/tools/pdfocr and ocrbin, built from their .swift files when they are missing or
-older). A PDF in which the lab reader (loaders/add_lab_report.py, given today's date when the report doesn't say when its sample was
-taken) reads 3 or more results, or reads any and whose text has a lab report's heading or column ("valores de referencia", "toma de
-muestra", ...), is a lab report: it is not read here, and is added from there. Any other document is read by the reader
+older); recognition that fails is tried once more, then said with its reason, never as no text. A PDF in which the lab reader
+(loaders/add_lab_report.py, given today's date when the report doesn't say when its sample was taken) reads 3 or more results, or reads
+any and whose text has a lab report's heading or column ("valores de referencia", "toma de muestra", ...), is a lab report: it is not
+read here, and is added from there. Any other document is read by the reader
 (pipeline/read/readers.py: Apple's on-device model, or the file VAULT_READER=fixed:<path> names), in parts of at most 3,000 characters.
 Each thing it proposes carries the words of the document it comes from: one whose words aren't in the text is left out and counted, and
 one read twice is shown once. What its words don't write is not taken: a date (a medication's start falls back to the document's date;
@@ -57,7 +58,7 @@ With --json, stdout is one JSON object and nothing else (for the app): the revie
 "settle" (each proposal's n, kind, fields, quote, compare, on_file and says) when an add is refused for disagreements to settle. The
 folders come from VAULT_HOME and VAULT_RECORD as for every other script.
 """
-import os, re, sys, json, math, shutil, signal, sqlite3, tempfile, subprocess, importlib.util, unicodedata
+import os, re, sys, json, math, time, shutil, signal, sqlite3, tempfile, subprocess, importlib.util, unicodedata
 from datetime import date as Date
 
 CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -130,19 +131,35 @@ class Stopped(SystemExit):
 
 # ---------------------------------------------------------------- the document's text
 def tool(binary, source):
-    """A Swift tool in pipeline/tools, built from its source first when it is missing or older, as readers.py builds the reader."""
+    """A Swift tool in pipeline/tools, built from its source first when it is missing or older, as readers.py builds the reader. It is
+    built under its own name in a folder of its own beside it, then put in place: a run at the same time never finds half a binary, and
+    every build of it, in any copy of the code, is the same binary signed as <binary>. macOS keeps the models Vision compiles for a tool
+    the first time it runs (about 40 s) in ~/Library/Caches/<binary>, for one signature at a time: a build signed under another name (as
+    '<binary>.<pid>' was) compiles them again, and two such builds running at once can make the text recognition fail."""
     b, s = os.path.join(TOOLS, binary), os.path.join(TOOLS, source)
     if os.path.exists(s) and (not os.path.exists(b) or os.path.getmtime(s) > os.path.getmtime(b)):
-        new = f'{b}.{os.getpid()}'   # built beside it, then put in place: a run at the same time never finds half a binary
-        try: r = subprocess.run([SWIFTC, '-O', s, '-o', new], capture_output=True, text=True)
-        except OSError as e:
-            raise SystemExit(f"Text recognition needs the Swift compiler ({SWIFTC}), which couldn't be run ({e.strerror or e}): install Xcode or its command line tools.")
-        if r.returncode:
-            if os.path.exists(new): os.remove(new)
-            raise SystemExit(f'{source} could not be built: ' + (r.stderr.strip().splitlines() or ['no message'])[-1])
-        os.replace(new, b)
+        folder = tempfile.mkdtemp(prefix=f'.{binary}.', dir=TOOLS)
+        try:
+            new = os.path.join(folder, binary)
+            try: r = subprocess.run([SWIFTC, '-O', s, '-o', new], capture_output=True, text=True)
+            except OSError as e:
+                raise SystemExit(f"Text recognition needs the Swift compiler ({SWIFTC}), which couldn't be run ({e.strerror or e}): install Xcode or its command line tools.")
+            if r.returncode: raise SystemExit(f'{source} could not be built: ' + (r.stderr.strip().splitlines() or ['no message'])[-1])
+            os.replace(new, b)
+        finally: shutil.rmtree(folder, ignore_errors=True)
     if not os.path.exists(b): raise SystemExit(f'Text recognition is missing: neither {b} nor {s} is here.')
     return b
+
+
+def recognised(name, run, failed, empty=lambda r: False):
+    """run()'s answer, tried once more when failed(answer) gives the reason the text recognition failed, or when empty(answer) (as either
+    can happen while macOS compiles its models, or another build compiles them at the same time); still failing, the reason is said,
+    never taken for no text. Empty twice is the answer: a picture with no text in it."""
+    for again in (False, True):
+        r = run(); why = failed(r)
+        if not why and (again or not empty(r)): return r
+        if not again: time.sleep(1)
+    raise SystemExit(f"The text of {name} could not be recognised: {why.strip().rstrip('.')[:300]}.")
 
 
 def non_space(text):
@@ -151,9 +168,9 @@ def non_space(text):
 
 
 def ocr_pdf(pdf, name):
-    """A scanned PDF's text, page by page, as pdfocr reads it."""
-    r = subprocess.run([tool('pdfocr', 'pdfocr.swift'), pdf], capture_output=True, text=True)
-    if r.returncode: raise SystemExit(f'The text of {name} could not be recognised: {(r.stderr or r.stdout).strip()[:300]}')
+    """A scanned PDF's text, page by page, as pdfocr reads it (its exit code is 1, with the reason, when the recognition fails)."""
+    ocr = tool('pdfocr', 'pdfocr.swift')
+    r = recognised(name, lambda: subprocess.run([ocr, pdf], capture_output=True, text=True), lambda r: r.returncode and ((r.stderr or r.stdout).strip() or 'no reason given'))
     return '\n'.join(l for l in r.stdout.splitlines() if not l.startswith('=== ') and l != 'could not open') + '\n'
 
 
@@ -165,8 +182,11 @@ def ocr_photo(photo, name, tmp):
         r = subprocess.run(['sips', '-s', 'format', 'jpeg', photo, '--out', img], capture_output=True, text=True)
         if r.returncode or not os.path.exists(img): raise SystemExit(f'{name} could not be made a JPEG to read it: {(r.stderr or r.stdout).strip()[:300]}')
     else: shutil.copy(photo, img)
-    r = subprocess.run([tool('ocrbin', 'ocr.swift'), img], capture_output=True, text=True)
-    head = os.path.basename(img) + ' | '   # ocrbin prints "<name> | <lines joined by ' ¦ '>", or "<path> |ERR"
+    # ocrbin prints "<name> | <lines joined by ' ¦ '>"; "<path> |ERR" for a file that isn't a picture, and "<path> |ERR <the error>" when
+    # the recognition fails on it
+    ocr, head, err = tool('ocrbin', 'ocr.swift'), os.path.basename(img) + ' | ', img + ' |ERR '
+    r = recognised(name, lambda: subprocess.run([ocr, img], capture_output=True, text=True), lambda r: r.stdout.startswith(err) and r.stdout[len(err):].strip(),
+                   lambda r: r.stdout.startswith(head) and not r.stdout[len(head):].strip())
     if r.returncode or not r.stdout.startswith(head): raise SystemExit(f'{name} could not be opened as a picture.')
     return '--- page 1 ---\n' + r.stdout[len(head):].rstrip('\n').replace(' ¦ ', '\n') + '\n'
 

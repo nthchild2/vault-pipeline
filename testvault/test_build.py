@@ -1350,6 +1350,77 @@ class ReadDocument(unittest.TestCase):
                 self.assertEqual((rc, j), (0, dict(added=len(ch['choices']), file='receta.pdf')))
             finally: os.chmod(locked, 0o644)
 
+    @staticmethod
+    def stand_in(code, binary, script):
+        """pipeline/tools/<binary> in the code copy as a shell script, newer than its source so that it isn't built again; each run is noted
+        in <binary>.runs. Returns how many times it ran."""
+        b = os.path.join(code, 'pipeline', 'tools', binary)
+        if os.path.exists(b + '.runs'): os.remove(b + '.runs')
+        with open(b, 'w', encoding='utf-8') as f: f.write('#!/bin/sh\necho run >> "$0.runs"\nruns=$(wc -l < "$0.runs" | tr -d " ")\n' + script)
+        os.chmod(b, 0o755); later = time.time() + 3600; os.utime(b, (later, later))
+        return lambda: len(open(b + '.runs').read().split()) if os.path.exists(b + '.runs') else 0
+
+    @on_a_mac
+    def test_text_recognition_that_fails_is_never_no_text(self):
+        """Apple's text recognition failing on a photo (ocrbin's "<path> |ERR <the error>") or a scan (pdfocr's exit code) is tried once
+        more, and then said as text that couldn't be recognised, with the reason: never as a document with no text. One that works the
+        second time is read."""
+        why = 'e5rtError("e5rt_execution_stream_operation_create_precompiled_compute_operation_with_options call failed", 13)'
+        reading = dict(available=True, reason=None, chunks=[dict(ok=True, doc=dict(kind='prescription', date='2026-11-15', title='Receta médica'),
+                       proposals=[dict(kind='order', test='Holter de 24 hrs', quote='Holter de 24 hrs')])])
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            photo = os.path.join(t, 'foto de la receta.png')
+            with open(photo, 'wb') as f: f.write(b'\x89PNG\r\n\x1a\n')   # the stand-ins never look at it
+            runs = self.stand_in(code, 'ocrbin', f"printf '%s |ERR %s\\n' \"$1\" '{why}'\n")
+            self.assertEqual(self.read(t, person, code, photo, reading, '--review'), (1, {'error': f'The text of foto de la receta.png could not be recognised: {why}.'}))
+            self.assertEqual(runs(), 2)
+            # one that can't be opened as a picture is not tried again
+            runs = self.stand_in(code, 'ocrbin', 'printf \'%s |ERR\\n\' "$1"\n')
+            self.assertEqual(self.read(t, person, code, photo, reading, '--review'), (1, {'error': 'foto de la receta.png could not be opened as a picture.'}))
+            self.assertEqual(runs(), 1)
+            # one that fails once is read the second time
+            runs = self.stand_in(code, 'ocrbin', 'if [ "$runs" -lt 2 ]; then printf \'%s |ERR VNErrorTimeout\\n\' "$1"; '
+                                 'else printf \'%s | %s\\n\' "$(basename "$1")" \'Receta médica ¦ Holter de 24 hrs\'; fi\n')
+            rc, j = self.read(t, person, code, photo, reading, '--review')
+            self.assertEqual((rc, j.get('text_source'), [p['fields']['test'] for p in j.get('proposals') or []], runs()), (0, 'ocr', ['Holter de 24 hrs'], 2), j)
+            # nothing found, with no error (as Vision can answer while another build compiles its models): tried once more as well, and
+            # nothing twice is a picture with no text
+            runs = self.stand_in(code, 'ocrbin', 'if [ "$runs" -lt 2 ]; then printf \'%s | \\n\' "$(basename "$1")"; '
+                                 'else printf \'%s | %s\\n\' "$(basename "$1")" \'Receta médica ¦ Holter de 24 hrs\'; fi\n')
+            rc, j = self.read(t, person, code, photo, reading, '--review')
+            self.assertEqual((rc, [p['fields']['test'] for p in j.get('proposals') or []], runs()), (0, ['Holter de 24 hrs'], 2), j)
+            runs = self.stand_in(code, 'ocrbin', 'printf \'%s | \\n\' "$(basename "$1")"\n')
+            self.assertEqual(self.read(t, person, code, photo, reading, '--review'), (1, {'error': 'foto de la receta.png has no text that could be read.'}))
+            self.assertEqual(runs(), 2)
+            # a scan: a PDF with almost no text of its own
+            scan = self.pdf_of(t, 'Escaneo.', 'escaneo')
+            runs = self.stand_in(code, 'pdfocr', f"echo '=== escaneo.pdf'; echo '--- page 1 ---'; echo 'page 1: {why}' >&2; exit 1\n")
+            self.assertEqual(self.read(t, person, code, scan, reading, '--review'), (1, {'error': f'The text of escaneo.pdf could not be recognised: page 1: {why}.'}))
+            self.assertEqual(runs(), 2)
+
+    @unittest.skipUnless(shutil.which('swiftc') and shutil.which('codesign'), 'needs macOS: swiftc builds the tool, codesign reads its signature')
+    def test_every_build_of_a_tool_is_the_same_tool(self):
+        """ocrbin is built under its own name in a folder of its own, then put in place: every copy of the code builds the very same
+        binary, signed as ocrbin. macOS keeps the models Vision compiles for it the first time it runs (about 40 s) by that signature, so
+        a new copy doesn't compile them again, or make another copy's text recognition fail by compiling them at the same time."""
+        build = "import importlib.util, sys; s = importlib.util.spec_from_file_location('rd', sys.argv[1]); m = importlib.util.module_from_spec(s); " \
+                "s.loader.exec_module(m); print(m.tool('ocrbin', 'ocr.swift'))"
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            other = os.path.join(t, 'other code'); shutil.copytree(code, other)
+            built = []
+            for c in (code, other):
+                r = subprocess.run([sys.executable, '-I', '-c', build, os.path.join(c, 'loaders', 'read_document.py')], capture_output=True, text=True,
+                                   env=dict(os.environ, VAULT_HOME=person))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                built.append(r.stdout.strip())
+                self.assertEqual(built[-1], os.path.join(c, 'pipeline', 'tools', 'ocrbin'))
+                self.assertEqual(sorted(os.listdir(os.path.dirname(built[-1]))), ['formfields.swift', 'ocr.swift', 'ocrbin', 'pdfocr.swift'])   # nothing left behind
+                sign = subprocess.run(['codesign', '-dv', built[-1]], capture_output=True, text=True)
+                self.assertIn('Identifier=ocrbin\n', sign.stderr)
+            with open(built[0], 'rb') as a, open(built[1], 'rb') as b: self.assertEqual(a.read(), b.read())
+
     @on_a_mac
     def test_a_reading_with_no_part_read_is_an_error_and_is_not_kept(self):
         """when the model read none of the parts, the review says so (not that the date is missing), and the reading isn't saved, so the
