@@ -286,7 +286,7 @@ def record(hd):
                  dict(name='Withings Body+ scale', detail='Weight and body fat', basis='device', source='Apple Health')],
         surgeries=[dict(name='Appendectomy', date='2009', date_note='Year only', detail='Open surgery, no complications', basis='reported', source='She said so')],
         conditions=[dict(name='Subclinical hypothyroidism', since='2026-05', status='On levothyroxine since June 2026', state='active', basis='documented', match=['thyroid', 'TSH', 'levothyroxine'], metrics=['lab:tsh', 'lab:ft4']),
-                    dict(name='Iron deficiency', since='2026-05', status='Iron back in range in October 2026', state='resolved', basis='documented', match=['iron', 'ferrous'], metrics=['lab:fe', 'lab:hgb'])]))
+                    dict(name='Iron deficiency', since='2026-05', status='Iron back in range in October 2026', state='past', basis='documented', match=['iron', 'ferrous'], metrics=['lab:fe', 'lab:hgb'])]))
 
 
 def run(person, script, *args):

@@ -25,7 +25,8 @@ _s.loader.exec_module(names)
 FILE = 'confirmed.json'
 KIND = {'clinical note': 'Clinical note', 'prescription': 'Prescription', 'imaging report': 'Imaging report', 'procedure report': 'Procedure report'}   # else Other
 CATEGORY = {'clinical note': 'visit', 'prescription': 'visit', 'imaging report': 'study', 'procedure report': 'study'}   # else document
-STATE = {'active': 'active', 'past': 'resolved', 'being looked into': 'being looked into'}   # a condition's status as the record's state
+STATE = {'active': 'active', 'past': 'past', 'being looked into': 'watch'}   # a condition's status as the record's state (Profile's three groups)
+PAST = ('past', 'resolved')   # a condition in the past: the record's word, and the one older vaults used
 FACT = {'condition': 'diagnosis'}   # the doc_facts type, where it isn't the proposal's kind
 VITALS = ('systolic', 'diastolic', 'pulse', 'temp_c', 'weight_kg', 'height_cm')
 
@@ -157,8 +158,13 @@ def _condition(D, p):
         key = names.condition_key(x.get('name'))
         same = [r for r in con.execute('SELECT name, state FROM conditions').fetchall() if names.condition_key(r[0]) == key]
         if same: return None if same[0][1] == state else D.clash('condition', same[0][0], same[0][1], state)
-        con.execute('INSERT INTO conditions VALUES (?,?,?,?,?,?,?,?,?)', (x.get('name'), x.get('since') or D.date, None, 0, state, 'documented',
-                    json.dumps([x.get('name')], ensure_ascii=False), '[]', D.file))
+        # the catalogue's name when it knows the condition, else the document's; the document's own words are kept among the terms that
+        # link the condition to the events and documents that name it
+        nm = names.display('condition', key, x.get('name'))
+        terms = [nm] + [t for t in [x.get('name')] if t and t != nm]
+        # since as the review gave it: the document's date when the reader gave none, and none when the one it gave isn't in the quote
+        con.execute('INSERT INTO conditions VALUES (?,?,?,?,?,?,?,?,?)', (nm, x.get('since'), None, 0, state, 'documented',
+                    json.dumps(terms, ensure_ascii=False), '[]', D.file))
         return
     row = con.execute('SELECT rowid, name, state, basis FROM conditions WHERE name=?', (snap.get('name'),)).fetchone()
     if verdict == 'upgrades':
@@ -167,26 +173,29 @@ def _condition(D, p):
         if row[3] != snap.get('basis'): return D.clash('condition', row[1], row[3], 'documented')
         con.execute("UPDATE conditions SET basis='documented', reported=0, source_file=coalesce(source_file,?) WHERE rowid=?", (D.file, row[0]))
         return
-    # changes, or disagrees settled as the document says
+    # changes, or disagrees settled as the document says. A document that calls a condition active documents it: one the person
+    # reported is then documented, as an upgrade makes it
     if row is None: return D.clash('condition', snap.get('name'), 'nothing', state)
     if row[2] == state: return
     if row[2] != snap.get('state'): return D.clash('condition', row[1], row[2], state)
-    came_back = snap.get('state') == 'resolved' and state == 'active'
-    con.execute('UPDATE conditions SET state=?, status=CASE WHEN ? THEN ? ELSE status END, source_file=coalesce(source_file,?) WHERE rowid=?',
-                (state, came_back, f'Came back {D.date}', D.file, row[0]))
+    came_back = snap.get('state') in PAST and state == 'active'
+    con.execute("UPDATE conditions SET state=?, status=CASE WHEN ? THEN ? ELSE status END, basis=CASE WHEN ? AND basis='reported' THEN 'documented' ELSE basis END, "
+                "reported=CASE WHEN ? THEN 0 ELSE reported END, source_file=coalesce(source_file,?) WHERE rowid=?",
+                (state, came_back, f'Came back {D.date}', state == 'active', state == 'active', D.file, row[0]))
 
 
 def _procedure(D, p):
+    """A procedure keeps its own date, or none: never the document's (the review gave a procedure report's procedure the document's date)."""
     con, x, snap, verdict = D.con, p['fields'], p.get('on_file') or {}, p.get('compare')
-    when = x.get('date') or D.date
+    when = x.get('date')
     if verdict == 'new':
         key = names.procedure_key(x.get('name'))
         same = [r for r in con.execute('SELECT name, date FROM surgeries').fetchall() if names.procedure_key(r[0]) == key]
-        if same: return None if same[0][1] == when else D.clash('procedure', same[0][0], same[0][1] or 'no date', when)
-        con.execute('INSERT INTO surgeries VALUES (?,?,?,?,?,?,?,?,?)', (x.get('name'), when, None, None, x.get('by'), x.get('where'), 'documented',
-                    D.doc.get('title') or D.file, D.file))
+        if same: return None if not when or same[0][1] == when else D.clash('procedure', same[0][0], same[0][1] or 'no date', when)
+        con.execute('INSERT INTO surgeries VALUES (?,?,?,?,?,?,?,?,?)', (names.display('procedure', key, x.get('name')), when, None, None, x.get('by'),
+                    x.get('where'), 'documented', D.doc.get('title') or D.file, D.file))
         return
-    if verdict not in ('upgrades', 'disagrees'): return
+    if verdict not in ('upgrades', 'disagrees') or not when: return
     row = con.execute('SELECT rowid, name, date FROM surgeries WHERE name=?', (snap.get('name'),)).fetchone()
     if row is None: return D.clash('procedure', snap.get('name'), 'nothing', when)
     if row[2] == when: return
@@ -202,19 +211,22 @@ def _order(D, p):
 
 
 def _register_orders(con):
-    """An open order is registered by the earliest lab result or study for the same test dated after it."""
+    """An open order is registered by the earliest lab result, study or procedure for the same test dated after it."""
     open_ = con.execute("SELECT rowid, test, date FROM orders WHERE state='open'").fetchall()
     if not open_: return
     labs = collections.defaultdict(list)
     for k, t, es, d in con.execute('SELECT std_key, std_test, test_es, date FROM results WHERE date IS NOT NULL'): labs[(k, t, es)].append(_day(d))
     studies = collections.defaultdict(list)
     for n, t, d in con.execute('SELECT name, type, date FROM studies WHERE date IS NOT NULL'): studies[(n, t)].append(_day(d))
+    procedures = collections.defaultdict(list)
+    for n, d in con.execute('SELECT name, date FROM surgeries WHERE date IS NOT NULL'): procedures[n].append(_day(d))
     for rowid, test, when in open_:
         after = lambda ds: [d for d in ds if d and d > (_day(when) or '')]
         found = [(min(after(ds)), 'lab') for ks, ds in labs.items() if after(ds) and names.test_matches(test, *ks)]
         # a study by its name or kind, or by the two together as the studies catalogue names it ('Thyroid' 'Ultrasound' is 'thyroid ultrasound')
         found += [(min(after(ds)), 'study') for (n, t), ds in studies.items() if after(ds)
                   and names.test_matches(test, n, t, *([f'{n} {t}', f'{t} {n}'] if n and t else []))]
+        found += [(min(after(ds)), 'procedure') for n, ds in procedures.items() if after(ds) and names.test_matches(test, n)]
         if found:
             on, by = min(found)
             con.execute("UPDATE orders SET state='registered', registered_by=?, registered_on=? WHERE rowid=?", (by, on, rowid))
@@ -254,11 +266,12 @@ def apply_vitals(con, data):
 
 
 def apply_docfacts(con, data):
-    """Every line a document was read for, taken or not: its proposals and the findings, recommendations and notes kept with it."""
+    """Every line a document was read for, taken or not: its proposals and the findings, recommendations and notes kept with it. A
+    proposal the person left out is marked so in its fields (left_out: true): it was read, and is no fact of the record."""
     for e in _in_order(data):
         D = _Doc(con, e)
         took = {p.get('n'): p for p in taken(e)}
-        lines = [took.get(p.get('n'), p) for p in e.get('proposals') or []] + list(e.get('kept') or [])
+        lines = [took.get(p.get('n')) or {**p, 'fields': {**(p.get('fields') or {}), 'left_out': True}} for p in e.get('proposals') or []] + list(e.get('kept') or [])
         kind = D.doc.get('kind') if D.doc.get('kind') in KIND else 'other'   # the reader's own word, as the hand extracts write it
         con.execute('INSERT OR REPLACE INTO doc_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)', (D.file, kind, D.doc.get('date'), D.doc.get('issuer'), D.doc.get('author'),
                     D.doc.get('title'), None, None, 1 if e.get('text_source') == 'ocr' else 0, FILE, len(lines)))

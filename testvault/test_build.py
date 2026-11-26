@@ -654,14 +654,28 @@ class Compare(unittest.TestCase):
         self.assertEqual(cm('medication', name='Metformina', dose='500 mg', start='2026-06-01')['compare'], 'disagrees')
         self.assertEqual(cm('medication', name='Metformina', dose='500 mg', start='2026-12-01')['compare'], 'matches')
     def test_rules_in_a_small_vault(self):
-        cm = self.small("""INSERT INTO conditions VALUES ('Asma','2020','x',1,'active','reported',NULL,NULL), ('Gastritis','2020','x',0,'active','documented',NULL,NULL);
-          INSERT INTO surgeries VALUES ('Appendectomy', NULL);
+        cm = self.small("""INSERT INTO conditions VALUES ('Asma','2020','x',1,'active','reported',NULL,NULL), ('Gastritis','2020','x',0,'active','documented',NULL,NULL),
+            ('Migraña','2019','x',1,'past','reported',NULL,NULL), ('Colitis','2019','x',0,'resolved','documented',NULL,NULL), ('Anemia','2026','x',1,'watch','reported',NULL,NULL);
+          INSERT INTO surgeries VALUES ('Appendectomy', NULL), ('Colecistectomia', '2015-04-01');
           INSERT INTO vital_signs VALUES ('2026-10-01 08:00', 120, 80, NULL, NULL, NULL, 70.0, NULL);
           INSERT INTO records (type, unit, value, start) VALUES ('BodyMass','lb',154.3235,'2026-10-02 07:00:00'), ('BodyMass','stone',9,'2026-10-02 08:00:00');
           INSERT INTO orders VALUES ('TSH y T4 libre','2026-09-20','open'), ('Holter','2026-09-20','done');""")
         self.assertEqual(cm('condition', name='Asma', status='active')['compare'], 'upgrades')
         self.assertEqual(cm('condition', name='Gastritis', status='past')['compare'], 'changes')
+        # the record's states are active, watch and past (and an older vault's resolved): a past one called active came back, reported or
+        # not; one being looked into that a document calls active is confirmed
+        for name, says in (('Migraña', 'came back, active again (on file past)'), ('Colitis', 'came back, active again (on file past)'), ('Anemia', 'confirmed, now active')):
+            r = cm('condition', name=name, status='active')
+            self.assertEqual(r['compare'], 'changes', name); self.assertIn(says, r['says'])
+        self.assertEqual((cm('condition', name='Anemia', status='past')['compare'], cm('condition', name='Anemia', status='being looked into')['says']),
+                         ('matches', 'Anemia: already on file (being looked into)'))
         self.assertEqual(cm('procedure', name='Apendicectomía', date='2009-03-12')['compare'], 'upgrades')
+        # a procedure the document gives no date for stays undated: against one on file, dated or not, it says nothing new
+        r = cm('procedure', name='Rinoplastia', date=None)
+        self.assertEqual((r['compare'], r['says']), ('new', 'Rinoplastia: not on file; date unknown'))
+        self.assertEqual([cm('procedure', name='Colecistectomía', date=d)['compare'] for d in (None, '2015', '2015-04', '2015-04-01', '2015-05', '2016')],
+                         ['matches', 'matches', 'matches', 'matches', 'disagrees', 'disagrees'])
+        self.assertEqual(cm('procedure', name='Apendicectomía', date=None)['compare'], 'matches')
         self.assertEqual(cm('order', test='TSH')['compare'], 'matches')
         self.assertEqual(cm('order', test='Holter')['compare'], 'new')
         v = lambda **f: cm('vital', d='2026-10-01', time='2026-10-01', **f)['compare']
@@ -671,7 +685,13 @@ class Compare(unittest.TestCase):
         self.assertEqual(cm('vital', time='2026-10-02', weight_kg=70.2)['compare'], 'matches')   # 154.3 lb is 70 kg; the stone row is skipped
         self.assertEqual(cm('vital', time='2026-10-02', weight_kg=75)['compare'], 'disagrees')
     def test_medications(self):
-        self.assertEqual(self.cmp('medication', name='Levotiroxina', dose='25 µg', start='2026-10-02')['compare'], 'upgrades')
+        r = self.cmp('medication', name='Levotiroxina', dose='25 µg', how_often='cada 24 h', start='2026-10-02')
+        self.assertEqual((r['compare'], r['says']), ('upgrades', "Levothyroxine: dose 25 µg, cada 24 h (on file as 'Levothyroxine 25 µg', with no dose recorded)"))
+        # every field the build would write is said: the start, the dose, how often and the stop
+        r = self.cmp('medication', name='Bisoprolol', dose='2.5 mg', how_often='cada 24 h', start='2026-10-02', stop='2026-11-01')
+        self.assertEqual((r['compare'], r['says']), ('new', 'Bisoprolol: not on file; starts 2026-10-02, 2.5 mg, cada 24 h, until 2026-11-01'))
+        r = self.cmp('medication', name='Sulfato ferroso', dose='325 mg', start='2026-10-02', stop='2026-12-01')
+        self.assertEqual(r['says'], 'Ferrous sulfate: restarted (on file ended 2026-07-16); starts 2026-10-02, 325 mg, until 2026-12-01')
         r = self.cmp('medication', name='Sulfato ferroso', dose='325 mg', start='2026-10-02')
         self.assertEqual((r['compare'], r['on_file']['end']), ('changes', '2026-07-16'))
         self.assertEqual(self.cmp('medication', name='Bisoprolol', dose='2.5 mg', start='2026-10-02')['compare'], 'new')
@@ -828,17 +848,24 @@ class ReadDocument(unittest.TestCase):
                  doc=dict(kind='other', date='2026-11-10', issuer=None, author=None, title=None), proposals=[
                      P(0, 'medication', 'new', dict(name='Bisoprolol', dose='2.5 mg', how_often='cada 24 h', start='2026-11-10')),
                      P(1, 'condition', 'upgrades', dict(name='HTA', status='active'), {'name': 'Hypertension', 'state': 'active', 'basis': 'reported', 'since': '2025'}),
-                     P(2, 'condition', 'changes', dict(name='Deficiencia de hierro', status='active'), {'name': 'Iron deficiency', 'state': 'resolved', 'basis': 'documented', 'since': '2026-05'}),
+                     P(2, 'condition', 'changes', dict(name='Deficiencia de hierro', status='active'), {'name': 'Iron deficiency', 'state': 'past', 'basis': 'documented', 'since': '2026-05'}),
                      P(3, 'procedure', 'new', dict(name='Colecistectomía', date='2015-04-01', by='Dr. Ruiz')),
                      P(4, 'vital', 'disagrees', dict(time='2026-11-10', weight_kg=61.5)),
                      P(5, 'vital', 'disagrees', dict(time='2026-11-09', weight_kg=70.0)),
-                     P(6, 'order', 'new', dict(test='T4 libre', date='2026-10-20'))],   # only a result of the same day: stays open
-                 choices=[*(dict(n=i, take=True) for i in range(4)), dict(n=4, take=True, settle='document'), dict(n=5, take=True, settle='on_file'), dict(n=6, take=True)])
+                     P(6, 'order', 'new', dict(test='T4 libre', date='2026-10-20')),   # only a result of the same day: stays open
+                     P(7, 'order', 'new', dict(test='Colecistectomía', date='2015-01-10')),   # the procedure of April registers it
+                     P(8, 'condition', 'changes', dict(name='Anemia', status='active'), {'name': 'Anemia', 'state': 'watch', 'basis': 'reported', 'since': '2026-09'}),
+                     P(9, 'condition', 'new', dict(name='Migraña', status='past', since='2019')),
+                     P(10, 'condition', 'new', dict(name='Rinitis', status='being looked into', since='2026-11-10')),
+                     P(11, 'procedure', 'new', dict(name='Amigdalectomía', date=None))],   # no date: stays undated
+                 choices=[*(dict(n=i, take=True) for i in range(4)), dict(n=4, take=True, settle='document'), dict(n=5, take=True, settle='on_file'),
+                          *(dict(n=i, take=True) for i in range(6, 12))])
         with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
             vault, person, code = self.person(t)
             pf = os.path.join(person, 'profile.json')   # a condition she reported, for the document to upgrade
             with open(pf, encoding='utf-8') as f: p = json.load(f)
             p['conditions'].append(dict(name='Hypertension', since='2025', status='Reported by her', state='active', basis='reported'))
+            p['conditions'].append(dict(name='Anemia', since='2026-09', status='Being looked into', state='watch', basis='reported'))
             with open(pf, 'w', encoding='utf-8') as f: json.dump(p, f, ensure_ascii=False)
             self.confirm(person, a, b)
             self.rebuild(person, code)
@@ -852,12 +879,18 @@ class ReadDocument(unittest.TestCase):
             self.assertEqual(q("SELECT name, grp, kind, start, end, dose, how_often, basis, source_file FROM treatments WHERE name LIKE 'Bisoprolol%'"),
                              [('Bisoprolol 2.5 mg', 'Cardiometabolic', 'span', '2026-11-10', None, '2.5 mg', 'cada 24 h', 'doc', 'Nota 2026-11-10.pdf')])
             self.assertEqual(q("SELECT basis, reported, source_file FROM conditions WHERE name='Hypertension'"), [('documented', 0, 'Nota 2026-11-10.pdf')])
-            self.assertEqual(q("SELECT state, status FROM conditions WHERE name='Iron deficiency'"), [('active', 'Came back 2026-11-10')])
+            self.assertEqual(q("SELECT state, status FROM conditions WHERE name='Iron deficiency'"), [('active', 'Came back 2026-11-10')])   # on file past
             self.assertEqual(q("SELECT count(*) FROM conditions WHERE name='Asma'"), [(0,)])   # left out
+            # the document's status as the record's state: being looked into is watch, past is past; one being looked into that the
+            # document calls active is active, and documented
+            self.assertEqual(q("SELECT name, state, basis, reported FROM conditions WHERE name IN ('Anemia', 'Migraña', 'Rinitis') ORDER BY name"),
+                             [('Anemia', 'active', 'documented', 0), ('Migraña', 'past', 'documented', 0), ('Rinitis', 'watch', 'documented', 0)])
             self.assertEqual(q("SELECT date, by, basis, source, source_file FROM surgeries WHERE name='Colecistectomía'"),
                              [('2015-04-01', 'Dr. Ruiz', 'documented', 'Nota 2026-11-10.pdf', 'Nota 2026-11-10.pdf')])
+            self.assertEqual(q("SELECT name, date FROM surgeries WHERE source_file='Nota 2026-11-10.pdf' AND date IS NULL"), [('Tonsillectomy', None)])   # the catalogue's name
             self.assertEqual(q("SELECT test, state, registered_by, registered_on, source_file FROM orders ORDER BY test"),
-                             [('Ecografía tiroidea', 'registered', 'study', '2026-06-03', note), ('T4 libre', 'open', None, None, 'Nota 2026-11-10.pdf'),
+                             [('Colecistectomía', 'registered', 'procedure', '2015-04-01', 'Nota 2026-11-10.pdf'),
+                              ('Ecografía tiroidea', 'registered', 'study', '2026-06-03', note), ('T4 libre', 'open', None, None, 'Nota 2026-11-10.pdf'),
                               ('TSH', 'registered', 'lab', '2026-10-20', note)])
             self.assertEqual(q("SELECT time, weight_kg FROM vital_signs WHERE source='document'"), [('2026-11-10', 61.5)])
             self.assertEqual(q("SELECT * FROM confirmed_conflicts"), [])
@@ -865,12 +898,16 @@ class ReadDocument(unittest.TestCase):
             self.assertEqual(q("SELECT date, category, title, text, reported FROM events WHERE source_file IN (?, ?) AND text LIKE 'Added to the record:%' ORDER BY date",
                                note, 'Nota 2026-11-10.pdf'),
                              [('2026-05-20', 'visit', 'Consulta de medicina interna', 'Added to the record: order 0; order 1; medication 2', 0),
-                              ('2026-11-10', 'document', 'Nota 2026-11-10.pdf', 'Added to the record: medication 0; condition 1; condition 2; procedure 3; vital 4; order 6', 0)])
+                              ('2026-11-10', 'document', 'Nota 2026-11-10.pdf', 'Added to the record: medication 0; condition 1; condition 2; procedure 3; vital 4; order 6; '
+                               'order 7; condition 8; condition 9; condition 10; procedure 11', 0)])
             self.assertEqual(q("SELECT kind, date, title FROM documents WHERE file=?", note), [('Clinical note', '2026-05-20', 'Consulta de medicina interna')])
             self.assertEqual(q("SELECT file, kind, recognised, extract, facts FROM doc_meta WHERE extract='confirmed.json' ORDER BY file"),
-                             [(note, 'clinical note', 1, 'confirmed.json', 7), ('Nota 2026-11-10.pdf', 'other', 0, 'confirmed.json', 7)])
+                             [(note, 'clinical note', 1, 'confirmed.json', 7), ('Nota 2026-11-10.pdf', 'other', 0, 'confirmed.json', 12)])
             self.assertEqual(q("SELECT doc_kind, type, verified FROM doc_facts WHERE file=? ORDER BY type", note),
                              [('clinical note', t, 1) for t in ('diagnosis', 'medication', 'medication', 'medication', 'order', 'order', 'recommendation')])
+            # a line the person left out is still kept with the document, marked as left out; the others aren't
+            self.assertEqual(q("SELECT type, json_extract(fields, '$.left_out') FROM doc_facts WHERE file=? AND type IN ('diagnosis', 'order') ORDER BY type, id", note),
+                             [('diagnosis', 1), ('order', None), ('order', None)])
             db.close()
             # built again, and with the record stage alone (as clearing an order does): the vault is the same, the document's reading still in it
             before = fingerprint(vault)
@@ -928,7 +965,8 @@ class ReadDocument(unittest.TestCase):
             q = lambda s, *a: db.execute(s, a).fetchall()
             self.assertEqual(q("SELECT dose, how_often, end FROM treatments WHERE name='Levothyroxine 25 µg'"), [('25 µg', 'cada 24 h', None)])
             self.assertEqual(q("SELECT name, grp, start, dose, source_file FROM treatments WHERE start='2026-10-02'"), [('Ferrous sulfate 325 mg', 'Supplements', '2026-10-02', '325 mg', 'Receta 2026-10-02.pdf')])
-            self.assertEqual(q("SELECT state, basis FROM conditions WHERE name='Deficiencia de vitamina D'"), [('active', 'documented')])
+            self.assertEqual(q("SELECT state, basis, match FROM conditions WHERE source_file='Receta 2026-10-02.pdf'"),
+                             [('active', 'documented', '["Vitamin D deficiency", "Deficiencia de vitamina D"]')])   # the catalogue's name, and the document's words
             self.assertEqual(q("SELECT date FROM surgeries WHERE name='Appendectomy'"), [('2009-03-12',)])
             self.assertEqual(dict(q("SELECT test, state FROM orders")), {'TSH': 'registered', 'Holter de 24 hrs': 'cleared'})
             self.assertEqual(q("SELECT systolic, diastolic, source FROM vital_signs WHERE time='2026-10-02'"), [(118, 76, 'document')])
