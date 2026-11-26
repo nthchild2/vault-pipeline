@@ -490,8 +490,7 @@ def load_record():
     con.execute('CREATE TABLE dicom_files (path TEXT PRIMARY KEY, study TEXT, series TEXT, series_number TEXT, instance INTEGER, date TEXT, modality TEXT, body_part TEXT, rows INTEGER, cols INTEGER, pixel_spacing TEXT, slice_thickness TEXT, frames TEXT, transfer_syntax TEXT)')
     n = 0
     # every scan folder: those named in the record's sources, and each one whose name fits its pattern (one per study downloaded from a results viewer)
-    pat = SRC.get('scan_folder_pattern') or {}
-    for top in SRC.get('scan_folders', []) + (sorted(d for d in os.listdir(HOME) if d.startswith(pat['starts']) and d.endswith(pat['ends'])) if pat else []):
+    for top in SRC.get('scan_folders', []) + [d for d, _ in originals.scan_folders()]:
         for root, dirs, files in os.walk(os.path.join(HOME, top)):
             dirs[:] = [x for x in dirs if not x.startswith('.')]   # never enter .meta (viewer link)
             for f in files:
@@ -502,7 +501,7 @@ def load_record():
                 if not r.get('mod') and not r.get('rows'): continue
                 try: inst = int(r.get('inst') or 0)
                 except ValueError: inst = None
-                con.execute('INSERT OR REPLACE INTO dicom_files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (os.path.relpath(p, HOME), r.get('study'), r.get('series'), r.get('snum'), inst, r.get('date'), r.get('mod'), r.get('body'), r.get('rows'), r.get('cols'), r.get('ps'), r.get('thick'), str(r.get('frames') or ''), r.get('ts'))); n += 1
+                con.execute('INSERT OR REPLACE INTO dicom_files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (os.path.relpath(p, ME), r.get('study'), r.get('series'), r.get('snum'), inst, r.get('date'), r.get('mod'), r.get('body'), r.get('rows'), r.get('cols'), r.get('ps'), r.get('thick'), str(r.get('frames') or ''), r.get('ts'))); n += 1
     log('dicom files', n)
     con.execute('CREATE TABLE notes (file TEXT PRIMARY KEY, text TEXT)')
     for f in SRC.get('notes', []):   # what the person wrote or said about their own history

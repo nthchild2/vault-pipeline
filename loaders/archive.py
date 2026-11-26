@@ -62,7 +62,9 @@ def build(only=()):
         zp = os.path.join(OUT, name + '.zip')
         if gone:   # some originals were moved away after archiving: the archive is their only copy, so it keeps every member as it is, and only
             # files it doesn't hold yet are added, to a copy that replaces it once written (an archived file changed since is left as archived)
-            have = {e['path'] for e in old[name]['entries']}; new = [rel for rel in rels if rel not in have]
+            have = {e['path'] for e in old[name]['entries']}; held = {(e['bytes'], e['sha256']) for e in old[name]['entries']}
+            # a file moved inside the originals after archiving is already held under its old path: only files with new content are added
+            new = [rel for rel in rels if rel not in have and (os.path.getsize(os.path.join(HOME, rel)), sha(os.path.join(HOME, rel))) not in held]
             if not new:
                 man['collections'][name] = old[name]; print(f"{name}: {len(gone)} archived originals are no longer here, and nothing is new", flush=True); continue
             shutil.copy2(zp, zp + '.part'); entries = list(old[name]['entries'])

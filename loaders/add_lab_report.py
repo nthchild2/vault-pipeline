@@ -29,6 +29,7 @@ CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location('originals', os.path.join(CODE, 'pipeline', 'originals.py'))
 O = importlib.util.module_from_spec(spec); spec.loader.exec_module(O)
 HOME, PIPE, REC = O.HOME, O.PIPE, O.REC
+DOCS = O.source('documents') or HOME   # where the person's documents are kept: sources.json's documents folder, or the originals themselves
 LABS = os.path.join(REC, 'labs.json')
 # the rebuild after an add, in order
 STEPS = [('pipeline/labs/extract.py', PIPE), ('pipeline/build2.py',), ('loaders/build_db.py', 'record', 'sources', 'fts')]
@@ -105,7 +106,7 @@ def main():
         # a report on file under any name: the same bytes as its kept original, or the same text as its saved one
         h, flat = sha(pdf), lambda s: re.sub(r'\s+', ' ', s).strip()
         def repeats(r):
-            o, t = os.path.join(HOME, r['file']), text_of(r['file'])
+            o, t = os.path.join(DOCS, r['file']), text_of(r['file'])
             return os.path.isfile(o) and sha(o) == h or bool(t) and flat(open(t, encoding='utf-8', errors='replace').read()) == flat(text)
         same_as = next((r['file'] for r in labs['reports'] if repeats(r)), None)
         known = same_as is not None or any(r['file'] == name for r in labs['reports'])
@@ -140,7 +141,7 @@ def main():
         if known: raise SystemExit(f'{name} is already among the lab reports in {LABS}' + (f', as {same_as}' if same_as and same_as != name else '') + '.')
 
         # the add: what it changes is noted first, so that a failure anywhere undoes all of it
-        dest = os.path.join(HOME, name)
+        dest = os.path.join(DOCS, name)
         if os.path.exists(dest) and sha(dest) != sha(pdf): raise SystemExit(f'{dest} already exists and is a different file; nothing was added.')
         tdir = os.path.join(PIPE, 'txt'); txt = os.path.join(tdir, name + '.txt'); dp = os.path.join(PIPE, 'docs_unique.json')
         saved = {p: open(p, 'rb').read() if os.path.exists(p) else None for p in (LABS, dp, txt)}
