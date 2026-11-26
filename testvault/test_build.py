@@ -563,6 +563,19 @@ class Names(unittest.TestCase):
         self.assertNotEqual(n.med_key('Escitalopram 10 mg'), n.med_key('Citalopram 20 mg'))
         self.assertFalse(n.test_matches('T4 libre', 'T4'))
         self.assertFalse(n.test_matches('Hemoglobina glicosada', 'Hemoglobina'))
+        # brand, generic and Spanish names meet the record's (Carlos's own names, as Task 13 found them unlinked)
+        same = lambda f, *xs: self.assertEqual({f(x) for x in xs}, {f(xs[0])}, xs)
+        same(n.med_key, 'Semaglutide (up to 2.4 mg)', 'Ozempic', 'Rybelsus 3 mg', 'semaglutida 0.25 mg')
+        same(n.med_key, 'PrEP: emtricitabine/tenofovir (Movitrem)', 'tenofovir/emtricitabina', 'Truvada', 'Descovy')
+        same(n.med_key, 'Quetiapine 12.5–50 mg at night', 'quetiapina 25 mg'); same(n.med_key, 'Clonazepam as needed', 'Rivotril 2 mg', 'clonazepam')
+        same(n.condition_key, 'Anxiety', 'Trastorno de ansiedad'); same(n.condition_key, 'Dyslipidemia', 'Dislipidemia')
+        same(n.condition_key, 'Severe obstructive sleep apnea', 'apnea', 'apnea obstructiva del sueño', 'SAOS')
+        same(n.condition_key, 'High blood pressure episodes', 'hipertensión arterial sistémica', 'HAS', 'HTA')
+        same(n.condition_key, 'DM2', 'diabetes mellitus tipo 2'); same(n.procedure_key, 'Tonsillectomy', 'amigdalectomía')
+        self.assertEqual([n.grp(n.med_key(x)) for x in ('Ozempic', 'Truvada', 'quetiapina', 'Rivotril')], ['Weight', 'Prevention', 'Psychiatric', 'Psychiatric'])
+        self.assertNotEqual(n.med_key('Losartán 50 mg'), n.med_key('Losartan/hydrochlorothiazide 50/12.5 mg daily'))
+        self.assertNotEqual(n.condition_key('DM2'), n.condition_key('Insulin resistance'))
+        self.assertNotEqual(n.procedure_key('Artroscopia de hombro derecho'), n.procedure_key('Left shoulder arthroscopy'))
 
 
 class Reader(unittest.TestCase):

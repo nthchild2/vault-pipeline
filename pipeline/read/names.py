@@ -2,7 +2,7 @@
 
 The catalogues are catalogue/medicines.json and catalogue/conditions.json. A name not in a catalogue keeps its own normalised form as its key.
 """
-import os, re, json, unicodedata
+import os, re, json, unicodedata, functools
 
 CODE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # A number followed by a unit is a dose ("25 µg", "0.5 mg", "2,000 IU"); the 3 in "D3" is not.
@@ -10,6 +10,7 @@ DOSE = re.compile(r'\d+(?:[.,]\d+)?\s*(?:mg|µg|μg|mcg|ug|g|ml|ui|iu|u|%)(?![a-
 _cache = {}
 
 
+@functools.lru_cache(maxsize=8192)
 def norm(s):
     s = unicodedata.normalize('NFC', s or '').lower()
     s = DOSE.sub(' ', s)
@@ -32,12 +33,21 @@ def _section(kind):
     return {**c.get('procedures', {}), **c.get('studies', {})}
 
 
+@functools.lru_cache(maxsize=None)
+def _names(kind):
+    """(the normalised names of a kind, each with its key), and the same as a dict: worked out once, as the catalogues don't change while
+    a script runs."""
+    names = [(norm(x), k) for k, e in _section(kind).items() for x in [k, *e.get('names', [])]]
+    exact = {}
+    for x, k in names: exact.setdefault(x, k)
+    return names, exact
+
+
+@functools.lru_cache(maxsize=8192)
 def _key(kind, name, prefix=True):
     n = norm(name)
-    entries = _section(kind)
-    names = [(norm(x), k) for k, e in entries.items() for x in [k, *e.get('names', [])]]
-    for x, k in names:
-        if x == n: return k
+    names, exact = _names(kind)
+    if n in exact: return exact[n]
     best = None
     for x, k in names if prefix else ():
         if x and n.startswith(x + ' ') and (best is None or len(x) > len(best[0])): best = (x, k)

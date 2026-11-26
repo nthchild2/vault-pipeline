@@ -1,14 +1,36 @@
 {
-  "about": "Conditions, procedures and studies named in English as the record spells them, with the names documents use (mostly Spanish). Used to match what is read from a document to the record, and to match an ordered study to its result.",
+  "about": "Conditions, procedures and studies named in English as the record spells them, with the names documents use (mostly Spanish, with their common qualified forms and abbreviations). Used to match what is read from a document to the record, and to match an ordered study to its result. A condition matches only by its exact name, so each qualified form a document may write is listed; a procedure or study also matches a name that starts with one of these.",
   "conditions": {
     "subclinical hypothyroidism": {"display": "Subclinical hypothyroidism", "names": ["subclinical hypothyroidism", "hipotiroidismo subclinico"]},
-    "hypertension": {"display": "Hypertension", "names": ["hypertension", "hta", "hipertension arterial", "hipertension"]},
+    "hypertension": {"display": "Hypertension", "names": ["hypertension", "arterial hypertension", "essential hypertension", "high blood pressure", "high blood pressure episodes", "hta", "has", "hipertension", "hipertension arterial", "hipertension arterial sistemica", "hipertension arterial sistemica primaria", "hipertension arterial esencial", "hipertension esencial", "hipertension arterial sistemica descontrolada", "crisis hipertensiva", "crisis hipertensivas"]},
+    "type 2 diabetes": {"display": "Type 2 diabetes", "names": ["type 2 diabetes", "type 2 diabetes mellitus", "diabetes mellitus type 2", "t2dm", "dm2", "dm 2", "dm tipo 2", "dmt2", "diabetes tipo 2", "diabetes mellitus tipo 2", "diabetes mellitus 2", "diabetes mellitus tipo ii", "diabetes mellitus no insulinodependiente"]},
+    "insulin resistance": {"display": "Insulin resistance", "names": ["insulin resistance", "resistencia a la insulina", "resistencia insulinica", "sindrome de resistencia a la insulina"]},
+    "fatty liver": {"display": "Fatty liver", "names": ["fatty liver", "hepatic steatosis", "nafld", "masld", "higado graso", "higado graso no alcoholico", "enfermedad por higado graso no alcoholico", "enfermedad de higado graso no alcoholico", "esteatosis hepatica", "esteatosis hepatica leve", "esteatosis hepatica moderada", "esteatosis hepatica severa", "esteatosis hepatica grado i", "esteatosis hepatica grado ii", "esteatosis hepatica grado iii", "ehgna", "ehna"]},
+    "dyslipidemia": {"display": "Dyslipidemia", "names": ["dyslipidemia", "mixed dyslipidemia", "hyperlipidemia", "hypertriglyceridemia", "dislipidemia", "dislipidemia mixta", "dislipidemia aterogenica", "hiperlipidemia", "hipertrigliceridemia"]},
+    "anxiety": {"display": "Anxiety", "names": ["anxiety", "anxiety disorder", "generalized anxiety disorder", "gad", "ansiedad", "trastorno de ansiedad", "trastorno de ansiedad generalizada", "tag", "trastorno ansioso"]},
+    "adhd": {"display": "ADHD", "names": ["adhd", "attention deficit hyperactivity disorder", "tdah", "trastorno por deficit de atencion", "trastorno por deficit de atencion e hiperactividad", "trastorno por deficit de atencion con hiperactividad"]},
+    "rem sleep behavior disorder": {"display": "REM sleep behavior disorder", "names": ["rem sleep behavior disorder", "rem sleep behaviour disorder", "rbd", "trastorno de conducta del sueno rem", "trastorno conductual del sueno rem", "trastorno de la conducta del sueno rem", "tcsr"]},
+    "pssd": {"display": "PSSD", "names": ["pssd", "post ssri sexual dysfunction", "disfuncion sexual post isrs", "disfuncion sexual persistente post isrs"]},
+    "irritable bowel": {"display": "Irritable bowel", "names": ["irritable bowel", "irritable bowel syndrome", "ibs", "colon irritable", "sindrome de colon irritable", "sindrome de intestino irritable", "sii"]},
+    "unequal pupils": {"display": "Unequal pupils", "names": ["unequal pupils", "unequal pupils left smaller", "anisocoria"]},
+    "hypermobility": {"display": "Hypermobility", "names": ["hypermobility", "possible hypermobility", "joint hypermobility", "hiperlaxitud", "hiperlaxitud articular", "hipermovilidad articular", "sindrome de hiperlaxitud articular"]},
+    "brain fog and sleepiness": {"display": "Brain fog and sleepiness", "names": ["brain fog and sleepiness", "brain fog", "niebla mental", "somnolencia", "somnolencia diurna", "somnolencia diurna excesiva"]},
+    "gi discomfort": {"display": "GI discomfort", "names": ["gi discomfort", "malestar gastrointestinal", "molestias gastrointestinales"]},
+    "left shoulder instability": {"display": "Left shoulder instability", "names": ["left shoulder instability", "inestabilidad de hombro izquierdo", "inestabilidad del hombro izquierdo", "inestabilidad glenohumeral izquierda"]},
+    "hepatitis a": {"display": "Hepatitis A", "names": ["hepatitis a", "hepatitis viral a", "hepatitis por virus a", "hepatitis aguda por virus de hepatitis a", "hepatitis aguda a"]},
+    "blepharitis": {"display": "Blepharitis", "names": ["blepharitis", "blefaritis", "blefaritis cronica", "blefaritis anterior", "blefaritis posterior", "blefaritis seborreica"]},
+    "deviated nasal septum and turbinate hypertrophy": {"display": "Deviated nasal septum and turbinate hypertrophy", "names": ["deviated nasal septum and turbinate hypertrophy", "deviated nasal septum", "deviated septum", "turbinate hypertrophy", "desviacion septal", "desviacion del septum nasal", "desviacion del tabique nasal", "septum desviado", "hipertrofia de cornetes", "desviacion septal e hipertrofia de cornetes"]},
+    "obesity": {"display": "Obesity", "names": ["obesity", "overweight", "obesidad", "sobrepeso", "obesidad grado i", "obesidad grado ii", "obesidad grado iii", "obesidad grado 1", "obesidad grado 2", "obesidad grado 3", "obesidad morbida", "obesidad exogena"]},
     "iron deficiency": {"display": "Iron deficiency", "names": ["iron deficiency", "deficiencia de hierro"]},
     "vitamin d deficiency": {"display": "Vitamin D deficiency", "names": ["vitamin d deficiency", "deficiencia de vitamina d", "hipovitaminosis d"]},
-    "obstructive sleep apnea": {"display": "Obstructive sleep apnea", "names": ["obstructive sleep apnea", "saos", "apnea obstructiva del sueno"]}
+    "obstructive sleep apnea": {"display": "Obstructive sleep apnea", "names": ["obstructive sleep apnea", "severe obstructive sleep apnea", "osa", "severe osa", "sleep apnea", "apnea", "apnea del sueno", "apnea obstructiva del sueno", "apnea obstructiva del sueno severa", "apnea obstructiva del sueno grave", "saos", "saos severo", "saos grave", "sahos", "sahos severo", "sindrome de apnea obstructiva del sueno", "sindrome de apnea hipopnea obstructiva del sueno"]}
   },
   "procedures": {
-    "appendectomy": {"display": "Appendectomy", "names": ["appendectomy", "apendicectomia"]}
+    "appendectomy": {"display": "Appendectomy", "names": ["appendectomy", "apendicectomia"]},
+    "tonsillectomy": {"display": "Tonsillectomy", "names": ["tonsillectomy", "amigdalectomia", "cirugia de amigdalas"]},
+    "inguinal hernia repair": {"display": "Inguinal hernia repair", "names": ["inguinal hernia repair", "hernioplastia inguinal", "plastia inguinal", "herniorrafia inguinal", "reparacion de hernia inguinal"]},
+    "left shoulder arthroscopy": {"display": "Left shoulder arthroscopy", "names": ["left shoulder arthroscopy", "artroscopia de hombro izquierdo", "artroscopia del hombro izquierdo"]},
+    "washout and debridement of the right index finger": {"display": "Washout and debridement of the right index finger", "names": ["washout and debridement of the right index finger", "lavado y desbridamiento del dedo indice derecho", "lavado quirurgico y desbridamiento del dedo indice derecho"]}
   },
   "studies": {
     "holter": {"display": "Holter", "names": ["holter", "holter de 24 hrs"]},
