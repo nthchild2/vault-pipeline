@@ -32,20 +32,20 @@ def _section(kind):
     return {**c.get('procedures', {}), **c.get('studies', {})}
 
 
-def _key(kind, name):
+def _key(kind, name, prefix=True):
     n = norm(name)
     entries = _section(kind)
     names = [(norm(x), k) for k, e in entries.items() for x in [k, *e.get('names', [])]]
     for x, k in names:
         if x == n: return k
     best = None
-    for x, k in names:
+    for x, k in names if prefix else ():
         if x and n.startswith(x + ' ') and (best is None or len(x) > len(best[0])): best = (x, k)
     return best[1] if best else n
 
 
 def med_key(name): return _key('medication', name)
-def condition_key(name): return _key('condition', name)
+def condition_key(name): return _key('condition', name, prefix=False)   # exact names only: 'hipertension pulmonar' is not 'hta'
 def procedure_key(name): return _key('procedure', name)
 
 
@@ -61,9 +61,11 @@ def grp(key):
 
 
 def test_matches(order_test, *names):
-    o = norm(order_test)
+    """True when a name is one of the things ordered: 'TSH y T4 libre' is two tests, 'tsh' and 't4 libre'."""
+    parts = [p for p in re.split(r'\s+y\s+|,|\+|/', (order_test or '').lower()) if norm(p)]
     for name in names:
         n = norm(name)
-        if not n or not o: continue
-        if n == o or f' {n} ' in f' {o} ' or f' {o} ' in f' {n} ': return True
+        if not n: continue
+        for p in parts:
+            if norm(p) == n or procedure_key(p) == procedure_key(n): return True
     return False

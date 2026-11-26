@@ -559,6 +559,10 @@ class Names(unittest.TestCase):
         self.assertTrue(n.test_matches('TSH y T4 libre', 'tsh'))
         self.assertTrue(n.test_matches('Holter de 24 hrs', 'holter'))
         self.assertFalse(n.test_matches('Holter de 24 hrs', 'tsh'))
+        self.assertNotEqual(n.condition_key('Hipertensión pulmonar'), n.condition_key('HTA'))
+        self.assertNotEqual(n.med_key('Escitalopram 10 mg'), n.med_key('Citalopram 20 mg'))
+        self.assertFalse(n.test_matches('T4 libre', 'T4'))
+        self.assertFalse(n.test_matches('Hemoglobina glicosada', 'Hemoglobina'))
 
 
 if __name__ == '__main__':
