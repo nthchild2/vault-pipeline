@@ -678,6 +678,18 @@ class Compare(unittest.TestCase):
         self.assertEqual(self.cmp('vital', d='2026-11-15', time='2026-11-15', systolic=118, diastolic=76)['compare'], 'new')
 
 
+# a prescription for the made-up person, dated a day she weighed herself (dmy, as DD/MM/YYYY) and giving another weight (kg)
+RX = '''Receta médica. Fecha: {dmy}. Dra. Laura Méndez Ortiz, medicina interna.
+Dx: hipotiroidismo subclínico. Deficiencia de vitamina D.
+Levotiroxina 25 µg en ayunas cada 24 h.
+Sulfato ferroso 325 mg cada 24 h.
+TA 118/76. Peso {kg} kg.
+Antecedente: apendicectomía el 12/03/2009.
+Solicito TSH y T4 libre. Holter de 24 hrs.
+Paciente estable, sin datos de alarma.'''
+on_a_mac = unittest.skipUnless(shutil.which('swift') and shutil.which('cupsfilter'), 'needs macOS: swift reads the PDF, cupsfilter makes one')
+
+
 class ReadDocument(unittest.TestCase):
     """A document read into the record: what the person confirmed is kept in record/confirmed.json and built into the vault on top of the
     hand-made record, which is never edited."""
@@ -702,6 +714,57 @@ class ReadDocument(unittest.TestCase):
         """record/confirmed.json with these entries, in the order they were added"""
         with open(os.path.join(person, 'record', 'confirmed.json'), 'w', encoding='utf-8') as f:
             json.dump(dict(schema=1, documents=list(entries), cleared_orders=list(cleared)), f, ensure_ascii=False)
+
+    @staticmethod
+    def scale_day(vault):
+        """Elena's last weight day before 2026-10-20 that has no blood-pressure record, and the weight on file that day"""
+        db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+        bp = "SELECT substr(start,1,10) FROM records WHERE type LIKE '%BloodPressure%'"
+        day, kg = db.execute("SELECT substr(start,1,10), value FROM records WHERE type IN ('BodyMass', 'HKQuantityTypeIdentifierBodyMass') "
+                             f"AND start < '2026-10-20' AND substr(start,1,10) NOT IN ({bp}) ORDER BY start DESC LIMIT 1").fetchone()
+        db.close()
+        return day, kg
+
+    @staticmethod
+    def prescription(day, kg):
+        return RX.format(dmy=f'{day[8:10]}/{day[5:7]}/{day[:4]}', kg=kg)
+
+    @staticmethod
+    def reading(day, kg):
+        """the fixed reader's answer for prescription(day, kg): one part, each proposal quoting its words in the text, and one that isn't there"""
+        P = lambda kind, quote, **f: dict(kind=kind, **f, quote=quote)
+        return dict(available=True, reason=None, chunks=[dict(ok=True,
+            doc=dict(kind='prescription', date=day, author='Dra. Laura Méndez Ortiz', title='Receta médica'), proposals=[
+                P('medication', 'Levotiroxina 25 µg en ayunas cada 24 h', name='Levotiroxina', dose='25 µg', howOften='cada 24 h'),
+                P('medication', 'Sulfato ferroso 325 mg cada 24 h', name='Sulfato ferroso', dose='325 mg', howOften='cada 24 h'),
+                P('condition', 'hipotiroidismo subclínico', name='hipotiroidismo subclínico', status='active'),
+                P('condition', 'Deficiencia de vitamina D', name='Deficiencia de vitamina D', status='active'),
+                P('vital', 'TA 118/76', systolic=118, diastolic=76),
+                P('vital', f'Peso {kg} kg', weightKg=kg),
+                P('procedure', 'apendicectomía el 12/03/2009', name='Apendicectomía', date='12/03/2009'),   # a date as a reader may give it
+                P('order', 'Solicito TSH y T4 libre', test='TSH'),
+                P('order', 'Holter de 24 hrs', test='Holter de 24 hrs'),
+                P('finding', 'Paciente estable, sin datos de alarma.', text='Paciente estable, sin datos de alarma'),
+                P('medication', 'Metformina 850 mg cada 12 h', name='Metformina', dose='850 mg')])])   # not in the text
+
+    @staticmethod
+    def pdf_of(t, text, name):
+        txt, pdf = os.path.join(t, name + '.txt'), os.path.join(t, name + '.pdf')
+        with open(txt, 'w', encoding='utf-8') as f: f.write('\n\n'.join(text.splitlines()))   # blank lines keep cupsfilter's lines apart
+        with open(pdf, 'wb') as f: subprocess.run(['cupsfilter', '-m', 'application/pdf', txt], stdout=f, stderr=subprocess.DEVNULL, check=True)
+        return pdf
+
+    def read(self, t, person, code, file, reading, *args):
+        """read_document.py on the file with --json, the fixed reader answering the reading (written to t/reading.json when it is a dict,
+        else the file it names): (exit code, the one JSON object it printed)"""
+        path = reading
+        if isinstance(reading, dict):
+            path = os.path.join(t, 'reading.json')
+            with open(path, 'w', encoding='utf-8') as f: json.dump(reading, f, ensure_ascii=False)
+        r = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'read_document.py'), file, '--json', *args], capture_output=True,
+                           text=True, env=dict(os.environ, VAULT_HOME=person, VAULT_READER=f'fixed:{path}'))
+        try: return r.returncode, json.loads(r.stdout)
+        except ValueError: self.fail(f'stdout is not one JSON object (exit {r.returncode}): {r.stdout[-500:]!r}\n{r.stderr[-2000:]}')
 
     def test_each_rule_of_a_confirmed_entry(self):
         L = {'name': 'Levothyroxine 25 µg', 'start': '2026-06-10', 'end': None, 'dose': None}
@@ -841,6 +904,103 @@ class ReadDocument(unittest.TestCase):
             self.assertEqual(db.execute("SELECT date FROM surgeries WHERE name='Appendectomy'").fetchall(), [('2010',)])
             self.assertEqual(db.execute("SELECT kind, on_file, document FROM confirmed_conflicts").fetchall(), [('procedure', '2010', '2009-03-12')])
             db.close()
+
+    # ---- the review: loaders/read_document.py --review
+    @on_a_mac
+    def test_review_reads_checks_and_compares(self):
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault)
+            pdf = self.pdf_of(t, self.prescription(day, round(kg + 2, 1)), 'receta')
+            before = fingerprint(vault)
+            rc, j = self.read(t, person, code, pdf, self.reading(day, round(kg + 2, 1)), '--review')
+            self.assertEqual(rc, 0, j)
+            self.assertEqual((j['dropped'], j['unread'], j['known']), (1, {'parts': 0, 'of': 1}, False))
+            self.assertEqual([(p['kind'], p['compare']) for p in j['proposals']], [
+                ('medication', 'upgrades'), ('medication', 'changes'), ('condition', 'matches'), ('condition', 'new'),
+                ('procedure', 'upgrades'), ('vital', 'new'), ('order', 'new'), ('order', 'new'), ('vital', 'disagrees')])
+            self.assertEqual([k['fields']['text'] for k in j['kept']], ['Paciente estable, sin datos de alarma'])
+            self.assertEqual(fingerprint(vault), before)   # a review changes nothing
+            # the answer's details: numbered in reading order, fields in snake_case with the dates defaulted, and the document's own details
+            self.assertEqual((j['name'], j['pages'], j['text_source'], j['same_as'], j['left_out_before']), ('receta.pdf', 1, 'pdf', None, 0))
+            self.assertEqual(j['doc'], dict(kind='prescription', date=day, issuer=None, author='Dra. Laura Méndez Ortiz', title='Receta médica'))
+            self.assertEqual(sorted(p['n'] for p in j['proposals']), list(range(9))); self.assertEqual(j['kept'][0]['n'], 9)
+            levo = j['proposals'][0]
+            self.assertEqual((levo['n'], levo['fields'], levo['quote']), (0, dict(name='Levotiroxina', dose='25 µg', how_often='cada 24 h', start=day, stop=None),
+                                                                         'Levotiroxina 25 µg en ayunas cada 24 h'))
+            self.assertEqual(levo['on_file']['name'], 'Levothyroxine 25 µg'); self.assertTrue(levo['says'])
+            self.assertEqual(j['proposals'][4]['fields'], dict(name='Apendicectomía', date='2009-03-12', by=None, where=None))
+            self.assertEqual(j['proposals'][-1]['fields'], dict(time=day, systolic=None, diastolic=None, pulse=None, temp_c=None, weight_kg=round(kg + 2, 1), height_cm=None))
+            self.assertFalse(os.path.exists(os.path.join(person, 'record', 'confirmed.json')))
+
+    @on_a_mac
+    def test_no_date_asks_for_one_and_reuses_the_reading(self):
+        # a reading whose doc.date is null and a text with no date; the first review saves the reading, the second (with --date and a
+        # fixed reader file that no longer exists) still answers from it
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault)
+            text = self.prescription(day, kg).replace(f'Fecha: {day[8:10]}/{day[5:7]}/{day[:4]}. ', '')
+            reading = self.reading(day, kg); reading['chunks'][0]['doc']['date'] = None
+            pdf, fixed, saved = self.pdf_of(t, text, 'receta'), os.path.join(t, 'reading.json'), os.path.join(t, 'saved.json')
+            rc, j = self.read(t, person, code, pdf, reading, '--review', '--reading', saved)
+            self.assertEqual((rc, j['needs']), (1, 'date')); self.assertTrue(j['proposals'])
+            self.assertEqual(j['error'], 'The document does not say its date. Choose one.')
+            self.assertIsNone(j['doc']['date']); self.assertNotIn('compare', j['proposals'][0]); self.assertEqual(len(j['kept']), 1)
+            os.remove(fixed)
+            rc, j = self.read(t, person, code, pdf, fixed, '--review', '--date', '2026-10-02', '--reading', saved)
+            self.assertEqual(rc, 0, j)
+            self.assertEqual((j['doc']['date'], j['proposals'][0]['fields']['start']), ('2026-10-02', '2026-10-02'))
+
+    @on_a_mac
+    def test_reader_unavailable_is_a_plain_error(self):
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault)
+            pdf = self.pdf_of(t, self.prescription(day, kg), 'receta')
+            rc, j = self.read(t, person, code, pdf, dict(available=False, reason='Apple Intelligence is off', chunks=[]), '--review')
+            self.assertEqual(rc, 1); self.assertIn("Apple's on-device model isn't available on this Mac: Apple Intelligence is off", j['error'])
+
+    @on_a_mac
+    def test_a_refused_part_is_counted_and_the_rest_shown(self):
+        # the reading has two chunks: the first is ok with the levothyroxine proposal, the second is {ok: False, error: 'refused'}
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault)
+            pdf = self.pdf_of(t, self.prescription(day, kg), 'receta')
+            first = self.reading(day, kg)['chunks'][0]
+            reading = dict(available=True, reason=None, chunks=[dict(first, proposals=first['proposals'][:1]), dict(ok=False, error='refused')])
+            rc, j = self.read(t, person, code, pdf, reading, '--review')
+            self.assertEqual((rc, j['unread'], len(j['proposals'])), (0, {'parts': 1, 'of': 2}, 1))
+
+    @on_a_mac
+    def test_a_document_added_before_is_known_and_what_was_left_out_stays_out(self):
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault)
+            text = self.prescription(day, kg); pdf = self.pdf_of(t, text, 'receta')
+            rc, first = self.read(t, person, code, pdf, self.reading(day, kg), '--review')
+            self.assertEqual(rc, 0, first)
+            # added before as Receta.pdf, with the levothyroxine left out
+            self.confirm(person, dict(file='Receta.pdf', added='2026-11-25', doc=first['doc'], text_source='pdf', dropped=1, kept=first['kept'],
+                                      proposals=first['proposals'], choices=[dict(n=p['n'], take=p['n'] != 0) for p in first['proposals']]))
+            kept = os.path.join(person, 'originals', 'Receta.pdf'); shutil.copy(pdf, kept)
+            for how in ('bytes', 'text'):
+                if how == 'text':   # the original gone, only the text saved when it was added
+                    os.remove(kept)
+                    with open(os.path.join(person, 'pipeline', 'txt', 'Receta.pdf.txt'), 'w', encoding='utf-8') as f: f.write(f'--- page 1 ---\n{text}\n')
+                rc, j = self.read(t, person, code, pdf, self.reading(day, kg), '--review')
+                self.assertEqual((rc, j['known'], j['same_as'], j['left_out_before']), (0, True, 'Receta.pdf', 1), how)
+                self.assertEqual(len(j['proposals']), len(first['proposals']) - 1, how)
+                self.assertNotIn('Levotiroxina', [p['fields'].get('name') for p in j['proposals']], how)
+
+    @on_a_mac
+    def test_a_lab_report_is_handed_to_the_lab_flow(self):
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            rc, j = self.read(t, person, code, self.pdf_of(t, REPORT, 'lab'), self.reading('2026-11-15', 60), '--review')
+            self.assertEqual((rc, j.get('lab')), (0, True))
+            self.assertEqual(j, dict(lab=True, name='lab.pdf'))
 
 
 if __name__ == '__main__':
