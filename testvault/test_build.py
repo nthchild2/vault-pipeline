@@ -598,5 +598,39 @@ class Reader(unittest.TestCase):
             with self.assertRaises(SystemExit): r.read(['a'])
 
 
+class Compare(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.t = tempfile.TemporaryDirectory(prefix='compare-'); os.environ['QUIET'] = '1'
+        cls.vault = make.make(os.path.join(cls.t.name, 'made-up'))
+        cls.c = load('pipeline/read/compare.py'); cls.on = cls.c.OnFile(cls.vault)
+        db = sqlite3.connect(f'file:{cls.vault}?mode=ro', uri=True)
+        # The vault keeps Apple's type names without the HKQuantityTypeIdentifier prefix.
+        cls.day, cls.kg = db.execute("SELECT substr(start,1,10), value FROM records WHERE type IN ('BodyMass', 'HKQuantityTypeIdentifierBodyMass') AND start < '2026-10-20' ORDER BY start DESC LIMIT 1").fetchone()
+        db.close()
+    @classmethod
+    def tearDownClass(cls): cls.t.cleanup()
+    def cmp(self, kind, d='2026-10-02', **f): return self.c.compare(dict(kind=kind, fields=f), d, self.on)
+    def test_medications(self):
+        self.assertEqual(self.cmp('medication', name='Levotiroxina', dose='25 µg', start='2026-10-02')['compare'], 'upgrades')
+        r = self.cmp('medication', name='Sulfato ferroso', dose='325 mg', start='2026-10-02')
+        self.assertEqual((r['compare'], r['on_file']['end']), ('changes', '2026-07-16'))
+        self.assertEqual(self.cmp('medication', name='Bisoprolol', dose='2.5 mg', start='2026-10-02')['compare'], 'new')
+        self.assertEqual(self.cmp('medication', name='Levotiroxina', start='2026-10-02')['compare'], 'matches')
+        self.assertEqual(self.cmp('medication', name='Levotiroxina', dose='25 µg', start='2026-01-01')['compare'], 'disagrees')
+    def test_conditions_procedures_orders(self):
+        self.assertEqual(self.cmp('condition', name='hipotiroidismo subclínico', status='active')['compare'], 'matches')
+        self.assertEqual(self.cmp('condition', name='Deficiencia de hierro', status='active')['compare'], 'changes')
+        self.assertEqual(self.cmp('condition', name='Deficiencia de vitamina D', status='active')['compare'], 'new')
+        self.assertEqual(self.cmp('procedure', name='Apendicectomía', date='2009-03-12')['compare'], 'upgrades')
+        self.assertEqual(self.cmp('procedure', name='Apendicectomía', date='2011-01-01')['compare'], 'disagrees')
+        self.assertEqual(self.cmp('order', test='Holter de 24 hrs', date='2026-10-02')['compare'], 'new')
+    def test_vitals_on_a_scale_day(self):
+        self.assertEqual(self.cmp('vital', d=self.day, time=self.day, weight_kg=round(self.kg + 0.3, 1))['compare'], 'matches')
+        r = self.cmp('vital', d=self.day, time=self.day, weight_kg=round(self.kg + 2, 1))
+        self.assertEqual((r['compare'], round(r['on_file']['weight_kg'], 1)), ('disagrees', round(self.kg, 1)))
+        self.assertEqual(self.cmp('vital', d='2026-11-15', time='2026-11-15', systolic=118, diastolic=76)['compare'], 'new')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
