@@ -68,11 +68,13 @@ class Files:
 
 
 def scan_folders():
-    """(folder name, date) for each folder of scans that matches scan_folder_pattern: the name is <starts><date><ends>."""
+    """(folder, date) for each folder of scans that matches scan_folder_pattern: the name is <starts><date><ends>, inside the originals or,
+    with pattern 'in', inside that subfolder of them (the folder is then given with it, as in imaging/<name>)."""
     pat = SRC.get('scan_folder_pattern') or {}
-    if not pat or not os.path.isdir(HOME): return []
-    a, b = pat['starts'], pat['ends']
-    return [(d, d[len(a):len(d) - len(b)]) for d in sorted(os.listdir(HOME)) if d.startswith(a) and d.endswith(b) and os.path.isdir(os.path.join(HOME, d))]
+    top = os.path.join(HOME, pat.get('in', '')) if pat else None
+    if not pat or not os.path.isdir(top): return []
+    a, b, pre = pat['starts'], pat['ends'], (pat['in'] + '/' if pat.get('in') else '')
+    return [(pre + d, d[len(a):len(d) - len(b)]) for d in sorted(os.listdir(top)) if d.startswith(a) and d.endswith(b) and os.path.isdir(os.path.join(top, d))]
 
 
 def out(default, i=1):

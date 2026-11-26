@@ -490,8 +490,7 @@ def load_record():
     con.execute('CREATE TABLE dicom_files (path TEXT PRIMARY KEY, study TEXT, series TEXT, series_number TEXT, instance INTEGER, date TEXT, modality TEXT, body_part TEXT, rows INTEGER, cols INTEGER, pixel_spacing TEXT, slice_thickness TEXT, frames TEXT, transfer_syntax TEXT)')
     n = 0
     # every scan folder: those named in the record's sources, and each one whose name fits its pattern (one per study downloaded from a results viewer)
-    pat = SRC.get('scan_folder_pattern') or {}
-    for top in SRC.get('scan_folders', []) + (sorted(d for d in os.listdir(HOME) if d.startswith(pat['starts']) and d.endswith(pat['ends'])) if pat else []):
+    for top in SRC.get('scan_folders', []) + [d for d, _ in originals.scan_folders()]:
         for root, dirs, files in os.walk(os.path.join(HOME, top)):
             dirs[:] = [x for x in dirs if not x.startswith('.')]   # never enter .meta (viewer link)
             for f in files:
@@ -502,7 +501,7 @@ def load_record():
                 if not r.get('mod') and not r.get('rows'): continue
                 try: inst = int(r.get('inst') or 0)
                 except ValueError: inst = None
-                con.execute('INSERT OR REPLACE INTO dicom_files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (os.path.relpath(p, HOME), r.get('study'), r.get('series'), r.get('snum'), inst, r.get('date'), r.get('mod'), r.get('body'), r.get('rows'), r.get('cols'), r.get('ps'), r.get('thick'), str(r.get('frames') or ''), r.get('ts'))); n += 1
+                con.execute('INSERT OR REPLACE INTO dicom_files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (os.path.relpath(p, ME), r.get('study'), r.get('series'), r.get('snum'), inst, r.get('date'), r.get('mod'), r.get('body'), r.get('rows'), r.get('cols'), r.get('ps'), r.get('thick'), str(r.get('frames') or ''), r.get('ts'))); n += 1
     log('dicom files', n)
     con.execute('CREATE TABLE notes (file TEXT PRIMARY KEY, text TEXT)')
     for f in SRC.get('notes', []):   # what the person wrote or said about their own history
@@ -817,14 +816,19 @@ def load_sources():
         reports = {}
         if has('doc_meta'):
             for d, t in con.execute("SELECT date, title FROM doc_meta WHERE kind='imaging report' AND copy_of IS NULL AND date IS NOT NULL AND title IS NOT NULL"): reports.setdefault(d, set()).add(t)
-        held = {r[0]: r[1] for r in con.execute('SELECT path, collection FROM archive_files')} if has('archive_files') else {}
+        # the archive that holds a study, found by the content of one of its files: archived paths are where files were when archived
+        held = {r[0]: r[1] for r in con.execute('SELECT sha256, collection FROM archive_files')} if has('archive_files') else {}
+        import hashlib
+        def holder(sample):
+            try: return held.get(hashlib.sha256(open(os.path.join(ME, sample), 'rb').read()).hexdigest(), 'imaging')
+            except OSError: return 'imaging'
         for study, a, n, nser, sample in con.execute("SELECT coalesce(study,''), date, count(*), count(DISTINCT coalesce(series_number, series)), min(path) FROM dicom_files GROUP BY upper(coalesce(study,'')), date ORDER BY date").fetchall():   # one study can spell its own name in two ways
             iso = f'{a[:4]}-{a[4:6]}-{a[6:8]}' if a and len(a) == 8 else None
             only = next(iter(reports[iso])) if len(reports.get(iso, ())) == 1 else None   # the report written that day names the study, when there is exactly one
             name = titles.get(iso) or only or study.title() or 'Scan study'
             sid = 'scan:' + (iso or study)
             while one('SELECT 1 FROM sources WHERE id=?', sid): sid += '+'   # two different studies on one day each keep their own row
-            S(sid, 'Scan (DICOM)', name, f'{nser} series', iso, iso, n, 'images', held.get(sample, 'imaging'), '')
+            S(sid, 'Scan (DICOM)', name, f'{nser} series', iso, iso, n, 'images', holder(sample), '')
     arch = 'personal-database-import'
     if has('appointments') and one("SELECT count(*) FROM appointments WHERE source='doctoralia'")[0]:
         n, a, b = one("SELECT count(*), min(date), max(date) FROM appointments WHERE source='doctoralia'")
