@@ -53,11 +53,14 @@ func proposal(_ p: Proposal) -> [String: Any] {
     return d
 }
 
-// A part that takes longer than this is reported as an error and the next part is read; readers.py allows 120 s a part in all.
-let perPart: Double = 110
+// The model now and then stops producing output partway through a part (about one run in eight on a one-page note, which
+// otherwise takes 4 to 9 s; a full 3,000-character part takes about 22 s). So a part that takes longer than this is read once more
+// in a new session, and after a second time it is reported as an error and the next part is read. Two tries fit in the 120 s a part
+// that readers.py allows.
+let perTry: Double = 55
 
 struct TookTooLong: LocalizedError {
-    var errorDescription: String? { "Reading this part took longer than \(Int(perPart)) seconds." }
+    var errorDescription: String? { "Reading this part took longer than \(Int(perTry)) seconds, twice." }
 }
 
 final class Once: @unchecked Sendable {
@@ -94,9 +97,14 @@ func withDeadline<T: Sendable>(_ seconds: Double, _ work: @escaping @Sendable ()
         }
         var chunks: [[String: Any]] = []
         for part in parts {
-            let session = LanguageModelSession(model: model, instructions: instructions)
             do {
-                let r = try await withDeadline(perPart) { try await session.respond(to: "Text:\n\(part)", generating: Reading.self).content }
+                var answer: Reading? = nil
+                for _ in 1...2 where answer == nil {
+                    let session = LanguageModelSession(model: model, instructions: instructions)
+                    do { answer = try await withDeadline(perTry) { try await session.respond(to: "Text:\n\(part)", generating: Reading.self).content } }
+                    catch is TookTooLong { continue }
+                }
+                guard let r = answer else { throw TookTooLong() }
                 chunks.append(["ok": true,
                                "doc": ["kind": r.kind, "date": orNull(r.date), "issuer": orNull(r.issuer), "author": orNull(r.author), "title": orNull(r.title)],
                                "proposals": r.proposals.map(proposal)])
