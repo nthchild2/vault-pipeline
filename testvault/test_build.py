@@ -652,6 +652,71 @@ class Compare(unittest.TestCase):
         db.commit(); db.close()
         on = self.c.OnFile(path); self.addCleanup(on.close)
         return lambda kind, d='2026-10-02', **f: self.c.compare(dict(kind=kind, fields=f), d, on)
+    def taken(self, rows, f, d='2026-10-02', settle=None):
+        """A medication line compared with a treatments table holding rows (name, start, end, dose, how_often), then taken and applied as a
+        build applies it: (its verdict, what it says, the courses after, the conflicts listed)"""
+        C = load('pipeline/read/confirmed.py')
+        fd, path = tempfile.mkstemp(suffix='.sqlite', dir=self.t.name); os.close(fd)
+        db = sqlite3.connect(path)
+        db.executescript('''CREATE TABLE treatments (name, grp, kind, start, end, start_unknown, start_approx, end_approx, basis, note, dose, how_often, source_file);
+          CREATE TABLE confirmed_conflicts (kind, topic, on_file, document, source_file);''')
+        db.executemany("INSERT INTO treatments VALUES (?,'G','span',?,?,0,0,0,'reported',NULL,?,?,NULL)", rows); db.commit()
+        with self.c.OnFile(path) as on: p = dict(self.c.compare(dict(n=0, kind='medication', fields=f, quote='q'), d, on), settle=settle)
+        if C._changes_something(p): C._medication(C._Doc(db, dict(file='x.pdf', doc=dict(date=d))), p)
+        out = (p['compare'], p['says'], db.execute('SELECT name, start, end, dose, how_often FROM treatments ORDER BY start').fetchall(),
+               db.execute('SELECT kind, topic, on_file, document FROM confirmed_conflicts').fetchall())
+        db.close()
+        return out
+    def test_a_medication_line_writes_what_it_says(self):
+        """Every medication verdict says what a build writes for it, and a course on file that isn't running at the document's start is
+        never changed: a restart is a new course."""
+        L = ('Levothyroxine 25 µg', '2026-06-10', None, '25 µg', None)
+        F = ('Ferrous sulfate 325 mg', '2026-05-21', '2026-07-16', None, None)
+        D3 = ('Vitamin D3 2,000 IU', '2026-05-21', None, '2,000 IU', None)
+        M = [('Metformin 500 mg', '2026-01-01', '2026-12-31', '500 mg', None), ('Metformin 1000 mg', '2027-01-01', None, '1000 mg', None)]
+        levo = lambda **f: dict(name='Levotiroxina', start='2026-10-02', **f)
+        iron = lambda **f: dict(name='Sulfato ferroso', start='2026-10-02', **f)
+        restarted = 'Ferrous sulfate: restarted (on file ended 2026-07-16); starts 2026-10-02'
+        for why, got, want in (
+            ('new', self.taken([], dict(name='Bisoprolol', dose='2.5 mg', how_often='cada 24 h', start='2026-10-02', stop='2026-11-01')),
+             ('new', 'Bisoprolol: not on file; starts 2026-10-02, 2.5 mg, cada 24 h, until 2026-11-01', [('Bisoprolol 2.5 mg', '2026-10-02', '2026-11-01', '2.5 mg', 'cada 24 h')], [])),
+            ('matches', self.taken([L], levo(dose='25 µg')), ('matches', 'Levothyroxine: already on file from 2026-06-10', [L], [])),
+            ('upgrades', self.taken([L[:3] + (None, None)], levo(dose='25 µg', how_often='cada 24 h')),
+             ('upgrades', "Levothyroxine: dose 25 µg, cada 24 h (on file as 'Levothyroxine 25 µg', with no dose recorded)", [L[:3] + ('25 µg', 'cada 24 h')], [])),
+            # how often is written only where the course has none, so it is said only then
+            ('upgrades, how often on file', self.taken([L[:3] + (None, 'cada 12 h')], levo(dose='25 µg', how_often='cada 24 h')),
+             ('upgrades', "Levothyroxine: dose 25 µg (on file as 'Levothyroxine 25 µg', with no dose recorded)", [L[:3] + ('25 µg', 'cada 12 h')], [])),
+            ('changes, a new dose', self.taken([L], levo(dose='50 µg')),
+             ('changes', 'Levothyroxine: dose 50 µg (on file 25 µg); the 25 µg course ends 2026-10-01, and a new one starts 2026-10-02, 50 µg',
+              [L[:2] + ('2026-10-01',) + L[3:], ('Levothyroxine 50 µg', '2026-10-02', None, '50 µg', None)], [])),
+            ('a stop on a running course', self.taken([L], levo(dose='25 µg', stop='2026-11-01')),
+             ('changes', 'Levothyroxine: ends 2026-11-01 (on file open)', [L[:2] + ('2026-11-01',) + L[3:]], [])),
+            ('a restart with a dose and a stop', self.taken([F], iron(dose='325 mg', stop='2026-12-01')),
+             ('changes', f'{restarted}, 325 mg, until 2026-12-01', [F, ('Ferrous sulfate 325 mg', '2026-10-02', '2026-12-01', '325 mg', None)], [])),
+            ('a restart with a stop and no dose', self.taken([F], iron(how_often='cada 24 h', stop='2026-12-01')),
+             ('changes', f'{restarted}, cada 24 h, until 2026-12-01', [F, ('Ferrous sulfate', '2026-10-02', '2026-12-01', None, 'cada 24 h')], [])),
+            ('a restart with a dose and no stop', self.taken([F], iron(dose='325 mg')),
+             ('changes', f'{restarted}, 325 mg', [F, ('Ferrous sulfate 325 mg', '2026-10-02', None, '325 mg', None)], [])),
+            ('a restart with neither', self.taken([F], iron()), ('changes', restarted, [F, ('Ferrous sulfate', '2026-10-02', None, None, None)], [])),
+            # a course dated before the one on file, settled as the document says: a course of its own, until its stop or the day before
+            ('before a later course, with a stop', self.taken([D3], dict(name='Vitamina D3', dose='2,000 IU', start='2026-03-01', stop='2026-04-01'), '2026-03-01', 'document'),
+             ('disagrees', 'Vitamin D3: document dates it from 2026-03-01, but the record has it starting 2026-05-21; as the document says, a course that starts '
+              '2026-03-01, 2,000 IU, until 2026-04-01', [('Vitamin D3 2,000 IU', '2026-03-01', '2026-04-01', '2,000 IU', None), D3], [])),
+            ('before a later course, kept on file', self.taken([D3], dict(name='Vitamina D3', dose='2,000 IU', start='2026-03-01', stop='2026-04-01'), '2026-03-01', 'on_file')[2:],
+             ([D3], [])),
+            ('before a later course, no stop', self.taken([D3], dict(name='Vitamina D3', dose='2,000 IU', start='2026-03-01'), '2026-03-01', 'document'),
+             ('disagrees', 'Vitamin D3: document dates it from 2026-03-01, but the record has it starting 2026-05-21; as the document says, a course that starts '
+              '2026-03-01, 2,000 IU, until 2026-05-20', [('Vitamin D3 2,000 IU', '2026-03-01', '2026-05-20', '2,000 IU', None), D3], [])),
+            ('a new dose with a later course', self.taken(M, dict(name='Metformina', dose='850 mg', start='2026-10-02'), settle='document'),
+             ('disagrees', 'Metformin: document says 850 mg, the record has 500 mg from 2026-01-01 and a later course; as the document says, the 500 mg course '
+              'ends 2026-10-01, and a course that starts 2026-10-02, 850 mg, until 2026-12-31',
+              [M[0][:2] + ('2026-10-01',) + M[0][3:], ('Metformin 850 mg', '2026-10-02', '2026-12-31', '850 mg', None), M[1]], [])),
+            # a course on file from the same day with another dose: the same course, whose dose is the document's when settled so
+            ('a new dose the same day', self.taken([('Levothyroxine 25 µg', '2026-10-02', None, '25 µg', None)], levo(dose='50 µg', how_often='cada 24 h'), settle='document'),
+             ('disagrees', 'Levothyroxine: document says 50 µg, the record has 25 µg from the same day; as the document says, the course from 2026-10-02 is 50 µg, cada 24 h',
+              [('Levothyroxine 50 µg', '2026-10-02', None, '50 µg', 'cada 24 h')], [])),
+        ):
+            with self.subTest(why): self.assertEqual(got, want)
     def test_medication_rules(self):
         cm = self.small("""INSERT INTO treatments VALUES ('Levothyroxine 25 µg','Thyroid','span','2026-06-10',NULL,'25 µg',NULL),
           ('Ferrous sulfate 325 mg','S','span','2026-05-21','2026-07-16','325 mg',NULL),

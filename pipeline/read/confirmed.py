@@ -115,14 +115,19 @@ def _medication(D, p):
         later = [c[2] for c in courses if c[2] and c[2] > start]
         return stop or (_day_before(min(later)) if later else None)
 
-    if verdict == 'new':
+    # the course the review compared with, when it was running at the document's start: the only one a change ends or gives a stop
+    s_start, s_end = _day(snap.get('start')), _day(snap.get('end'))
+    running = verdict != 'new' and (s_start or '') <= start and (not s_end or s_end >= start)
+    if verdict == 'new' or verdict != 'upgrades' and not running:
+        # a course of its own: one not on file, a restart after a course that ended, or one before a course that starts later. A course
+        # on file that isn't running at its start is never changed
         same = [c for c in courses if c[2] == start]
         if same:
             if not _dose(same[0][4]) or not _dose(x.get('dose')) or _dose(same[0][4]) == _dose(x.get('dose')): return
             return D.clash('medication', same[0][1], same[0][4], x.get('dose'))
-        running = [c for c in courses if (c[2] or '') <= start and (not c[3] or c[3] >= start)]
-        if running:
-            c = running[-1]
+        on = [c for c in courses if (c[2] or '') <= start and (not c[3] or c[3] >= start)]
+        if on:
+            c = on[-1]
             return D.clash('medication', nm, f'{c[1]} from {c[2]}' + (f' until {c[3]}' if c[3] else ''), f'{full} from {start}')
         return course(until_next())
 
@@ -135,13 +140,19 @@ def _medication(D, p):
                     (x.get('dose'), x.get('how_often'), D.file, row[0]))
         return
 
-    # changes, or disagrees settled as the document says: the course on file ends, and a new one starts unless only a stop was given
-    s_start, s_end = _day(snap.get('start')), _day(snap.get('end'))
+    # changes, or disagrees settled as the document says, of the course running at the document's start: it ends the day before and a
+    # new one starts, unless only a stop was given (then that is its end)
     new_dose = _dose(x.get('dose')) and _dose(snap.get('dose')) and _dose(x.get('dose')) != _dose(snap.get('dose'))
     only_end = bool(stop) and not new_dose
-    running = (s_start or '') <= start and (not s_end or s_end >= start)
-    want = stop if only_end else _day_before(start) if running else s_end
+    want = stop if only_end else _day_before(start)
     if row is None: return D.clash('medication', snap.get('name') or nm, 'nothing', _until(want))
+    if new_dose and row[2] == start:
+        # a course from the same day is the document's own: its dose (with its name, how often and stop) as the document says
+        if _dose(row[4]) == _dose(x.get('dose')) and (not stop or row[3] == stop): return
+        if _dose(row[4]) != _dose(snap.get('dose')) or row[3] != s_end: return D.clash('medication', row[1], row[4], x.get('dose'))
+        con.execute('UPDATE treatments SET name=?, dose=?, how_often=coalesce(?,how_often), end=coalesce(?,end), source_file=coalesce(source_file,?) WHERE rowid=?',
+                    (full, x.get('dose'), x.get('how_often'), stop, D.file, row[0]))
+        return
     if want and row[2] and want < row[2]: return D.clash('medication', row[1], f'from {row[2]}', f'{full} from {start}')
     there = only_end or any(c[2] == start for c in courses if c[0] != row[0])
     if row[3] == want and there: return

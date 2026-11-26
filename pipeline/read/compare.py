@@ -89,7 +89,8 @@ def _snap(row, keys): return {k: row.get(k) for k in keys}
 
 
 def _medication(f, D, on):
-    """The verdict, and a line that names every field the build would write: a new course's start, dose, how often and stop."""
+    """The verdict, and a line that names every field the build would write: a new course's start, dose, how often and stop, and the end
+    it gives the course running at the document's start."""
     key = names.med_key(f.get('name'))
     nm = names.display('medication', key, f.get('name'))
     courses = on.courses(key)
@@ -107,13 +108,19 @@ def _medication(f, D, on):
         c = active[-1]
         have = f"{c['dose']}" if c['dose'] else 'no dose'
         if _dose(new_dose) and _dose(c['dose']) and _dose(new_dose) != _dose(c['dose']):
-            if after: return 'disagrees', snap(c), f'{nm}: document says {new_dose}, the record has {have} from {c["start"]} and a later course; as the document says, a course that {course(before_next)}'
-            return 'changes', snap(c), f'{nm}: dose {new_dose} (on file {have}); the {have} course ends {_day_before(D)}, and a new one {course()}'
+            # a course on file from the same day is the document's own course: settled as the document says, its dose is the document's
+            if c['start'] == D: return 'disagrees', snap(c), f'{nm}: document says {new_dose}, the record has {have} from the same day; as the document says, the course from {D} is {what}' + (f', until {stop}' if stop else '')
+            ends = f'the {have} course ends {_day_before(D)}'
+            if after: return 'disagrees', snap(c), f'{nm}: document says {new_dose}, the record has {have} from {c["start"]} and a later course; as the document says, {ends}, and a course that {course(before_next)}'
+            return 'changes', snap(c), f'{nm}: dose {new_dose} (on file {have}); {ends}, and a new one {course()}'
         if stop and c['end'] != stop: return 'changes', snap(c), f'{nm}: ends {stop} (on file {"open" if not c["end"] else "until " + c["end"]})'
         if _dose(new_dose) and not _dose(c['dose']):
-            # the course on file keeps its dose in its name only, which is never read for one: the person sees which course it is
-            return 'upgrades', snap(c), f"{nm}: dose {what} (on file as '{c['name']}', with no dose recorded)"
+            # the course on file keeps its dose in its name only, which is never read for one: the person sees which course it is. How
+            # often is written only where the course has none
+            said = ', '.join(x for x in (new_dose, None if c['how_often'] else f.get('how_often')) if x)
+            return 'upgrades', snap(c), f"{nm}: dose {said} (on file as '{c['name']}', with no dose recorded)"
         return 'matches', snap(c), f'{nm}: already on file from {c["start"]}'
+    # a course on file that isn't running at the document's start is never changed: the document's is a course of its own
     if after: return 'disagrees', snap(after[0]), f'{nm}: document dates it from {D}, but the record has it starting {after[0]["start"]}; as the document says, a course that {course(before_next)}'
     c = courses[-1]
     return 'changes', snap(c), f'{nm}: restarted (on file ended {c["end"]}); {course()}'
