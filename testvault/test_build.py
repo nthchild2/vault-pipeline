@@ -1272,13 +1272,22 @@ class ReadDocument(unittest.TestCase):
         with open(os.path.join(person, 'pipeline', 'docs_unique.json'), 'rb') as f: out['docs'] = f.read()
         return out
 
+    @staticmethod
+    def but_build_time(vault):
+        """the vault's fingerprint, with every row of _about but the build time ('built', the one key build_db.py writes a clock into)"""
+        out = fingerprint(vault)
+        db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+        out['_about'] = sorted(db.execute("SELECT key, value FROM _about WHERE key != 'built'").fetchall())
+        db.close()
+        return out
+
     @on_a_mac
     def test_a_failed_rebuild_of_the_vault_is_undone(self):
         """build_db.py fails after build2.py ran and after it rebuilt the vault from the new record: the undo puts the files back and
         builds the vault again from them, so it is as it was (but for the build time)"""
         with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
             vault, person, code, pdf, rev, ch, day, w = self.reviewed_receta(t)
-            before, vault_before = self.files(person), fingerprint(vault)
+            before, vault_before = self.files(person), self.but_build_time(vault)
             bd, real, once = os.path.join(code, 'loaders', 'build_db.py'), os.path.join(code, 'loaders', 'build_db_real.py'), os.path.join(t, 'fail-once')
             os.replace(bd, real); open(once, 'w').close()
             with open(bd, 'w', encoding='utf-8') as f:   # the real build, then a failure the first time only
@@ -1290,8 +1299,9 @@ class ReadDocument(unittest.TestCase):
             self.assertIn('Nothing was added', j['error']); self.assertNotIn('failed too', j['error'])   # the vault was built again
             self.assertFalse(os.path.exists(once))   # the vault was built from the new record before the failure
             self.assertEqual(self.files(person), before)
-            after = fingerprint(vault)
-            self.assertEqual(sorted(k for k in vault_before.keys() | after.keys() if vault_before.get(k) != after.get(k) and k != '_about'), [])
+            after = self.but_build_time(vault)
+            self.assertEqual(sorted(k for k in vault_before.keys() | after.keys() if vault_before.get(k) != after.get(k)), [])
+            self.assertIn(('build_state', 'done'), after['_about'])
 
     @on_a_mac
     def test_a_failed_add_changes_nothing(self):
