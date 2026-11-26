@@ -678,5 +678,61 @@ class Compare(unittest.TestCase):
         self.assertEqual(self.cmp('vital', d='2026-11-15', time='2026-11-15', systolic=118, diastolic=76)['compare'], 'new')
 
 
+class ReadDocument(unittest.TestCase):
+    """A document read into the record: what the person confirmed is kept in record/confirmed.json and built into the vault on top of the
+    hand-made record, which is never edited."""
+    def person(self, t):
+        """the made-up person in t: her vault, her folder and the code copy"""
+        os.environ['QUIET'] = '1'
+        vault = make.make(os.path.join(t, 'made-up'))
+        return vault, os.path.dirname(vault), os.path.join(t, 'made-up', 'code')
+
+    def rebuild(self, person, code):
+        """the stages the record feeds, run for the person as an add runs them"""
+        r = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'build_db.py'), 'record', 'docfacts', 'kept', 'sources', 'fts'],
+                           cwd=person, capture_output=True, text=True, env=dict(os.environ, VAULT_HOME=person))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_confirmed_entries_shape_the_record(self):
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            L = {'name': 'Levothyroxine 25 µg', 'start': '2026-06-10', 'end': None, 'dose': None}
+            F = {'name': 'Ferrous sulfate 325 mg', 'start': '2026-05-21', 'end': '2026-07-16', 'dose': None}
+            P = lambda n, kind, cmp, fields, on=None: dict(n=n, kind=kind, fields=fields, quote='q', found=True, compare=cmp, on_file=on, says=f'{kind} {n}')
+            doc = dict(kind='prescription', date='2026-10-02', issuer=None, author='Dra. Laura Méndez Ortiz', title='Receta médica')
+            entry = dict(file='Receta 2026-10-02.pdf', added='2026-11-25', doc=doc, text_source='pdf', dropped=0, kept=[dict(n=9, kind='finding', fields=dict(text='Paciente estable'), quote='Paciente estable', says='Paciente estable')], proposals=[
+                P(0, 'medication', 'upgrades', dict(name='Levotiroxina', dose='25 µg', how_often='cada 24 h', start='2026-10-02'), L),
+                P(1, 'medication', 'changes', dict(name='Sulfato ferroso', dose='325 mg', how_often='cada 24 h', start='2026-10-02'), F),
+                P(2, 'condition', 'new', dict(name='Deficiencia de vitamina D', status='active', since='2026-10-02')),
+                P(3, 'procedure', 'upgrades', dict(name='Apendicectomía', date='2009-03-12'), {'name': 'Appendectomy', 'date': '2009'}),
+                P(4, 'order', 'new', dict(test='TSH', date='2026-10-02')),
+                P(5, 'order', 'new', dict(test='Holter de 24 hrs', date='2026-10-02')),
+                P(6, 'vital', 'new', dict(time='2026-10-02', systolic=118, diastolic=76))],
+                choices=[dict(n=i, take=True) for i in range(7)])
+            with open(os.path.join(person, 'record', 'confirmed.json'), 'w', encoding='utf-8') as f: json.dump(dict(schema=1, documents=[entry], cleared_orders=[dict(test='Holter de 24 hrs', date='2026-10-02', cleared='2026-11-25')]), f, ensure_ascii=False)
+            self.rebuild(person, code)
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            q = lambda s, *a: db.execute(s, a).fetchall()
+            self.assertEqual(q("SELECT dose, how_often, end FROM treatments WHERE name='Levothyroxine 25 µg'"), [('25 µg', 'cada 24 h', None)])
+            self.assertEqual(q("SELECT name, grp, start, dose, source_file FROM treatments WHERE start='2026-10-02'"), [('Ferrous sulfate 325 mg', 'Supplements', '2026-10-02', '325 mg', 'Receta 2026-10-02.pdf')])
+            self.assertEqual(q("SELECT state, basis FROM conditions WHERE name='Deficiencia de vitamina D'"), [('active', 'documented')])
+            self.assertEqual(q("SELECT date FROM surgeries WHERE name='Appendectomy'"), [('2009-03-12',)])
+            self.assertEqual(dict(q("SELECT test, state FROM orders")), {'TSH': 'registered', 'Holter de 24 hrs': 'cleared'})
+            self.assertEqual(q("SELECT systolic, diastolic, source FROM vital_signs WHERE time='2026-10-02'"), [(118, 76, 'document')])
+            self.assertEqual(q("SELECT category FROM events WHERE source_file='Receta 2026-10-02.pdf'"), [('visit',)])
+            self.assertEqual(q("SELECT count(*), sum(verified) FROM doc_facts WHERE file='Receta 2026-10-02.pdf'"), [(8, 8)])
+            db.close()
+            # a hand edit after the confirmation: the hand value stays and the pair is listed
+            pf = os.path.join(person, 'profile.json')
+            with open(pf, encoding='utf-8') as f: p = json.load(f)
+            p['surgeries'][0]['date'] = '2010'
+            with open(pf, 'w', encoding='utf-8') as f: json.dump(p, f, ensure_ascii=False)
+            self.rebuild(person, code)
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            self.assertEqual(db.execute("SELECT date FROM surgeries WHERE name='Appendectomy'").fetchall(), [('2010',)])
+            self.assertEqual(db.execute("SELECT kind, on_file, document FROM confirmed_conflicts").fetchall(), [('procedure', '2010', '2009-03-12')])
+            db.close()
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

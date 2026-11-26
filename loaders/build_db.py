@@ -26,6 +26,8 @@ PIPE = os.path.join(ME, 'pipeline')   # files worked out from the originals
 sys.path.insert(0, os.path.join(HD, 'pipeline')); import originals   # the Apple export from its folder or its archive
 import importlib.util   # pipeline/read/quotes.py: the one squash every quote is checked with, loaded by its path
 _qs = importlib.util.spec_from_file_location('quotes', os.path.join(HD, 'pipeline', 'read', 'quotes.py')); quotes = importlib.util.module_from_spec(_qs); _qs.loader.exec_module(quotes)
+# pipeline/read/confirmed.py: what a person confirmed from the documents they added (record/confirmed.json), applied on top of the hand-made record
+_cs = importlib.util.spec_from_file_location('confirmed', os.path.join(HD, 'pipeline', 'read', 'confirmed.py')); confirmed = importlib.util.module_from_spec(_cs); _cs.loader.exec_module(confirmed)
 AH = in_originals('apple_health')
 AH_ZIP = in_originals('apple_health_zip')   # the archived export; route files can be read straight from it
 AH_EARLIER = in_originals('apple_health_earlier')   # records an earlier export held and the latest one no longer does, as small export-format files
@@ -366,7 +368,7 @@ def load_cpap():
 def load_record():
     drop('results', 'lab_reports', 'timeline', 'labs', 'events', 'conditions', 'treatments', 'treatment_effects', 'symptoms', 'reported_lists', 'followups', 'to_confirm', 'profile', 'studies', 'serology', 'catecholamines', 'documents', 'dicom_files', 'notes',
          'imaging_studies', 'imaging_series', 'imaging_extras', 'dental', 'vault_notes', 'care_team', 'profile_devices', 'surgeries',
-         'import_items', 'purchases', 'own_words', 'record_conflicts', 'record_corrections')
+         'import_items', 'purchases', 'own_words', 'record_conflicts', 'record_corrections', 'orders', 'confirmed_conflicts')
     C = json.load(open(os.path.join(PIPE, 'core_built.json')))
     # facts about the person that no data source holds on its own (edited by hand in profile.json)
     con.execute(FACTS); con.execute('DELETE FROM profile_facts WHERE key NOT LIKE ?', (APPLE_FACT + '%',))
@@ -403,14 +405,17 @@ def load_record():
     con.executemany('INSERT INTO dental VALUES (?,?,?,?,?,?)', [(k, v['dx'], v['tx'], v['kind'], dn.get('file'), f"{dn.get('dentist', '')} quote, {dn.get('date', 'undated').lower()}") for k, v in (dn.get('teeth') or {}).items()])
     con.executescript('''
     CREATE TABLE events (date TEXT, category TEXT, title TEXT, text TEXT, source_file TEXT, reported INTEGER);
-    CREATE TABLE conditions (name TEXT, since TEXT, status TEXT, reported INTEGER, state TEXT, basis TEXT, match TEXT, metrics TEXT);
-    CREATE TABLE treatments (name TEXT, grp TEXT, kind TEXT, start TEXT, end TEXT, start_unknown INTEGER, start_approx INTEGER, end_approx INTEGER, basis TEXT, note TEXT);
+    CREATE TABLE conditions (name TEXT, since TEXT, status TEXT, reported INTEGER, state TEXT, basis TEXT, match TEXT, metrics TEXT, source_file TEXT);
+    CREATE TABLE treatments (name TEXT, grp TEXT, kind TEXT, start TEXT, end TEXT, start_unknown INTEGER, start_approx INTEGER, end_approx INTEGER, basis TEXT, note TEXT,
+      dose TEXT, how_often TEXT, source_file TEXT);
     CREATE TABLE treatment_effects (treatment TEXT, treatment_order INTEGER, area TEXT, area_order INTEGER, effect TEXT, note TEXT);
     CREATE TABLE symptoms (area TEXT, area_order INTEGER, item TEXT, item_order INTEGER, context TEXT, note TEXT);
     CREATE TABLE reported_lists (kind TEXT, position INTEGER, text TEXT);
     CREATE TABLE followups (level TEXT, title TEXT, found TEXT, gap TEXT, ask TEXT, date TEXT, source_file TEXT, reported INTEGER, about TEXT, as_of TEXT);
     CREATE TABLE studies (date TEXT, type TEXT, name TEXT, result TEXT, source_file TEXT, state TEXT,
       image_id TEXT, image_title TEXT, modality TEXT, report_file TEXT, summary TEXT, has_report INTEGER, rot_dir TEXT, rot_n INTEGER, rot_label TEXT);
+    CREATE TABLE orders (test TEXT, by TEXT, date TEXT, source_file TEXT, state TEXT, registered_by TEXT, registered_on TEXT);
+    CREATE TABLE confirmed_conflicts (kind TEXT, topic TEXT, on_file TEXT, document TEXT, source_file TEXT);
     ''')
     # ---- every result in one table: numeric labs, word results, hand-read panels, email-only results
     con.execute("""CREATE TABLE results (id INTEGER PRIMARY KEY, date TEXT, panel TEXT, test TEXT, test_es TEXT, test_key TEXT, kind TEXT,
@@ -452,14 +457,15 @@ def load_record():
     # conditions: from the editable profile when it lists them, otherwise from the older build data
     PC = json.load(open(os.path.join(ME, 'profile.json'), encoding='utf-8')).get('conditions') if os.path.exists(os.path.join(ME, 'profile.json')) else None
     if PC:
-        con.executemany('INSERT INTO conditions VALUES (?,?,?,?,?,?,?,?)', [(c['name'], c.get('since'), c.get('status'), 1 if c.get('basis') == 'reported' else 0, c.get('state', 'active'), c.get('basis'),
-                                                                          json.dumps(c.get('match') or [], ensure_ascii=False), json.dumps(c.get('metrics') or [])) for c in PC])
+        con.executemany('INSERT INTO conditions VALUES (?,?,?,?,?,?,?,?,?)', [(c['name'], c.get('since'), c.get('status'), 1 if c.get('basis') == 'reported' else 0, c.get('state', 'active'), c.get('basis'),
+                                                                          json.dumps(c.get('match') or [], ensure_ascii=False), json.dumps(c.get('metrics') or []), None) for c in PC])
     else:
-        con.executemany('INSERT INTO conditions VALUES (?,?,?,?,?,?,?,?)', [(c['name'], c.get('since'), c.get('status'), 1 if c.get('reported') else 0, 'active', 'reported' if c.get('reported') else 'documented', '[]', '[]') for c in C['conditions']])
+        con.executemany('INSERT INTO conditions VALUES (?,?,?,?,?,?,?,?,?)', [(c['name'], c.get('since'), c.get('status'), 1 if c.get('reported') else 0, 'active', 'reported' if c.get('reported') else 'documented', '[]', '[]', None) for c in C['conditions']])
     T = C['tx']
-    for s in T['spans']: con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?)', (s['name'], s['grp'], 'span', s['a'], s.get('b'), int(bool(s.get('aOpen'))), int(bool(s.get('aApprox'))), int(bool(s.get('bApprox'))), s.get('src'), s.get('note')))
-    for s in T['points']: con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?)', (s['name'], s['grp'], 'point', s['d'], None, 0, 0, 0, s.get('src'), None))
-    for s in T.get('undated', []): con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?)', (s['name'], None, 'undated', None, None, 1, 0, 0, 'reported', s.get('note')))
+    # dose, how_often and source_file are filled only by confirmed entries (record/confirmed.json); hand-made courses keep their doses in their names
+    for s in T['spans']: con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (s['name'], s['grp'], 'span', s['a'], s.get('b'), int(bool(s.get('aOpen'))), int(bool(s.get('aApprox'))), int(bool(s.get('bApprox'))), s.get('src'), s.get('note'), None, None, None))
+    for s in T['points']: con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (s['name'], s['grp'], 'point', s['d'], None, 0, 0, 0, s.get('src'), None, None, None, None))
+    for s in T.get('undated', []): con.execute('INSERT INTO treatments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (s['name'], None, 'undated', None, None, 1, 0, 0, 'reported', s.get('note'), None, None, None))
     EFFECT = {'+': 'better', '-': 'worse', '~': 'mixed', '?': 'unclear', '0': 'none'}
     for i, row in enumerate(T.get('matrix', [])):
         for area, (sign, note) in row['cells'].items():
@@ -530,6 +536,10 @@ def load_record():
     con.executemany('INSERT INTO record_conflicts VALUES (?,?,?,?,?,?,?)', [(i, x['topic'], x['record'], x['imported'], x['left'], x.get('item'), x.get('settled')) for i, x in enumerate(I.get('conflicts', []))])
     con.execute('CREATE TABLE record_corrections (topic TEXT, was TEXT, now TEXT, basis TEXT, import_id TEXT)')
     con.executemany('INSERT INTO record_corrections VALUES (?,?,?,?,?)', [(x['topic'], x['was'], x['now'], x['basis'], x.get('item')) for x in I.get('corrected', [])])
+    # ---- what the person confirmed from the documents they added, on top of all the above: courses, conditions, surgeries, orders (open until a
+    # later result or study registers them), an event per document and its kind, date and title. A hand edit that disagrees is kept, and the
+    # pair listed in confirmed_conflicts
+    confirmed.apply_record(con, confirmed.load(REC))
     con.execute('CREATE INDEX ix_results ON results(test_key, date)'); con.execute('CREATE INDEX ix_events ON events(date)')
     log('record done', con.execute('SELECT count(*) FROM results').fetchone()[0], 'results')
 
@@ -602,6 +612,7 @@ def load_kept():
     con.execute('CREATE TABLE vital_signs (time TEXT, systolic REAL, diastolic REAL, pulse REAL, resp_rate REAL, temp_c REAL, weight_kg REAL, height_cm REAL, source TEXT, source_file TEXT, note TEXT)')
     for v in kept('vitals.json'):
         con.execute('INSERT INTO vital_signs VALUES (?,?,?,?,?,?,?,?,?,?,?)', (v['time'], v.get('systolic'), v.get('diastolic'), v.get('pulse'), v.get('resp_rate'), v.get('temp_c'), v.get('weight_kg'), v.get('height_cm'), v.get('source'), v.get('source_file'), v.get('note')))
+    confirmed.apply_vitals(con, confirmed.load(REC))   # readings from the documents the person added (source 'document')
     log('kept', con.execute('SELECT count(*) FROM contacts').fetchone()[0], 'contacts,', con.execute("SELECT count(*) FROM appointments WHERE source='sessions'").fetchone()[0], 'session dates')
 
 # ---------------------------------------------------------------- data sets prepared in the personal database (12 Nov 2026)
@@ -714,6 +725,10 @@ def load_docfacts():
                 con.execute('INSERT INTO doc_facts (file,doc_kind,date,type,text,fields,raw,raw_in,verified) VALUES (?,?,?,?,?,?,?,?,?)',
                             (f, d['kind'], x.get('date') or d.get('date'), x['type'], x['text'], json.dumps(x.get('fields') or {}, ensure_ascii=False), raw, where, 1 if where else 0))
                 nf += 1; nv += 1 if where else 0
+    # documents read into the record (record/confirmed.json): every line read, taken or not, its quote already found in the document's text.
+    # The totals are counted again so that they include them
+    confirmed.apply_docfacts(con, confirmed.load(REC))
+    nf, nv = con.execute('SELECT count(*), coalesce(sum(verified), 0) FROM doc_facts').fetchone()
     # documents with no hand extract: say where their content lives instead
     RC = {N(k): N(v) for k, v in work('labs', 'report_copies.json', empty={}).get('copies', {}).items()}
     lab = set()
