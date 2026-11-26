@@ -273,7 +273,11 @@
       "Índice de resistencia",
       "INDICE DE RESISTENCIA A LA INSULINA"
      ],
-     "es": "Índice de resistencia"
+     "es": "Índice de resistencia",
+     "inputs": [
+      "insulin",
+      "glucose"
+     ]
     },
     {
      "key": "uric",
@@ -287,7 +291,11 @@
     {
      "key": "c_homa",
      "name": "HOMA-IR",
-     "printed": []
+     "printed": [],
+     "inputs": [
+      "insulin",
+      "glucose"
+     ]
     }
    ]
   },
@@ -345,7 +353,11 @@
       "Colesterol no-HDL",
       "COLESTEROL NOHDL"
      ],
-     "es": "Colesterol no HDL"
+     "es": "Colesterol no HDL",
+     "inputs": [
+      "chol",
+      "hdl"
+     ]
     },
     {
      "key": "ldlhdl",
@@ -356,7 +368,11 @@
       "RELACION COLESTEROL LDL/HDL",
       "RELACION LDL/COLESTEROL HDL"
      ],
-     "es": "Relación LDL/HDL"
+     "es": "Relación LDL/HDL",
+     "inputs": [
+      "ldl",
+      "hdl"
+     ]
     },
     {
      "key": "tghdlr",
@@ -364,7 +380,11 @@
      "printed": [
       "Relación TG/HDL"
      ],
-     "es": "Relación TG/HDL"
+     "es": "Relación TG/HDL",
+     "inputs": [
+      "tg",
+      "hdl"
+     ]
     },
     {
      "key": "athero",
@@ -375,7 +395,11 @@
       "INDICE ATEROGENIC",
       "INDICE DE RIESGO ATEROGENIC"
      ],
-     "es": "Índice aterogénico"
+     "es": "Índice aterogénico",
+     "inputs": [
+      "chol",
+      "hdl"
+     ]
     },
     {
      "key": "lipids",
@@ -397,12 +421,20 @@
     {
      "key": "c_tghdl",
      "name": "Triglyceride/HDL ratio",
-     "printed": []
+     "printed": [],
+     "inputs": [
+      "tg",
+      "hdl"
+     ]
     },
     {
      "key": "c_nonhdl",
      "name": "Non-HDL cholesterol",
-     "printed": []
+     "printed": [],
+     "inputs": [
+      "chol",
+      "hdl"
+     ]
     },
     {
      "key": "sdldl",
@@ -451,7 +483,11 @@
      "printed": [
       "Relación AST/ALT"
      ],
-     "es": "Relación AST/ALT"
+     "es": "Relación AST/ALT",
+     "inputs": [
+      "ast",
+      "alt"
+     ]
     },
     {
      "key": "ggt",
@@ -542,12 +578,21 @@
      "printed": [
       "Relación A/G"
      ],
-     "es": "Relación A/G"
+     "es": "Relación A/G",
+     "inputs": [
+      "alb",
+      "glob"
+     ]
     },
     {
      "key": "c_fib4",
      "name": "FIB-4 liver scarring score",
-     "printed": []
+     "printed": [],
+     "inputs": [
+      "ast",
+      "alt",
+      "plt"
+     ]
     }
    ]
   },
@@ -589,7 +634,11 @@
       "Relación BUN/creat",
       "Relación BUN/creatinina"
      ],
-     "es": "Relación BUN/creatinina"
+     "es": "Relación BUN/creatinina",
+     "inputs": [
+      "bun",
+      "creat"
+     ]
     },
     {
      "key": "egfr",
@@ -599,12 +648,18 @@
       "Tasa de filtración glomerular estimada",
       "TASA DE FILTRACION"
      ],
-     "es": "Filtración glomerular"
+     "es": "Filtración glomerular",
+     "inputs": [
+      "creat"
+     ]
     },
     {
      "key": "c_egfr",
      "name": "Kidney filtration (eGFR)",
-     "printed": []
+     "printed": [],
+     "inputs": [
+      "creat"
+     ]
     }
    ]
   },
@@ -695,7 +750,11 @@
       "Porcentaje de saturación de Hierro",
       "% de saturación de transferrina"
      ],
-     "es": "Saturación de transferrina"
+     "es": "Saturación de transferrina",
+     "inputs": [
+      "fe",
+      "tibc"
+     ]
     },
     {
      "key": "ferritin",

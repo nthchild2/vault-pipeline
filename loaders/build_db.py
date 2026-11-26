@@ -406,7 +406,7 @@ def load_record():
     CREATE TABLE treatment_effects (treatment TEXT, treatment_order INTEGER, area TEXT, area_order INTEGER, effect TEXT, note TEXT);
     CREATE TABLE symptoms (area TEXT, area_order INTEGER, item TEXT, item_order INTEGER, context TEXT, note TEXT);
     CREATE TABLE reported_lists (kind TEXT, position INTEGER, text TEXT);
-    CREATE TABLE followups (level TEXT, title TEXT, found TEXT, gap TEXT, ask TEXT, date TEXT, source_file TEXT, reported INTEGER);
+    CREATE TABLE followups (level TEXT, title TEXT, found TEXT, gap TEXT, ask TEXT, date TEXT, source_file TEXT, reported INTEGER, about TEXT, as_of TEXT);
     CREATE TABLE studies (date TEXT, type TEXT, name TEXT, result TEXT, source_file TEXT, state TEXT,
       image_id TEXT, image_title TEXT, modality TEXT, report_file TEXT, summary TEXT, has_report INTEGER, rot_dir TEXT, rot_n INTEGER, rot_label TEXT);
     ''')
@@ -468,7 +468,7 @@ def load_record():
             con.execute('INSERT INTO symptoms VALUES (?,?,?,?,?,?)', (g['area'], i, item, j, g.get('why'), g.get('note')))
     for key, kind in (('goals', 'goal'), ('wanted', 'test_wanted'), ('hypotheses', 'idea'), ('discussed', 'discussed'), ('unknowns', 'unknown')):
         con.executemany('INSERT INTO reported_lists VALUES (?,?,?)', [(kind, i, x) for i, x in enumerate(T.get(key, []))])
-    con.executemany('INSERT INTO followups VALUES (?,?,?,?,?,?,?,?)', [(f['level'], f['title'], f.get('found'), f.get('gap'), f.get('ask'), f.get('date'), f.get('file'), 1 if f.get('reported') else 0) for f in C['followup']])
+    con.executemany('INSERT INTO followups VALUES (?,?,?,?,?,?,?,?,?,?)', [(f['level'], f['title'], f.get('found'), f.get('gap'), f.get('ask'), f.get('date'), f.get('file'), 1 if f.get('reported') else 0, json.dumps(f['about']) if f.get('about') else None, f.get('as_of')) for f in C['followup']])
     con.executemany('INSERT INTO studies (date, type, name, result, source_file, state) VALUES (?,?,?,?,?,?)', [(s.get('d'), s.get('type'), s.get('name'), s.get('result'), s.get('file'), s.get('state')) for s in C['studies']])
     attach_scans(C['img']['studies'])
     # documents with full extracted text (the list already leaves out ID, bank and payment files)
@@ -538,7 +538,8 @@ def catalogue_results():
     without regard to case. A panel with printed_under takes a printed name only from results a report printed under one of those headings,
     for a name that means another test elsewhere. std_rank orders panels and the tests in them as the catalogue lists them. The catalogue's
     panels are kept in lab_panels, with the ones the app draws as tables of their own ('show')."""
-    drop('lab_panels'); con.execute('CREATE TABLE lab_panels (name TEXT PRIMARY KEY, rank INTEGER, show TEXT, tests INTEGER)')
+    drop('lab_panels', 'lab_tests'); con.execute('CREATE TABLE lab_panels (name TEXT PRIMARY KEY, rank INTEGER, show TEXT, tests INTEGER)')
+    con.execute('CREATE TABLE lab_tests (key TEXT PRIMARY KEY, panel TEXT, name TEXT, read INTEGER, inputs TEXT)')
     if not os.path.exists(CATALOGUE): return
     K = json.load(open(CATALOGUE, encoding='utf-8')); words = {k.lower(): v for k, v in K.get('values', {}).items()}
     by_key, by_name = {}, {}
@@ -547,6 +548,7 @@ def catalogue_results():
         con.execute('INSERT INTO lab_panels VALUES (?,?,?,?)', (panel['name'], i, panel.get('show'), len(panel['tests'])))
         for j, t in enumerate(panel['tests']):
             entry = (t['key'], t['name'], panel['name'], i * 1000 + j)
+            con.execute('INSERT INTO lab_tests VALUES (?,?,?,?,?)', (t['key'], panel['name'], t['name'], 0 if t.get('read') is False else 1, json.dumps(t['inputs']) if t.get('inputs') else None))
             by_key[t['key']] = entry
             for n in [t['name'], *t.get('printed', [])]: by_name.setdefault(n.strip().lower(), []).append((entry, under))
     out, missed = [], []

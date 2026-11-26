@@ -260,8 +260,11 @@ def record(hd):
     write_json(os.path.join(hd, 'record', 'record.json'), dict(edits=[
         dict(section='followup', add=[
             dict(level='follow', title='Repeat TSH and free T4', found='TSH 4.9 µUI/mL on 20 Oct 2026, above the range, on levothyroxine 25 µg', gap='The dose has not been reviewed since',
-                 ask='Whether to raise the dose, and when to repeat the test', date='2026-10-20', file=lab3),
+                 ask='Whether to raise the dose, and when to repeat the test', date='2026-10-20', file=lab3,
+                 about=['lab:tsh', 'lab:ft4'], as_of='2026-10-20'),
+            dict(level='track', title='An old lab note', found='Made up, to be removed'),
             dict(level='track', title='Thyroid nodule, 4 mm', found='TI-RADS 2 on the June 2026 ultrasound', gap='No follow-up scan is planned', ask='Whether one is needed', date='2026-06-03', file=echo)]),
+        dict(section='followup', match={'title^': 'An old lab note'}, remove=True, why='The rules cover it now'),
         dict(section='timeline', add=[
             dict(d='2026-05-20', cat='visit', title='Internal medicine visit', text='Afternoon tiredness. Started on iron and vitamin D; levothyroxine from 10 June.', file=note),
             dict(d='2026-06-03', cat='study', title='Thyroid ultrasound', text='A 4 mm nodule with benign features.', file=echo),
