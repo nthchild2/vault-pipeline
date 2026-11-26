@@ -5,7 +5,7 @@
 
 Two vaults: the made-up person from make.py, and a person with no data and no record. Bitácora's own tests open every screen on both.
 """
-import os, sys, glob, json, shutil, hashlib, sqlite3, zipfile, tempfile, subprocess, unittest, importlib.util
+import os, sys, glob, json, time, shutil, signal, hashlib, sqlite3, zipfile, tempfile, subprocess, unittest, importlib.util
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -739,8 +739,8 @@ class ReadDocument(unittest.TestCase):
                 P('medication', 'Sulfato ferroso 325 mg cada 24 h', name='Sulfato ferroso', dose='325 mg', howOften='cada 24 h'),
                 P('condition', 'hipotiroidismo subclínico', name='hipotiroidismo subclínico', status='active'),
                 P('condition', 'Deficiencia de vitamina D', name='Deficiencia de vitamina D', status='active'),
-                P('vital', 'TA 118/76', systolic=118, diastolic=76),
-                P('vital', f'Peso {kg} kg', weightKg=kg),
+                P('vital', f'TA 118/76. Peso {kg} kg.', systolic=118, diastolic=76),   # two readings from one line: both are kept
+                P('vital', f'TA 118/76. Peso {kg} kg.', weightKg=kg),
                 P('procedure', 'apendicectomía el 12/03/2009', name='Apendicectomía', date='12/03/2009'),   # a date as a reader may give it
                 P('order', 'Solicito TSH y T4 libre', test='TSH'),
                 P('order', 'Holter de 24 hrs', test='Holter de 24 hrs'),
@@ -993,6 +993,97 @@ class ReadDocument(unittest.TestCase):
                 self.assertEqual((rc, j['known'], j['same_as'], j['left_out_before']), (0, True, 'Receta.pdf', 1), how)
                 self.assertEqual(len(j['proposals']), len(first['proposals']) - 1, how)
                 self.assertNotIn('Levotiroxina', [p['fields'].get('name') for p in j['proposals']], how)
+
+    @on_a_mac
+    def test_a_document_already_in_the_vault_is_known(self):
+        """one of Elena's own documents, chosen again under another name, is known by the text the vault keeps for it; another by the bytes
+        of its original, listed in docs_unique.json. Neither was added by this command, so nothing was left out of it"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            note = 'Consulta medicina interna 2026-05-20.pdf'
+            with open(os.path.join(person, 'pipeline', 'txt', note + '.txt'), encoding='utf-8') as f: pdf = self.pdf_of(t, f.read(), 'nota')
+            reading = dict(available=True, reason=None, chunks=[dict(ok=True, doc=dict(kind='clinical note', date='2026-05-20'), proposals=[
+                dict(kind='condition', name='hipotiroidismo subclínico', status='active', quote='hipotiroidismo subclínico')])])
+            rc, j = self.read(t, person, code, pdf, reading, '--review')
+            self.assertEqual((rc, j['known'], j['same_as'], j['left_out_before'], len(j['proposals'])), (0, True, note, 0, 1), j)
+            day, kg = self.scale_day(vault)
+            rx = self.pdf_of(t, self.prescription(day, kg), 'receta')
+            rc, j = self.read(t, person, code, rx, self.reading(day, kg), '--review')
+            self.assertEqual((rc, j['known'], j['same_as']), (0, False, None), j)
+            shutil.copy(rx, os.path.join(person, 'originals', 'Receta vieja.pdf'))
+            listed = os.path.join(person, 'pipeline', 'docs_unique.json')
+            with open(listed, encoding='utf-8') as f: rows = json.load(f)
+            with open(listed, 'w', encoding='utf-8') as f: json.dump(rows + [['Receta vieja.pdf', 1, 1, 300, 'Receta médica.']], f, ensure_ascii=False)
+            rc, j = self.read(t, person, code, rx, self.reading(day, kg), '--review')
+            self.assertEqual((rc, j['known'], j['same_as'], j['left_out_before']), (0, True, 'Receta vieja.pdf', 0), j)
+
+    @on_a_mac
+    def test_the_document_s_date_and_lines_that_say_too_little(self):
+        """a date read as DD/MM/YYYY is turned around, and --date replaces it; a proposal without what it is about, or of a kind the reader
+        isn't asked for, is kept as a note"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault)
+            pdf = self.pdf_of(t, self.prescription(day, kg), 'receta')
+            reading = self.reading(day, kg); c = reading['chunks'][0]
+            c['doc']['date'] = f'{day[8:10]}/{day[5:7]}/{day[:4]}'
+            c['proposals'] += [dict(kind='medication', dose='325 mg', quote='Sulfato ferroso 325 mg cada 24 h'),   # no name
+                               dict(kind='allergy', text='Sin alergias conocidas', quote='sin datos de alarma'),   # not a kind
+                               dict(kind='vital', quote='TA 118/76')]   # no value
+            rc, j = self.read(t, person, code, pdf, reading, '--review')
+            self.assertEqual((rc, j['doc']['date'], len(j['proposals'])), (0, day, 9), j)
+            self.assertEqual([(k['n'], k['kind'], k['fields']['text']) for k in j['kept']],
+                             [(9, 'finding', 'Paciente estable, sin datos de alarma'), (10, 'note', 'Sulfato ferroso 325 mg cada 24 h'),
+                              (11, 'note', 'Sin alergias conocidas'), (12, 'note', 'TA 118/76')])
+            rc, j = self.read(t, person, code, pdf, reading, '--review', '--date', '2026-10-20')
+            self.assertEqual((rc, j['doc']['date'], j['proposals'][0]['fields']['start']), (0, '2026-10-20', '2026-10-20'), j)
+
+    @on_a_mac
+    def test_a_reading_with_no_part_read_is_an_error_and_is_not_kept(self):
+        """when the model read none of the parts, the review says so (not that the date is missing), and the reading isn't saved, so the
+        next review asks the model again"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault)
+            pdf, saved = self.pdf_of(t, self.prescription(day, kg), 'receta'), os.path.join(t, 'saved.json')
+            failed = dict(available=True, reason=None, chunks=[dict(ok=False, error='The model declined this part.'), dict(ok=False, error='refused')])
+            rc, j = self.read(t, person, code, pdf, failed, '--review', '--reading', saved)
+            self.assertEqual((rc, j), (1, {'error': 'None of the document could be read: The model declined this part.'}))
+            self.assertFalse(os.path.exists(saved))
+            rc, j = self.read(t, person, code, pdf, self.reading(day, kg), '--review', '--reading', saved)
+            self.assertEqual((rc, len(j['proposals'])), (0, 9), j); self.assertTrue(os.path.exists(saved))
+
+    @on_a_mac
+    def test_a_stop_during_the_lab_check_stops_the_review(self):
+        """the app stops a review (SIGTERM) while the lab reader runs: the review ends there with an error and the document isn't read; the
+        lab reader is stopped the same way, so it removes its own temporary folder"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault)
+            pdf, its, saved = self.pdf_of(t, self.prescription(day, kg), 'receta'), os.path.join(t, 'lab-report-tmp'), os.path.join(t, 'saved.json')
+            with open(os.path.join(code, 'loaders', 'add_lab_report.py'), 'w', encoding='utf-8') as f:   # a lab reader that takes its time
+                f.write("import os, sys, time, shutil, signal\nsignal.signal(signal.SIGTERM, lambda *a: sys.exit('stopped'))\n"
+                        f"d = {its!r}; os.makedirs(d)\ntry: time.sleep(60)\nfinally: shutil.rmtree(d)\n")
+            reading = os.path.join(t, 'reading.json')
+            with open(reading, 'w', encoding='utf-8') as f: json.dump(self.reading(day, kg), f, ensure_ascii=False)
+            p = subprocess.Popen([sys.executable, '-I', os.path.join(code, 'loaders', 'read_document.py'), pdf, '--review', '--json', '--reading', saved],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, VAULT_HOME=person, VAULT_READER=f'fixed:{reading}'))
+            for _ in range(300):
+                if os.path.isdir(its) or p.poll() is not None: break
+                time.sleep(0.1)
+            self.assertTrue(os.path.isdir(its), 'the lab reader never started')
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=60)
+            self.assertEqual((p.returncode, out), (1, json.dumps({'error': 'Stopped before the document was read.'}) + '\n'), err)
+            self.assertFalse(os.path.exists(its)); self.assertFalse(os.path.exists(saved))
+
+    @on_a_mac
+    def test_a_lab_report_that_gives_no_sample_date_is_still_a_lab_report(self):
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            nodate = self.pdf_of(t, REPORT.replace('Fecha Toma: 15/11/2026 08:10:00AM\n', ''), 'nodate')
+            rc, j = self.read(t, person, code, nodate, self.reading('2026-11-15', 60), '--review')
+            self.assertEqual((rc, j), (0, dict(lab=True, name='nodate.pdf')))
 
     @on_a_mac
     def test_a_lab_report_is_handed_to_the_lab_flow(self):
