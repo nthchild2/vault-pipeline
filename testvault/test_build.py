@@ -538,6 +538,22 @@ class Quotes(unittest.TestCase):
         self.assertFalse(q.found('Metformina 850 mg', text))
         self.assertFalse(q.found('   ', text))
 
+    def test_dates_and_numbers_in_a_quote(self):
+        """a date counts only when the quote writes it, in any usual form, day first; a number in any of its forms"""
+        q = load('pipeline/read/quotes.py')
+        for day, quote in [('2024-05-16', 'del 16/05/2024'), ('2024-05-16', '16-05-24'), ('2024-05-16', 'el 16 de mayo de 2024'), ('2024-05-16', '16-may-2024'),
+                           ('2024-05-16', 'May 16, 2024'), ('2024-05-16', '2024-05-16'), ('2024-05-16', '05/16/2024'),   # month first only when it can't be day first
+                           ('2024-07-06', '06- 07-24'), ('2024-05', 'mayo 2024'), ('2024-05', 'mayo de 2024'), ('2024-05', '05/2024'),
+                           ('2024-05', 'el 16/05/2024'), ('2024', 'desde 2024'), ('2024-05-16', 'cita el 16 de mayo')]:   # (the year given: the document's)
+            self.assertTrue(q.date_in(day, quote, 2024), (day, quote))
+        for day, quote in [('2024-05-16', 'Rybelsus 3 mg, cita siguiente mes'),   # Task 13: the next visit read as a stop date
+                           ('2024-06-07', '06/07/2024'), ('2024-05-16', 'mayo 2024'), ('2015-04-01', 'Colecistectomía en 2015'),
+                           ('2024-05-16', 'TA 120/80, FC 16, 05 2024'), ('2024-05-16', 'cita el 16 de mayo')]:
+            self.assertFalse(q.date_in(day, quote, 2023 if 'cita' in quote else 2024), (day, quote))
+        self.assertEqual(q.numbers('TA 118/76. Peso 70,5 kg; T 36.7; 1,000 UI; Talla 1.80 m'), [118, 76, 70.5, 36.7, 1000, 1.8])
+        self.assertTrue(q.number_in(70, 'Peso 70.0 kg')); self.assertTrue(q.number_in(36.7, 'Temp 36,7'))
+        self.assertFalse(q.number_in(110, 'Peso 110.5')); self.assertFalse(q.number_in(None, 'Peso 110'))
+
     def test_build_db_uses_the_same_squash(self):
         with open(os.path.join(make.CODE, 'loaders', 'build_db.py'), encoding='utf-8') as f: src = f.read()
         self.assertIn('quotes.py', src)
@@ -772,8 +788,7 @@ class ReadDocument(unittest.TestCase):
                 P('medication', 'Sulfato ferroso 325 mg cada 24 h', name='Sulfato ferroso', dose='325 mg', howOften='cada 24 h'),
                 P('condition', 'hipotiroidismo subclínico', name='hipotiroidismo subclínico', status='active'),
                 P('condition', 'Deficiencia de vitamina D', name='Deficiencia de vitamina D', status='active'),
-                P('vital', f'TA 118/76. Peso {kg} kg.', systolic=118, diastolic=76),   # two readings from one line: both are kept
-                P('vital', f'TA 118/76. Peso {kg} kg.', weightKg=kg),
+                P('vital', f'TA 118/76. Peso {kg} kg.', systolic=118, diastolic=76, weightKg=kg),   # two kinds of reading: a proposal for each
                 P('procedure', 'apendicectomía el 12/03/2009', name='Apendicectomía', date='12/03/2009'),   # a date as a reader may give it
                 P('order', 'Solicito TSH y T4 libre', test='TSH'),
                 P('order', 'Holter de 24 hrs', test='Holter de 24 hrs'),
@@ -1118,6 +1133,128 @@ class ReadDocument(unittest.TestCase):
             self.assertEqual((rc, j['doc']['date'], j['proposals'][0]['fields']['start']), (0, '2026-10-20', '2026-10-20'), j)
 
     @on_a_mac
+    def test_what_a_quote_does_not_write_is_not_taken(self):
+        """Task 13's faults, on a prescription: a date, a dose or a vital's value the proposal's quote doesn't write is cleared (a start
+        falls back to the document's date; a stop, a since and a procedure's date become none), and a vital left with no value is left out
+        and counted. A vital of two kinds is a proposal for each: a new blood pressure beside a weight already on file is new. A procedure
+        from the history stays undated. The review names every field a new course writes, and the record names what the catalogue knows
+        by its name"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault)
+            text = (f'Receta médica. Fecha: {day[8:10]}/{day[5:7]}/{day[:4]}. Dr. Vela Vizcaíno, cardiología.\nRybelsus 3 mg cada 24 h, cita siguiente mes.\n'
+                    'Atorvastatina 20 mg cada 24 h hasta el 31/12/2026.\nOzempic, Negazguiento.\n'
+                    f'TA 118/76. Peso {kg} kg.\nTalla 1.65 m. Temp 36,7.\nDx: Dislipidemia desde 2017. Hipertensión arterial sistémica.\n'
+                    'Intervenido para cirugía de amígdalas.')
+            pdf = self.pdf_of(t, text, 'receta-vela')
+            P = lambda kind, quote, **f: dict(kind=kind, **f, quote=quote)
+            reading = dict(available=True, reason=None, chunks=[dict(ok=True, doc=dict(kind='prescription', date=day, author='Dr. Vela Vizcaíno'), proposals=[
+                P('medication', 'Rybelsus 3 mg cada 24 h, cita siguiente mes', name='Rybelsus', dose='3 mg', howOften='cada 24 h', start='2024-04-01', stop='2024-05-16'),
+                P('medication', 'Atorvastatina 20 mg cada 24 h hasta el 31/12/2026', name='Atorvastatina', dose='40 mg', howOften='cada 24 h', stop='2026-12-31'),
+                P('medication', 'Ozempic, Negazguiento', name='Ozempic', dose='Negazguiento'),
+                P('vital', f'TA 118/76. Peso {kg} kg.', systolic=118, diastolic=76, weightKg=kg),
+                P('vital', 'Talla 1.65 m. Temp 36,7.', heightCm=165, tempC=36.7, pulse=80),   # the pulse isn't in its quote
+                P('vital', 'Talla 1.65 m. Temp 36,7.', pulse=119),                             # nor here: nothing is left of it
+                P('condition', 'Dx: Dislipidemia desde 2017.', name='Dislipidemia', status='active', since='2017'),
+                P('condition', 'Hipertensión arterial sistémica', name='Hipertensión arterial sistémica', status='active', since='2015-03-02'),
+                P('procedure', 'Intervenido para cirugía de amígdalas', name='Amigdalectomía')])])
+            rc, j = self.read(t, person, code, pdf, reading, '--review')
+            self.assertEqual(rc, 0, j)
+            self.assertEqual(j['dropped'], 1)
+            by = {(p['kind'], p['fields'].get('name')): p for p in j['proposals']}
+            ry, at, oz = by['medication', 'Rybelsus'], by['medication', 'Atorvastatina'], by['medication', 'Ozempic']
+            self.assertEqual((ry['fields']['start'], ry['fields']['stop'], ry['fields']['dose']), (day, None, '3 mg'))
+            self.assertEqual(ry['says'], f'Semaglutide: not on file; starts {day}, 3 mg, cada 24 h')
+            self.assertEqual((at['fields']['dose'], at['fields']['start'], at['fields']['stop']), (None, day, '2026-12-31'))
+            self.assertEqual(at['says'], f'Atorvastatin: not on file; starts {day}, cada 24 h, until 2026-12-31')
+            self.assertEqual((oz['compare'], oz['fields']['dose']), ('new', None))
+            vitals = [(p['compare'], {k: v for k, v in p['fields'].items() if v is not None and k != 'time'}) for p in j['proposals'] if p['kind'] == 'vital']
+            self.assertEqual(vitals, [('new', dict(systolic=118, diastolic=76)), ('matches', dict(weight_kg=kg)), ('new', dict(temp_c=36.7)), ('new', dict(height_cm=165))])
+            self.assertEqual(len({p['n'] for p in j['proposals']}), len(j['proposals']))
+            self.assertEqual([by['condition', n]['fields']['since'] for n in ('Dislipidemia', 'Hipertensión arterial sistémica')], ['2017', None])
+            tonsils = by['procedure', 'Amigdalectomía']
+            self.assertEqual((tonsils['fields']['date'], tonsils['says']), (None, 'Tonsillectomy: not on file; date unknown'))
+            rc, a = self.add(t, person, code, pdf, j, dict(doc=j['doc'], choices=[dict(n=p['n'], take=True) for p in j['proposals']]))
+            self.assertEqual(rc, 0, a)
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True); q = lambda sql: db.execute(sql).fetchall()
+            self.assertEqual(q("SELECT name, grp, start, end, dose FROM treatments WHERE source_file='receta-vela.pdf' ORDER BY name"),
+                             [('Atorvastatin', 'Cardiometabolic', day, '2026-12-31', None), ('Semaglutide 3 mg', 'Weight', day, None, '3 mg')])
+            self.assertEqual(q("SELECT name, since, state FROM conditions WHERE source_file='receta-vela.pdf' ORDER BY name"),
+                             [('Dyslipidemia', '2017', 'active'), ('Hypertension', None, 'active')])
+            self.assertEqual(q("SELECT name, date FROM surgeries WHERE source_file='receta-vela.pdf'"), [('Tonsillectomy', None)])
+            self.assertEqual(q("SELECT systolic, diastolic, temp_c, weight_kg, height_cm FROM vital_signs WHERE source_file='receta-vela.pdf' ORDER BY rowid"),
+                             [(118, 76, None, None, None), (None, None, 36.7, None, None), (None, None, None, None, 165.0)])   # the weight was on file
+            db.close()
+
+    @on_a_mac
+    def test_an_imaging_report_a_note_with_one_lab_line_and_a_procedure_report(self):
+        """An imaging report's conditions quoted from what it saw (its Hallazgos, before its Impresión) are findings, whatever kind the
+        reader gives it; its impression's stay. A clinical note with one lab line is read, not handed to Labs, and its history stays
+        conditions; a short report with a reference-range column is handed over; a referral is no such mark. A procedure report's
+        procedure takes the document's date"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            P = lambda kind, quote, **f: dict(kind=kind, **f, quote=quote)
+            one = lambda kind, day, *ps: dict(available=True, reason=None, chunks=[dict(ok=True, doc=dict(kind=kind, date=day), proposals=list(ps))])
+            ct = self.pdf_of(t, 'Tomografía de abdomen. Fecha: 10/10/2024. Dr. Ramos, radiología.\nTécnica: cortes axiales con contraste.\nHallazgos:\n'
+                             'Hígado de tamaño normal con esteatosis leve.\nRiñones sin alteraciones.\nImpresión diagnóstica:\nEsteatosis hepática leve.', 'tac')
+            rc, j = self.read(t, person, code, ct, one('clinical note', '2024-10-10',
+                P('condition', 'Hígado de tamaño normal con esteatosis leve.', name='Esteatosis', status='active'),
+                P('condition', 'Riñones sin alteraciones', name='Riñones', status='active'),
+                P('condition', 'Esteatosis hepática leve', name='Esteatosis hepática leve', status='active')), '--review')
+            self.assertEqual(rc, 0, j)
+            self.assertEqual([(p['kind'], p['says']) for p in j['proposals']], [('condition', 'Fatty liver: not on file (active), since 2024-10-10')])
+            self.assertEqual([(k['kind'], k['says']) for k in j['kept']], [('finding', 'Hígado de tamaño normal con esteatosis leve.'), ('finding', 'Riñones sin alteraciones')])
+            note = ['Consulta de medicina interna. Fecha: 15/11/2026. Dra. Laura Méndez Ortiz.', 'Antecedentes: hipertensión arterial sistémica.',
+                    'Glucosa 98 mg/dL', 'Dx: resistencia a la insulina.', 'Plan: metformina 850 mg cada 12 h.']
+            ps = [P('condition', 'Antecedentes: hipertensión arterial sistémica.', name='Hipertensión arterial sistémica', status='active'),
+                  P('condition', 'Dx: resistencia a la insulina.', name='Resistencia a la insulina', status='active'),
+                  P('medication', 'metformina 850 mg cada 12 h', name='Metformina', dose='850 mg', howOften='cada 12 h')]
+            for extra in ([], ['Se envía hoja de referencia a segundo nivel.']):
+                pdf = self.pdf_of(t, '\n'.join(note + extra), f'nota-{len(extra)}')
+                lab = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'add_lab_report.py'), pdf, '--json', '--date', '2026-11-15'],
+                                     capture_output=True, text=True, env=dict(os.environ, VAULT_HOME=person))
+                self.assertEqual(len(json.loads(lab.stdout)['read']), 1, lab.stdout)   # the lab reader does read its one line
+                rc, j = self.read(t, person, code, pdf, one('clinical note', '2026-11-15', *ps), '--review')
+                self.assertEqual((rc, sorted(p['kind'] for p in j.get('proposals', []))), (0, ['condition', 'condition', 'medication']), j)
+            short = self.pdf_of(t, 'Laboratorio Clínico del Centro, análisis clínicos. Paciente: Elena Prueba Sanz.\nPrueba Resultado Unidades Valores de referencia\n'
+                                'GLUCOSA 98 mg/dL 70 - 99\nCOLESTEROL TOTAL 182.0 mg/dL 0.0 - 200.0', 'corto')
+            rc, j = self.read(t, person, code, short, one('lab report', '2026-11-15'), '--review')
+            self.assertEqual((rc, j), (0, dict(lab=True, name='corto.pdf')))
+            proc = self.pdf_of(t, 'Nota de procedimiento. Fecha: 20/10/2026. Dr. Ruiz, gastroenterología.\nSe realiza endoscopía digestiva alta sin complicaciones.\n'
+                               'Paciente tolera el procedimiento y egresa en buenas condiciones.', 'endoscopia')
+            rc, j = self.read(t, person, code, proc, one('procedure report', '2026-10-20',
+                P('procedure', 'Se realiza endoscopía digestiva alta sin complicaciones', name='Endoscopía digestiva alta')), '--review')
+            self.assertEqual((rc, [p['fields']['date'] for p in j['proposals']]), (0, ['2026-10-20']), j)
+
+    @on_a_mac
+    def test_a_document_among_the_originals_or_in_an_archive_is_known(self):
+        """known by its bytes when it is any original (a paper photo's folder among them) or an archived one, whose manifest gives its size
+        and sha256; and the add refuses a name another original or archived file has"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code, pdf, rev, ch, day, w = self.reviewed_receta(t)
+            photos, archive = os.path.join(person, 'originals', 'paper-photos'), os.path.join(person, 'originals', 'archive')
+            os.makedirs(photos); os.makedirs(archive)
+            kept = os.path.join(photos, 'receta en papel.pdf'); shutil.copy(pdf, kept)
+            rc, j = self.read(t, person, code, pdf, self.reading(day, w), '--review')
+            self.assertEqual((rc, j['known'], j['same_as']), (0, True, 'paper-photos/receta en papel.pdf'), j)
+            self.assertEqual(self.add(t, person, code, pdf, dict(rev, known=False), ch), (1, {'error': 'receta.pdf is already in the vault as paper-photos/receta en papel.pdf.'}))
+            os.remove(kept)
+            with open(pdf, 'rb') as f: data = f.read()
+            manifest = lambda *entries: json.dump(dict(collections=dict(documents=dict(archive='documents.zip', entries=list(entries)))), open(os.path.join(archive, 'manifest.json'), 'w'))
+            manifest(dict(path='c52a2ac0.pdf', bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
+            rc, j = self.read(t, person, code, pdf, self.reading(day, w), '--review')
+            self.assertEqual((rc, j['known'], j['same_as']), (0, True, 'c52a2ac0.pdf'), j)
+            # another file of the same name, archived or among the paper photos: the add is refused, and nothing is filed
+            refused = (1, {'error': 'Another document named receta.pdf is already in the vault; nothing was added. Rename this one to add it.'})
+            manifest(dict(path='receta.pdf', bytes=10, sha256='0' * 64))
+            self.assertEqual(self.add(t, person, code, pdf, rev, ch), refused)
+            os.remove(os.path.join(archive, 'manifest.json'))
+            with open(os.path.join(photos, 'receta.pdf'), 'wb') as f: f.write(b'%PDF-1.4 a photo of another paper')
+            self.assertEqual(self.add(t, person, code, pdf, rev, ch), refused)
+            self.assertFalse(os.path.exists(os.path.join(person, 'record', 'confirmed.json')))
+
+    @on_a_mac
     def test_a_reading_with_no_part_read_is_an_error_and_is_not_kept(self):
         """when the model read none of the parts, the review says so (not that the date is missing), and the reading isn't saved, so the
         next review asks the model again"""
@@ -1237,8 +1374,9 @@ class ReadDocument(unittest.TestCase):
     @on_a_mac
     def test_a_stop_before_the_start_is_refused(self):
         """and the other refusals: no date, a date other than the review's, a disagreement taken without settling it (also one an edit
-        makes), a choice or an edit that can't be read, a different file of the same name in the originals; each in a sentence for the
-        person. An edited proposal is compared again, and the entry says what the edit says; the edits of one not taken are dropped"""
+        makes: the answer then carries it as compared again, for the app to list under To settle), a choice or an edit that can't be read,
+        a different file of the same name in the originals; each in a sentence for the person. An edited proposal is compared again, and
+        the entry says what the edit says; the edits of one not taken are dropped"""
         with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
             vault, person, code, pdf, rev, ch, day, w = self.reviewed_receta(t)
             confirmed = os.path.join(person, 'record', 'confirmed.json')
@@ -1251,21 +1389,27 @@ class ReadDocument(unittest.TestCase):
             rc, j = self.add(t, person, code, pdf, rev, dict(ch, doc=dict(rev['doc'], date='2026-01-01')))
             self.assertEqual((rc, j), (1, {'error': "The document's date changed since it was reviewed; review it again."}))
             rc, j = self.add(t, person, code, pdf, rev, dict(ch, choices=[{k: v for k, v in c.items() if k != 'settle'} for c in ch['choices']]))
-            self.assertEqual((rc, list(j)), (1, ['error'])); self.assertIn('settle', j['error'])
+            self.assertEqual((rc, sorted(j)), (1, ['error', 'settle'])); self.assertIn('settle', j['error'])
             self.assertEqual(j['error'].count(':'), 1, j)   # the vital's own line says what it is about; nothing is put before it
+            weight = next(p for p in rev['proposals'] if p['compare'] == 'disagrees')
+            self.assertEqual(j['settle'], [{k: weight[k] for k in ('n', 'kind', 'fields', 'quote', 'compare', 'on_file', 'says')}])
             # a choice or an edit that can't be read is said plainly
-            weight = next(p['n'] for p in rev['proposals'] if p['compare'] == 'disagrees')
+            weight = weight['n']
             rc, j = self.add(t, person, code, pdf, rev, dict(ch, choices=ch['choices'] + [dict(n=99, take=True)]))
             self.assertEqual((rc, j), (1, {'error': "One of the choices doesn't match a line of the review."}))
             rc, j = self.add(t, person, code, pdf, rev, edit(weight, fields=dict(weight_kg='setenta')))
             self.assertEqual((rc, j), (1, {'error': f"Vital {weight}: the weight 'setenta' isn't a number."}))
             rc, j = self.add(t, person, code, pdf, rev, edit(0, fields=dict(start='pronto')))
             self.assertEqual((rc, j), (1, {'error': "Levotiroxina: the start date 'pronto' isn't a date."}))
-            # an edit that makes the procedure disagree with the record (which has only 2009) needs settling too
+            # an edit that makes the procedure disagree with the record (which has only 2009) needs settling too: the answer carries the
+            # procedure as compared again with the edit, for the app to move under To settle
             surgery = next(p['n'] for p in rev['proposals'] if p['kind'] == 'procedure')
             self.assertEqual(next(p['compare'] for p in rev['proposals'] if p['n'] == surgery), 'upgrades')
             rc, j = self.add(t, person, code, pdf, rev, edit(surgery, fields=dict(date='2010-05-01')))
-            self.assertEqual((rc, list(j)), (1, ['error'])); self.assertIn('settle', j['error'])
+            self.assertEqual((rc, sorted(j)), (1, ['error', 'settle'])); self.assertIn('settle', j['error'])
+            self.assertEqual([(x['n'], x['kind'], x['fields']['date'], x['compare'], x['on_file']) for x in j['settle']],
+                             [(surgery, 'procedure', '2010-05-01', 'disagrees', {'name': 'Appendectomy', 'date': '2009'})])
+            self.assertEqual(j['settle'][0]['says'], 'Appendectomy: document says 2010-05-01, the record has 2009')
             self.assertFalse(os.path.exists(confirmed))
             # a different file of the same name in the originals
             kept = os.path.join(person, 'originals', 'receta.pdf')

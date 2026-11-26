@@ -7,31 +7,39 @@
 
 The file is a PDF or a photo (JPEG, PNG or HEIC). Its text is the PDF's own or, for a photo or a PDF with almost no text of its own (a
 scan), what Apple's text recognition finds in it (pipeline/tools/pdfocr and ocrbin, built from their .swift files when they are missing or
-older). A PDF in which the lab reader finds results (loaders/add_lab_report.py, given today's date when the report doesn't say when its
-sample was taken) is a lab report: it is not read here, and is added from there. Any other document is read by the reader
+older). A PDF in which the lab reader (loaders/add_lab_report.py, given today's date when the report doesn't say when its sample was
+taken) reads 3 or more results, or reads any and whose text has a lab report's heading or column ("valores de referencia", "toma de
+muestra", ...), is a lab report: it is not read here, and is added from there. Any other document is read by the reader
 (pipeline/read/readers.py: Apple's on-device model, or the file VAULT_READER=fixed:<path> names), in parts of at most 3,000 characters.
 Each thing it proposes carries the words of the document it comes from: one whose words aren't in the text is left out and counted, and
-one read twice is shown once. Findings, recommendations and notes are kept with the
-document as they are. Medications, conditions, procedures, vitals and ordered tests are compared with the vault as it stood on the
-document's date, and listed by what they change: Medications, Conditions, Surgeries and procedures, Vitals, Ordered (not registered), and
-last To settle, where the document and the record say different things about the same time. A part the model couldn't read is counted;
-when it read none, the review stops with the reason.
+one read twice is shown once. What its words don't write is not taken: a date (a medication's start falls back to the document's date;
+its stop, a condition's since and a procedure's date become none), a dose without a number in them (the medication stays), a vital's
+value (a vital left with none is left out and counted). A vital of more than one kind (a blood pressure and a weight) is one proposal for
+each kind. A condition an imaging report quotes from what it saw (under "Hallazgos" or "Descripción", before an "Impresión" or
+"Conclusión") is a finding. Findings, recommendations and notes are kept with the document as they are. Medications, conditions,
+procedures, vitals and ordered tests are compared with the vault as it stood on the document's date, and listed by what they change:
+Medications, Conditions, Surgeries and procedures, Vitals, Ordered (not registered), and last To settle, where the document and the record
+say different things about the same time. A part the model couldn't read is counted; when it read none, the review stops with the reason.
+A photo the reader takes for a lab report carries a note: lab values are added from the report's PDF.
 
 The date is the document's own, as the reader found it (a date read as DD/MM/YYYY is turned around); give --date when it has none, or to
-replace it. It is the date of every proposal that gives none. --reading names a file for the reading: when it is there it is used and the
-model isn't run again (as when a date is chosen after a first review that had none); otherwise the reading is saved there.
+replace it. It is the date of every proposal that gives none, but a procedure's: a procedure keeps no date unless the document is a
+procedure report. --reading names a file for the reading: when it is there it is used and the model isn't run again (as when a date is
+chosen after a first review that had none); otherwise the reading is saved there.
 
 A document already in the vault, under any name, is reported as known, with the name it is kept under: one with the bytes of an original
 listed in pipeline/docs_unique.json or added by this command (record/confirmed.json), or the text saved for one in pipeline/txt, txt2 or
-ocr. For one added by this command, what was left out of it then is not proposed again.
+ocr, or the bytes of any other original (a paper photo's folder among them) or of an archived one (originals/archive/manifest.json gives
+its size and sha256; sizes are compared first). For one added by this command, what was left out of it then is not proposed again.
 
 --add adds the document with what the person chose, so the model isn't run again: review.json is the review's --json answer, and
 choices.json gives the document's details ("doc", its date among them) and the proposals taken ("choices": each one's "n", "take", any
 "fields" edited, and "settle", document or on_file, for one the record disagrees with). A proposal not listed is not taken, and the edits
 of one not taken are dropped. A proposal taken whose fields were edited is compared with the vault again with them, so its entry says
 what the edit says. The add is refused for a document already in the vault (checked again on the file itself), without a date or with a
-date other than the review's (review it again then), with a disagreement taken and not settled, with a medication that stops before it
-starts, or when another file of the same name is in the documents folder; the refusal is a sentence for the person. The file is kept under its
+date other than the review's (review it again then), with a disagreement taken and not settled (one an edit made among them: the answer
+then carries those proposals, compared again, as "settle"), with a medication that stops before it starts, or when another file of the
+same name is in the vault (the documents folder, the other originals, an archive); the refusal is a sentence for the person. The file is kept under its
 own name in the documents folder (sources.json's documents, or the originals), its text saved in pipeline/txt (pipeline/ocr when it was
 recognised), and it joins pipeline/docs_unique.json; its entry in record/confirmed.json holds the document's details, what was read and
 compared, the choices, the text's source, today's date and the file's sha256. Then build2.py and the record, docfacts, kept, sources
@@ -43,7 +51,8 @@ record/confirmed.json, and runs the record, sources and search stages again, und
 
 With --json, stdout is one JSON object and nothing else (for the app): the review; {"lab": true, "name": ...} for a lab report;
 {"added": <proposals taken>, "file": <name>} for an add; {"cleared": <test>} for an order cleared; on failure {"error": ...} and exit code
-1, with "needs": "date" and what was read ("doc", "proposals" and "kept", not compared) when only the review's date is missing. The
+1, with "needs": "date" and what was read ("doc", "proposals" and "kept", not compared) when only the review's date is missing, and with
+"settle" (each proposal's n, kind, fields, quote, compare, on_file and says) when an add is refused for disagreements to settle. The
 folders come from VAULT_HOME and VAULT_RECORD as for every other script.
 """
 import os, re, sys, json, math, shutil, signal, sqlite3, tempfile, subprocess, importlib.util, unicodedata
@@ -80,19 +89,36 @@ FIELDS = dict(medication=('name', 'dose', 'how_often', 'start', 'stop'), conditi
               procedure=('name', 'date', 'by', 'where'), vital=('time', 'systolic', 'diastolic', 'pulse', 'temp_c', 'weight_kg', 'height_cm'),
               order=('test', 'by', 'date'), **{k: ('text',) for k in KEPT})
 SNAKE = dict(howOften='how_often', tempC='temp_c', weightKg='weight_kg', heightCm='height_cm', place='where')   # the reader's keys
-DEFAULT = dict(medication='start', condition='since', procedure='date', vital='time', order='date')   # the date that is the document's when not given
+DEFAULT = dict(medication='start', condition='since', vital='time', order='date')   # the date that is the document's when not given
+# (a procedure's is the document's only in a procedure report, where the procedure is the visit: one from history keeps no date)
+IN_QUOTE = dict(medication=('start', 'stop'), condition=('since',), procedure=('date',))   # the dates kept only when the quote writes them
+MEASURES = (('systolic', 'diastolic'), ('pulse',), ('temp_c',), ('weight_kg',), ('height_cm',))   # a vital proposal for each, compared on its own
 WHAT = dict(medication=('name',), condition=('name',), procedure=('name',), order=('test',),
             vital=('systolic', 'diastolic', 'pulse', 'temp_c', 'weight_kg', 'height_cm'))   # without one of these a proposal says nothing to compare
 WHOLE = ('systolic', 'diastolic', 'pulse')
 STATUS = ('active', 'being looked into', 'past')
 NO_DATE = 'The document does not say its date. Choose one.'
 SAVED = ('txt', 'txt2', 'ocr')   # the folders in pipeline/ where documents' texts are saved, as <file>.txt
+ARCHIVED = os.path.join(HOME, 'archive', 'manifest.json')   # the originals kept in zips, each with its size and sha256 (loaders/archive.py)
+# a lab report's own headings and columns, accents and case ignored. Never "referencia" alone: in a clinical note it is also a referral
+LAB_MARKS = ('valores de referencia', 'intervalo de referencia', 'rango de referencia', 'toma de muestra', 'fecha toma')
+LAB_PHOTO = "This looks like a photo of a lab report: lab values are added from the report's PDF, on Labs."
+# an imaging report's headings: what it saw (a condition quoted there is a finding), then what it concludes
+SEEN, CONCLUDED = ('hallazgos', 'descripcion'), ('impresion diagnostica', 'impresion', 'conclusiones', 'conclusion')
+HEADING = re.compile(r'^(%s)\b|\b(%s)\s*:' % (('|'.join(SEEN + CONCLUDED),) * 2))
 
 
 class NoDate(SystemExit):
     """The review stops for a date; what was read so far goes with the error."""
     def __init__(self, answer):
         super().__init__(NO_DATE); self.answer = answer
+
+
+class ToSettle(SystemExit):
+    """The add stops for a disagreement taken and not settled (one an edit made, as well as one the review showed): the proposals, as
+    compared again, go with the error, so that the app can move them to To settle."""
+    def __init__(self, message, proposals):
+        super().__init__(message); self.proposals = proposals
 
 
 class Stopped(SystemExit):
@@ -174,12 +200,15 @@ def lab_review(pdf, *args):
     return p.returncode, j if isinstance(j, dict) else None
 
 
-def is_lab_report(pdf):
-    """True when the lab reader finds results in the PDF. It is asked with no date first; a report that doesn't say when its sample was
-    taken is asked again with today as a stand-in, since only whether it reads values matters here."""
+def is_lab_report(pdf, text):
+    """True when the PDF is a lab report: the lab reader reads 3 or more results in it, or reads any and its text carries a lab report's
+    heading or column (LAB_MARKS). A clinical note with one lab line is not one, and is read like any other document. The lab reader is
+    asked with no date first; a report that doesn't say when its sample was taken is asked again with today as a stand-in, since only
+    whether it reads values matters here."""
     rc, j = lab_review(pdf)
     if rc and j and j.get('needs') == 'date': rc, j = lab_review(pdf, '--date', Date.today().isoformat())
-    return rc == 0 and bool(j and j.get('read'))
+    n = len(j.get('read') or []) if rc == 0 and j else 0
+    return n >= 3 or n >= 1 and any(m in Q.unaccented(text) for m in LAB_MARKS)
 
 
 def bare(text):
@@ -220,7 +249,35 @@ def known(path, text):
     except (OSError, ValueError): listed = []
     for row in listed if isinstance(listed, list) else []:
         if isinstance(row, list) and row and isinstance(row[0], str) and same_bytes(row[0]): return unicodedata.normalize('NFC', row[0]), None
+    # any other original: a file under the originals (the paper photos among them), or one kept in an archive, whose manifest gives its
+    # size and sha256. Sizes are compared first, so a big file (an export, a scan) is never read
+    for rel, full in originals():
+        if os.path.getsize(full) == size and A.sha(full) == mine(): return rel, None
+    for rel, n, h in archived():
+        if n == size and h == mine(): return rel, None
     return None, None
+
+
+def originals():
+    """(path in the originals, full path) of each document there: a PDF or a photo, in any folder but hidden ones."""
+    for root, dirs, files in os.walk(HOME):
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
+        for n in sorted(files):
+            if n.lower().endswith(('.pdf',) + PHOTOS) and not n.startswith('.'):
+                full = os.path.join(root, n)
+                yield unicodedata.normalize('NFC', os.path.relpath(full, HOME)), full
+
+
+def archived():
+    """(path in its archive, bytes, sha256) of each document the archives keep, from their manifest."""
+    try:
+        with open(ARCHIVED, encoding='utf-8') as f: man = json.load(f)
+    except (OSError, ValueError): return
+    for c in (man.get('collections') or {}).values() if isinstance(man, dict) else ():
+        for e in c.get('entries') or [] if isinstance(c, dict) else ():
+            p = e.get('path') if isinstance(e, dict) else None
+            if isinstance(p, str) and p.lower().endswith(('.pdf',) + PHOTOS):
+                yield unicodedata.normalize('NFC', p), e.get('bytes'), e.get('sha256')
 
 
 # ---------------------------------------------------------------- the reading
@@ -304,6 +361,59 @@ def line_of(raw):
     return dict(kind=kind, fields=fields, quote=quote)
 
 
+def measures(x):
+    """A vital that gives more than one kind of reading (a blood pressure and a weight) as one proposal for each kind, all with its quote
+    and time, so that each is compared with the record on its own: a new blood pressure is never kept out by a weight already on file."""
+    if x['kind'] != 'vital': return [x]
+    parts = [dict(x, fields={k: v if k == 'time' or k in g else None for k, v in x['fields'].items()}) for g in MEASURES
+             if any(x['fields'][k] is not None for k in g)]
+    return parts or [x]
+
+
+def in_quote(x, year):
+    """The fields the proposal's quote doesn't bear out, cleared, and their names returned: a date (a medication's start or stop, a
+    condition's since, a procedure's date) not written in the quote in some form, a dose with no number or one the quote doesn't write,
+    a vital's value whose number isn't in it ("36,7" is 36.7; a height in centimetres may be written in metres). A day and month written
+    without a year are of `year`, the document's."""
+    f, q, out = x['fields'], x.get('quote') or '', set()
+    for k in IN_QUOTE.get(x['kind'], ()):
+        if f[k] and not Q.date_in(f[k], q, year): f[k] = None; out.add(k)
+    if x['kind'] == 'medication' and f['dose']:
+        ns = Q.numbers(f['dose'])
+        if not ns or not all(Q.number_in(n, q) for n in ns): f['dose'] = None; out.add('dose')
+    if x['kind'] == 'vital':
+        for k in WHAT['vital']:
+            if f[k] is not None and not (Q.number_in(f[k], q) or k == 'height_cm' and Q.number_in(f[k] / 100, q)): f[k] = None; out.add(k)
+    return out
+
+
+def seen_parts(text):
+    """Where an imaging report says what it saw: the stretches of the text (squashed, accents off) under a "Hallazgos" or "Descripción"
+    heading that have an "Impresión" or "Conclusión" heading after them. Headings start a line, or end with a colon."""
+    flat, heads, at = [], [], 0
+    for line in (text or '').split('\n'):
+        line = Q.unaccented(line)
+        if not line: continue
+        heads += [(at + m.start(), m.group(1) or m.group(2)) for m in HEADING.finditer(line)]
+        flat.append(line); at += len(line) + 1
+    heads.sort()
+    parts = []
+    for i, (p, word) in enumerate(heads):
+        if word in SEEN and any(w in CONCLUDED for _, w in heads[i + 1:]):
+            parts.append((p, heads[i + 1][0] if i + 1 < len(heads) else at))
+    return ' '.join(flat), parts
+
+
+def finding_if_seen(x, flat, parts):
+    """A condition whose quote lies only where an imaging report says what it saw, before its impression, as a finding: how an organ
+    looks is not a diagnosis. A clinical note's history or diagnosis lines are under no such heading, and stay conditions."""
+    if x['kind'] != 'condition' or not parts: return x
+    q = Q.unaccented(x['quote'])
+    at = [m.start() for m in re.finditer(re.escape(q), flat)] if q else []
+    if at and all(any(a <= i < b for a, b in parts) for i in at): return dict(kind='finding', fields=dict(text=x['quote']), quote=x['quote'])
+    return x
+
+
 def same(p):
     """What makes two proposals the same one: their kind, their squashed quote and every field. Two readings from one line ("TA 118/76.
     Peso 70 kg.") are two proposals."""
@@ -327,26 +437,33 @@ def review(path, day=None, saved=None):
     tmp = tempfile.mkdtemp(prefix='read-document-')
     try:
         text, pages, source = text_of(path, name, tmp)
-        if source == 'pdf' and is_lab_report(path): return dict(lab=True, name=name)   # the lab reader reads a PDF's own text only, never a scan's
+        if source == 'pdf' and is_lab_report(path, text): return dict(lab=True, name=name)   # the lab reader reads a PDF's own text only, never a scan's
         if not os.path.exists(VAULT): raise SystemExit(f'There is no vault at {VAULT} to compare the document with: build it first.')
         same_as, before = known(path, text)
         a = reading_of(text, saved)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    parts = a['chunks']
-    ok = [c for c in parts if isinstance(c, dict) and c.get('ok')]
+    chunks = a['chunks']
+    ok = [c for c in chunks if isinstance(c, dict) and c.get('ok')]
     doc = doc_of(ok)
     if day: doc['date'] = day
-    # what was read, in reading order, each date the document's when it gives none: once each, only what the text says, and not what was
-    # left out when this document was added before
-    read = [line_of(raw) for c in ok for raw in c.get('proposals') or [] if isinstance(raw, dict)]
+    # what was read, in reading order: a vital for each kind of reading, a condition an imaging report only saw as a finding, and each
+    # field the quote doesn't bear out cleared; a vital left with no value says nothing, and is left out like a quote not in the text.
+    # Then each date the document's when it gives none (a procedure's only in a procedure report; a condition's since not when the quote
+    # didn't bear out the one given); once each; only what the text says, and not what was left out when this document was added before
+    flat, parts = seen_parts(text)
+    read = [finding_if_seen(y, flat, parts) for c in ok for raw in c.get('proposals') or [] if isinstance(raw, dict) for y in measures(line_of(raw))]
+    year = int(doc['date'][:4]) if doc['date'] else None
     for x in read:
-        if x['kind'] in GROUPS and x['fields'][DEFAULT[x['kind']]] is None: x['fields'][DEFAULT[x['kind']]] = doc['date']
+        cleared = in_quote(x, year)
+        if x['kind'] == 'vital' and all(x['fields'][k] is None for k in WHAT['vital']): x['gone'] = True
+        k = 'date' if x['kind'] == 'procedure' and doc['kind'] == 'procedure report' else DEFAULT.get(x['kind'])
+        if k and x['fields'][k] is None and not (k == 'since' and k in cleared): x['fields'][k] = doc['date']
     lines, seen = [], set()
     for x in read:
         if same(x) not in seen: seen.add(same(x)); lines.append(x)
-    there = [x for x in lines if Q.found(x['quote'], text)]
+    there = [x for x in lines if not x.get('gone') and Q.found(x['quote'], text)]
     left = set()
     if before:
         took = {p.get('n') for p in C.taken(before)}
@@ -360,9 +477,11 @@ def review(path, day=None, saved=None):
 
     with CMP.OnFile(VAULT) as on: proposals = [CMP.compare(p, doc['date'], on) for p in proposals]
     proposals.sort(key=lambda p: (p['compare'] == 'disagrees', GROUPS.index(p['kind']), p['n']))
+    # a photo the reader takes for a lab report: its values were read as notes, and only a PDF's own text goes to Labs
+    note = LAB_PHOTO if not path.lower().endswith('.pdf') and doc['kind'] == 'lab report' else None
     return dict(name=name, pages=pages, chars=non_space(text), text_source=source, doc=doc, proposals=proposals, kept=kept,
-                dropped=len(lines) - len(there), unread=dict(parts=len(parts) - len(ok), of=len(parts)), known=same_as is not None,
-                same_as=same_as, left_out_before=len(there) - len(shown))
+                dropped=len(lines) - len(there), unread=dict(parts=len(chunks) - len(ok), of=len(chunks)), known=same_as is not None,
+                same_as=same_as, left_out_before=len(there) - len(shown), note=note)
 
 
 def show(r):
@@ -381,6 +500,7 @@ def show(r):
     if r['dropped']: print(f"{r['dropped']} thing(s) read weren't found in the document's text and were left out.")
     if r['left_out_before']: print(f"{r['left_out_before']} thing(s) left out when this document was added before are not proposed again.")
     if r['unread']['parts']: print(f"{r['unread']['parts']} of {r['unread']['of']} parts could not be read.")
+    if r.get('note'): print(r['note'])
     print('\nNothing was changed.')
 
 
@@ -496,8 +616,14 @@ def add(path, review_path, choices_path):
             raise SystemExit(f'{about(p)}: the changes leave it saying nothing to add.')
         if p['kind'] == 'medication' and f.get('stop') and f['stop'] < (f.get('start') or doc['date']):
             raise SystemExit(f'{about(p, f)}: the stop date is before the start.')
-        if p.get('compare') == 'disagrees' and not p.get('settle'):   # says starts with what it is about ('<name>: ...')
-            raise SystemExit(f"{(p.get('says') or about(p, f)).rstrip('.')}. Choose how to settle it (as the document says or as on file) before adding it.")
+    # a disagreement taken and not settled, one an edit made among them: refused, with each as compared again (its fields as edited), so
+    # that the app can list it under To settle
+    open_ = [p for p in took if p.get('compare') == 'disagrees' and not p.get('settle')]
+    if open_:
+        p = open_[0]   # says starts with what it is about ('<name>: ...')
+        more = f' ({len(open_) - 1} more to settle.)' if len(open_) > 1 else ''
+        raise ToSettle(f"{(p.get('says') or about(p, p['fields'])).rstrip('.')}. Choose how to settle it (as the document says or as on file) before adding it.{more}",
+                       [{k: p.get(k) for k in ('n', 'kind', 'fields', 'quote', 'compare', 'on_file', 'says')} for p in open_])
 
     # the file itself: not already in the vault, under any name, and its name not another document's
     tmp = tempfile.mkdtemp(prefix='read-document-')
@@ -513,6 +639,8 @@ def add(path, review_path, choices_path):
     except (OSError, ValueError): listed = []
     names = {unicodedata.normalize('NFC', row[0]) for row in listed if isinstance(row, list) and row and isinstance(row[0], str)}
     names |= {unicodedata.normalize('NFC', e.get('file') or '') for e in C.load(REC).get('documents') or []}
+    # and the originals elsewhere (the paper photos), and those kept in an archive
+    names |= {os.path.basename(rel) for rel, full in originals() if full != dest} | {os.path.basename(rel) for rel, _, _ in archived()}
     if name in names or any(os.path.exists(os.path.join(PIPE, d, name + '.txt')) for d in SAVED):
         raise SystemExit(f'Another document named {name} is already in the vault; nothing was added. Rename this one to add it.')
 
@@ -615,6 +743,7 @@ if __name__ == '__main__':
         if '--json' not in sys.argv or e.code is None or isinstance(e.code, int): raise
         err = dict(error=str(e.code))
         if isinstance(e, NoDate): err.update(needs='date', **e.answer)
+        if isinstance(e, ToSettle): err.update(settle=e.proposals)
         print(json.dumps(err, ensure_ascii=False)); sys.exit(1)
     except Exception as e:
         if '--json' not in sys.argv: raise
