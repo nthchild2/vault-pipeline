@@ -1,0 +1,14 @@
+{
+  "about": "Medicines named in English as the record spells them, with the names documents use (mostly Spanish, plus brands). Used to match a medicine read from a document to the record's. grp is the group it is listed under.",
+  "medicines": {
+    "levothyroxine": {"display": "Levothyroxine", "names": ["levothyroxine", "levotiroxina", "eutirox", "tirosint"], "grp": "Thyroid"},
+    "ferrous sulfate": {"display": "Ferrous sulfate", "names": ["ferrous sulfate", "sulfato ferroso"], "grp": "Supplements"},
+    "vitamin d3": {"display": "Vitamin D3", "names": ["vitamin d3", "vitamina d3", "colecalciferol", "cholecalciferol"], "grp": "Supplements"},
+    "metformin": {"display": "Metformin", "names": ["metformin", "metformina"], "grp": "Metabolic"},
+    "losartan": {"display": "Losartan", "names": ["losartan", "losartán"], "grp": "Cardiovascular"},
+    "bisoprolol": {"display": "Bisoprolol", "names": ["bisoprolol"], "grp": "Cardiovascular"},
+    "citalopram": {"display": "Citalopram", "names": ["citalopram"], "grp": "Mind"},
+    "escitalopram": {"display": "Escitalopram", "names": ["escitalopram"], "grp": "Mind"},
+    "ibuprofen": {"display": "Ibuprofen", "names": ["ibuprofen", "ibuprofeno"], "grp": "Pain"}
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "about": "Conditions, procedures and studies named in English as the record spells them, with the names documents use (mostly Spanish). Used to match what is read from a document to the record, and to match an ordered study to its result.",
+  "conditions": {
+    "subclinical hypothyroidism": {"display": "Subclinical hypothyroidism", "names": ["subclinical hypothyroidism", "hipotiroidismo subclinico"]},
+    "hypertension": {"display": "Hypertension", "names": ["hypertension", "hta", "hipertension arterial", "hipertension"]},
+    "iron deficiency": {"display": "Iron deficiency", "names": ["iron deficiency", "deficiencia de hierro"]},
+    "vitamin d deficiency": {"display": "Vitamin D deficiency", "names": ["vitamin d deficiency", "deficiencia de vitamina d", "hipovitaminosis d"]},
+    "obstructive sleep apnea": {"display": "Obstructive sleep apnea", "names": ["obstructive sleep apnea", "saos", "apnea obstructiva del sueno"]}
+  },
+  "procedures": {
+    "appendectomy": {"display": "Appendectomy", "names": ["appendectomy", "apendicectomia"]}
+  },
+  "studies": {
+    "holter": {"display": "Holter", "names": ["holter", "holter de 24 hrs"]},
+    "thyroid ultrasound": {"display": "Thyroid ultrasound", "names": ["thyroid ultrasound", "ecografia tiroidea", "ultrasonido de tiroides"]},
+    "polysomnography": {"display": "Polysomnography", "names": ["polysomnography", "polisomnografia"]}
+  }
+}

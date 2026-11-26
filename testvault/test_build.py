@@ -544,5 +544,22 @@ class Quotes(unittest.TestCase):
         self.assertNotIn('def squash(s)', src)
 
 
+class Names(unittest.TestCase):
+    def test_record_and_document_names_meet(self):
+        n = load('pipeline/read/names.py')
+        self.assertEqual(n.med_key('Levothyroxine 25 µg'), n.med_key('Levotiroxina'))
+        self.assertEqual(n.med_key('Ferrous sulfate 325 mg'), n.med_key('Sulfato ferroso 325 mg'))
+        self.assertEqual(n.med_key('Vitamin D3 2,000 IU'), n.med_key('vitamina D3'))
+        self.assertEqual(n.condition_key('HTA'), n.condition_key('Hipertensión arterial'))
+        self.assertEqual(n.condition_key('Subclinical hypothyroidism'), n.condition_key('hipotiroidismo subclínico'))
+        self.assertEqual(n.procedure_key('Appendectomy'), n.procedure_key('apendicectomía'))
+        self.assertEqual(n.med_key('Medicamento raro 5 mg'), 'medicamento raro')
+        self.assertEqual((n.grp(n.med_key('Levotiroxina')), n.grp('medicamento raro')), ('Thyroid', 'Other'))
+        self.assertEqual(n.display('medication', n.med_key('sulfato ferroso'), 'sulfato ferroso'), 'Ferrous sulfate')
+        self.assertTrue(n.test_matches('TSH y T4 libre', 'tsh'))
+        self.assertTrue(n.test_matches('Holter de 24 hrs', 'holter'))
+        self.assertFalse(n.test_matches('Holter de 24 hrs', 'tsh'))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
