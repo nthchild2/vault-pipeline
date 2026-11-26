@@ -565,5 +565,25 @@ class Names(unittest.TestCase):
         self.assertFalse(n.test_matches('Hemoglobina glicosada', 'Hemoglobina'))
 
 
+class Reader(unittest.TestCase):
+    def test_chunks_split_at_line_ends(self):
+        r = load('pipeline/read/readers.py')
+        text = '\n'.join(f'línea {i} ' + 'x' * 90 for i in range(100))   # about 10,000 characters
+        parts = r.chunks(text)
+        self.assertTrue(all(len(p) <= 3000 for p in parts)); self.assertGreaterEqual(len(parts), 4)
+        self.assertEqual('\n'.join(parts), text)
+        self.assertEqual([len(p) for p in r.chunks('y' * 7000)], [3000, 3000, 1000])
+    def test_fixed_reader_answers_its_file(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, 'r.json'); json.dump(dict(available=True, reason=None, chunks=[dict(ok=True, doc={}, proposals=[])]), open(p, 'w'))
+            os.environ['VAULT_READER'] = f'fixed:{p}'
+            try: self.assertEqual(load('pipeline/read/readers.py').read(['a', 'b'])['chunks'][0]['ok'], True)
+            finally: del os.environ['VAULT_READER']
+    def test_apple_reader_reports_whether_it_can_run(self):
+        ok, reason = load('pipeline/read/readers.py').check()   # compiles the Swift reader
+        self.assertIsInstance(ok, bool)
+        if not ok: self.assertTrue(reason)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

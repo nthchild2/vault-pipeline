@@ -1,0 +1,109 @@
+// Read parts of a medical document with Apple's on-device model (FoundationModels) and print what they say, as "a reading":
+// {"available", "reason", "chunks": [{"ok": true, "doc": {...}, "proposals": [...]} or {"ok": false, "error": "..."}]}.
+// Each part gets its own session; an error on one part (a guardrail refusal, a part too long for the context) is reported for that
+// part and the next one is read. readers.py builds and runs this; nothing here writes a file.
+// Build:  swiftc -O -parse-as-library reader.swift -o .build/reader
+// Run:    .build/reader --check                      prints {"available": bool, "reason": str|null}
+//         echo '{"chunks": ["..."]}' | .build/reader  prints a reading
+import Foundation
+import FoundationModels
+
+@Generable struct Proposal {
+    @Guide(description: "medication, condition, procedure, vital, order, finding, recommendation or note") var kind: String
+    var name: String?; var dose: String?; var howOften: String?; var start: String?; var stop: String?
+    var status: String?; var since: String?; var date: String?; var by: String?; var place: String?; var test: String?
+    var systolic: Int?; var diastolic: Int?; var pulse: Int?; var tempC: Double?; var weightKg: Double?; var heightCm: Double?
+    var text: String?
+    @Guide(description: "the exact words in the text this comes from, copied character for character") var quote: String
+}
+
+@Generable struct Reading {
+    @Guide(description: "clinical note, prescription, imaging report, procedure report, lab report or other") var kind: String
+    var date: String?; var issuer: String?; var author: String?; var title: String?
+    var proposals: [Proposal]
+}
+
+let instructions = """
+You read a part of a person's own medical document, written in Spanish or English, and list what it states, for that person's record.
+Take only what the text states: never add, guess or complete anything. Write every date as YYYY-MM-DD.
+Make one proposal for each medicine (medication), condition or diagnosis (condition), procedure or surgery (procedure), \
+vital-sign reading such as blood pressure, pulse, temperature, weight or height (vital), and test or study ordered (order).
+Everything else the text states goes in as a finding, a recommendation or a note, with its text.
+Every proposal has a quote: the exact words of the text it comes from, copied character for character, accents and abbreviations included.
+Keep the names, doses and words in the language of the text.
+The document's kind is exactly one of: clinical note, prescription, imaging report, procedure report, lab report, other \
+(a consultation is a clinical note). Its author is the person who signs it. Its issuer is the institution's own name, \
+and only when the text names one; otherwise leave the issuer out. Leave out any field the text doesn't give.
+"""
+
+func out(_ value: Any) {
+    let data = try! JSONSerialization.data(withJSONObject: value, options: [.withoutEscapingSlashes])
+    FileHandle.standardOutput.write(data); FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+}
+
+func orNull(_ v: Any?) -> Any { v ?? NSNull() }
+
+func proposal(_ p: Proposal) -> [String: Any] {
+    var d: [String: Any] = ["kind": p.kind, "quote": p.quote]
+    let fields: [(String, Any?)] = [("name", p.name), ("dose", p.dose), ("howOften", p.howOften), ("start", p.start), ("stop", p.stop),
+        ("status", p.status), ("since", p.since), ("date", p.date), ("by", p.by), ("place", p.place), ("test", p.test),
+        ("systolic", p.systolic), ("diastolic", p.diastolic), ("pulse", p.pulse), ("tempC", p.tempC), ("weightKg", p.weightKg),
+        ("heightCm", p.heightCm), ("text", p.text)]
+    for (k, v) in fields { if let v { d[k] = v } }
+    return d
+}
+
+// A part that takes longer than this is reported as an error and the next part is read; readers.py allows 120 s a part in all.
+let perPart: Double = 110
+
+struct TookTooLong: LocalizedError {
+    var errorDescription: String? { "Reading this part took longer than \(Int(perPart)) seconds." }
+}
+
+final class Once: @unchecked Sendable {
+    private let lock = NSLock(); private var done = false
+    func take() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+}
+
+/// The work's answer, or TookTooLong after `seconds`. The work is cancelled then, and not waited for.
+func withDeadline<T: Sendable>(_ seconds: Double, _ work: @escaping @Sendable () async throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { cont in
+        let once = Once()
+        let task = Task {
+            do { let v = try await work(); if once.take() { cont.resume(returning: v) } }
+            catch { if once.take() { cont.resume(throwing: error) } }
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            if once.take() { task.cancel(); cont.resume(throwing: TookTooLong()) }
+        }
+    }
+}
+
+@main struct Reader {
+    static func main() async {
+        let model = SystemLanguageModel(guardrails: .permissiveContentTransformations)
+        var reason: String? = nil
+        if case .unavailable(let why) = model.availability { reason = String(describing: why) }
+        if CommandLine.arguments.contains("--check") { out(["available": reason == nil, "reason": orNull(reason)]); return }
+        guard reason == nil else { out(["available": false, "reason": orNull(reason), "chunks": []]); return }
+
+        let input = FileHandle.standardInput.readDataToEndOfFile()
+        guard let obj = try? JSONSerialization.jsonObject(with: input) as? [String: Any], let parts = obj["chunks"] as? [String] else {
+            FileHandle.standardError.write("reader: expected {\"chunks\": [...]} on stdin\n".data(using: .utf8)!); exit(2)
+        }
+        var chunks: [[String: Any]] = []
+        for part in parts {
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            do {
+                let r = try await withDeadline(perPart) { try await session.respond(to: "Text:\n\(part)", generating: Reading.self).content }
+                chunks.append(["ok": true,
+                               "doc": ["kind": r.kind, "date": orNull(r.date), "issuer": orNull(r.issuer), "author": orNull(r.author), "title": orNull(r.title)],
+                               "proposals": r.proposals.map(proposal)])
+            } catch {
+                chunks.append(["ok": false, "error": error is LocalizedError ? error.localizedDescription : "\(error)"])
+            }
+        }
+        out(["available": true, "reason": NSNull(), "chunks": chunks])
+    }
+}
