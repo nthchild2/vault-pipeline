@@ -1358,7 +1358,10 @@ class ReadDocument(unittest.TestCase):
         if os.path.exists(b + '.runs'): os.remove(b + '.runs')
         with open(b, 'w', encoding='utf-8') as f: f.write('#!/bin/sh\necho run >> "$0.runs"\nruns=$(wc -l < "$0.runs" | tr -d " ")\n' + script)
         os.chmod(b, 0o755); later = time.time() + 3600; os.utime(b, (later, later))
-        return lambda: len(open(b + '.runs').read().split()) if os.path.exists(b + '.runs') else 0
+        def count():
+            if not os.path.exists(b + '.runs'): return 0
+            with open(b + '.runs') as f: return len(f.read().split())
+        return count
 
     @on_a_mac
     def test_text_recognition_that_fails_is_never_no_text(self):
@@ -1393,6 +1396,12 @@ class ReadDocument(unittest.TestCase):
             runs = self.stand_in(code, 'ocrbin', 'printf \'%s | \\n\' "$(basename "$1")"\n')
             self.assertEqual(self.read(t, person, code, photo, reading, '--review'), (1, {'error': 'foto de la receta.png has no text that could be read.'}))
             self.assertEqual(runs(), 2)
+            # a failure, then nothing with no error: still the failure, never no text
+            runs = self.stand_in(code, 'ocrbin', 'if [ "$runs" -lt 2 ]; then printf \'%s |ERR e5rt failed\\n\' "$1"; '
+                                 'else printf \'%s | \\n\' "$(basename "$1")"; fi\n')
+            rc, j = self.read(t, person, code, photo, reading, '--review')
+            self.assertEqual((rc, j, runs()), (1, {'error': 'The text of foto de la receta.png could not be recognised: e5rt failed.'}, 2))
+            self.assertNotIn('no text', j['error'])
             # a scan: a PDF with almost no text of its own
             scan = self.pdf_of(t, 'Escaneo.', 'escaneo')
             runs = self.stand_in(code, 'pdfocr', f"echo '=== escaneo.pdf'; echo '--- page 1 ---'; echo 'page 1: {why}' >&2; exit 1\n")

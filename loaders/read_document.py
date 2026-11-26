@@ -154,12 +154,15 @@ def tool(binary, source):
 def recognised(name, run, failed, empty=lambda r: False):
     """run()'s answer, tried once more when failed(answer) gives the reason the text recognition failed, or when empty(answer) (as either
     can happen while macOS compiles its models, or another build compiles them at the same time); still failing, the reason is said,
-    never taken for no text. Empty twice is the answer: a picture with no text in it."""
+    never taken for no text. A failure followed by an empty retry is still that failure (the first reason is kept), not a picture with
+    no text. Empty twice with no reason is the answer: a picture with no text in it."""
+    first = None
     for again in (False, True):
         r = run(); why = failed(r)
-        if not why and (again or not empty(r)): return r
+        if not why and (not empty(r) or (again and not first)): return r
+        first = first or why
         if not again: time.sleep(1)
-    raise SystemExit(f"The text of {name} could not be recognised: {why.strip().rstrip('.')[:300]}.")
+    raise SystemExit(f"The text of {name} could not be recognised: {(why or first).strip().rstrip('.')[:300]}.")
 
 
 def non_space(text):
