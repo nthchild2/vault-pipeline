@@ -141,6 +141,60 @@ class Vaults(unittest.TestCase):
             os.makedirs(os.path.join(t, 'card', 'DATALOG')); open(os.path.join(t, 'card', 'STR.edf'), 'w').close()
             self.assertEqual(intake.recognise(os.path.join(t, 'card')), ('cpap', ''))
 
+    def test_intake_check_and_json_answers(self):
+        script = os.path.join(os.path.dirname(HERE), 'loaders', 'intake.py')
+        with tempfile.TemporaryDirectory() as t:
+            def zipped(name, files):
+                p = os.path.join(t, name)
+                with zipfile.ZipFile(p, 'w') as z:
+                    for f, body in files.items(): z.writestr(f, body)
+                return p
+            apple = zipped('export.zip', {'apple_health_export/export.xml': '<HealthData><ExportDate value="2026-10-05 08:00:00 -0500"/></HealthData>'})
+            card = zipped('card.zip', {'STR.edf': 'x', 'DATALOG/20260101/a_PLD.edf': 'x'})
+            open(os.path.join(t, 'notes.txt'), 'w').close()
+            got = json.loads(subprocess.run([sys.executable, '-I', script, '--check', apple, card, os.path.join(t, 'notes.txt'), os.path.join(t, 'gone.zip')],
+                                            capture_output=True, text=True, check=True).stdout)
+            self.assertEqual(got, [dict(file='export.zip', kind='apple', label='Apple Health export of 2026-10-05'),
+                                   dict(file='card.zip', kind='cpap', label='CPAP card'),
+                                   dict(file='notes.txt', kind=None, reason='not an Apple Health export, a CPAP card or a Google Takeout'),
+                                   dict(file='gone.zip', kind=None, reason='not found')])
+            # a card alone names no time zone: the JSON answer says what is needed, and nothing is built
+            env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_HOME')}
+            r = subprocess.run([sys.executable, '-I', script, os.path.join(t, 'person'), card, '--json'], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(json.loads(r.stdout)['needs'], 'tz')
+            self.assertFalse(os.path.exists(os.path.join(t, 'person', 'health.sqlite')))
+
+    def test_intake_keeps_earlier_cpap_summaries(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'loaders')); import intake
+        def edf(first, n):   # an EDF header as the card writes it: start date dd.mm.yy, one record a day
+            h = bytearray(b' ' * 256); h[168:176] = first.encode(); h[236:244] = str(n).ljust(8).encode(); return bytes(h)
+        with tempfile.TemporaryDirectory() as t:
+            def zipped(name, files):
+                p = os.path.join(t, name)
+                with zipfile.ZipFile(p, 'w') as z:
+                    for f, body in files.items(): z.writestr(f, body)
+                return p
+            old = zipped('old.zip', {'SD/STR.edf': edf('01.03.25', 366), 'SD/DATALOG/20250301/a.edf': 'x'})   # nights to 2026-03-01
+            new = zipped('new.zip', {'STR.edf': edf('01.09.25', 366), 'DATALOG/20260101/a.edf': 'x'})         # nights to 2026-09-01
+            kept = zipped('kept.zip', {'cpap-earlier/STR-2025-12-01.edf': edf('01.12.24', 366), 'cpap-earlier/SETTINGS-2025-12-01/RGL.tgt': 'r'})
+            self.assertEqual(intake.describe(new)['label'], 'CPAP card, nights to 2026-09-01')
+            self.assertEqual(intake.describe(kept), dict(file='kept.zip', kind='cpap_earlier', label='Earlier CPAP summaries (1 copy), nights 2024-12-01 to 2025-12-01'))
+            home, src, read, left = os.path.join(t, 'originals'), {}, [], []
+            intake.take_cpap(home, src, [(p, *intake.recognise(p)[1:], intake.card_nights(p, intake.recognise(p)[1])) for p in (new, old)], [kept], read, left)
+            # the newest card is read in place, whatever order they came in; the older one is kept as given and its summary joins the copies
+            self.assertEqual(src, dict(cpap='cpap-2026-09-01', cpap_earlier='cpap-earlier'))
+            self.assertTrue(os.path.exists(os.path.join(home, 'cpap-2026-09-01', 'STR.edf')))
+            self.assertTrue(os.path.exists(os.path.join(home, 'cpap-2026-03-01.zip')))
+            self.assertEqual(sorted(os.listdir(os.path.join(home, 'cpap-earlier'))), ['SETTINGS-2025-12-01', 'STR-2025-12-01.edf', 'STR-2026-03-01.edf'])
+            self.assertTrue(os.path.exists(os.path.join(home, 'kept.zip')))
+            self.assertEqual(left, [])
+            # copies alone are kept, and said to be read only beside a card
+            home2, src2, left2 = os.path.join(t, 'alone'), {}, []
+            intake.take_cpap(home2, src2, [], [kept], [], left2)
+            self.assertEqual(src2, dict(cpap_earlier='cpap-earlier'))
+            self.assertEqual(len(left2), 1)
+
     def test_nothing_is_written_beside_the_code(self):
         code = os.path.join(os.path.dirname(os.path.dirname(self.path)), 'code')
         written = [os.path.relpath(os.path.join(r, f), code) for r, _, fs in os.walk(code) for f in fs
