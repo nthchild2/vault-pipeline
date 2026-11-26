@@ -23,50 +23,19 @@ is never replaced, and a report already on file, by name, by its bytes or by its
 undone and the steps that ran are run again, so the vault matches the record as it was. The folders come from VAULT_HOME and VAULT_RECORD
 as for every other script.
 """
-import os, re, sys, json, shutil, signal, hashlib, tempfile, subprocess, importlib.util, unicodedata
+import os, re, sys, json, shutil, signal, tempfile, subprocess, importlib.util, unicodedata
 
 CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location('originals', os.path.join(CODE, 'pipeline', 'originals.py'))
 O = importlib.util.module_from_spec(spec); spec.loader.exec_module(O)
+spec = importlib.util.spec_from_file_location('adding', os.path.join(CODE, 'loaders', 'adding.py'))
+A = importlib.util.module_from_spec(spec); spec.loader.exec_module(A)
+sha, write, run, pdf_text, Undo = A.sha, A.write, A.run, A.pdf_text, A.Undo
 HOME, PIPE, REC = O.HOME, O.PIPE, O.REC
 DOCS = O.source('documents') or HOME   # where the person's documents are kept: sources.json's documents folder, or the originals themselves
 LABS = os.path.join(REC, 'labs.json')
 # the rebuild after an add, in order
 STEPS = [('pipeline/labs/extract.py', PIPE), ('pipeline/build2.py',), ('loaders/build_db.py', 'record', 'sources', 'fts')]
-
-
-def sha(p):
-    with open(p, 'rb') as f: return hashlib.sha256(f.read()).hexdigest()
-
-
-def write(p, data):
-    """A file written whole or not at all: a temporary file beside it, then renamed over it."""
-    fd, t = tempfile.mkstemp(dir=os.path.dirname(p), prefix='.' + os.path.basename(p) + '.')
-    try:
-        with os.fdopen(fd, 'wb') as f: f.write(data if isinstance(data, bytes) else data.encode('utf-8'))
-        os.chmod(t, os.stat(p).st_mode & 0o777 if os.path.exists(p) else 0o644)
-        os.replace(t, p)
-    except BaseException:
-        if os.path.exists(t): os.remove(t)
-        raise
-
-
-def run(script, *args, env=None, stdout=subprocess.DEVNULL):
-    """One of the pipeline's scripts; a failure stops this with the script's own last words. Its stderr is passed on."""
-    r = subprocess.run([sys.executable, '-I', os.path.join(CODE, script), *args], cwd=CODE, env=env, stdout=stdout, stderr=subprocess.PIPE, text=True)
-    sys.stderr.write(r.stderr)
-    if r.returncode:
-        last = ' | '.join(r.stderr.strip().splitlines()[-3:])[-400:]
-        raise SystemExit(f'{os.path.basename(script)} failed (exit {r.returncode})' + (f': {last}' if last else '') + '.')
-    return r.stdout
-
-
-def pdf_text(pdf, out):
-    """The PDF's text, as every other document's was read (PDFKit, one block per page), and its page count."""
-    r = subprocess.run(['swift', os.path.join(CODE, 'pipeline', 'extract_all.swift'), out, pdf], capture_output=True, text=True)
-    m = re.match(r'(\d+)p\t', r.stdout)
-    if r.returncode or not m: raise SystemExit(f'Could not read the text of {pdf}: {(r.stderr or r.stdout).strip()[:300]}')
-    return open(os.path.join(out, os.path.basename(pdf) + '.txt'), encoding='utf-8').read(), int(m.group(1))
 
 
 def sample_date(text):
@@ -144,33 +113,22 @@ def main():
         dest = os.path.join(DOCS, name)
         if os.path.exists(dest) and sha(dest) != sha(pdf): raise SystemExit(f'{dest} already exists and is a different file; nothing was added.')
         tdir = os.path.join(PIPE, 'txt'); txt = os.path.join(tdir, name + '.txt'); dp = os.path.join(PIPE, 'docs_unique.json')
-        saved = {p: open(p, 'rb').read() if os.path.exists(p) else None for p in (LABS, dp, txt)}
-        made = [p for p in (dest, tdir) if not os.path.exists(p)]
-        ran = 0
+        undo = Undo(STEPS); undo.keep(LABS, dp, txt); undo.made(dest, tdir)
         try:
             if not os.path.exists(dest): shutil.copy2(pdf, dest)
             os.makedirs(tdir, exist_ok=True)   # a person built by intake.py has no texts yet
             shutil.copy(os.path.join(tmp, os.path.basename(pdf) + '.txt'), txt)
             # list it, and say when its sample was taken
-            docs = json.loads(saved[dp]) if saved[dp] else []
+            docs = json.loads(undo.saved[dp]) if undo.saved[dp] else []
             if not any(r[0] == name for r in docs):
                 docs.append([name, 1, pages, chars, re.sub(r'\s+', ' ', re.sub(r'--- page \d+ ---', '', text))[:70]])
                 write(dp, json.dumps(docs, ensure_ascii=False))
             labs['reports'].append(dict(d=date, file=name))
             write(LABS, json.dumps(labs, ensure_ascii=False, indent=1))
             say(f'\nKept {dest}; rebuilding the lab values, the record and the search index.')
-            for s in STEPS: ran += 1; run(*s)
+            for s in STEPS: undo.ran(s); run(*s)
         except BaseException as e:
-            for p, b in saved.items():
-                if b is not None: write(p, b)
-                elif os.path.exists(p): os.remove(p)
-            for p in made:   # the kept original, and the texts folder when this add made it
-                if os.path.isfile(p): os.remove(p)
-                elif os.path.isdir(p) and not os.listdir(p): os.rmdir(p)
-            note = 'Nothing was added: the record and the originals are as they were'
-            try:
-                for s in STEPS[:ran]: run(*s)   # the steps that ran wrote from the new record; run them again from the old one
-            except SystemExit as again: note += f', but rebuilding the vault from them failed too ({str(again.code).rstrip(".")}); rebuild it once that is fixed'
+            note = undo.restore()
             if isinstance(e, SystemExit) and isinstance(e.code, str): raise SystemExit(f'{e.code} {note}.') from None
             sys.stderr.write(note + '.\n'); raise
         import sqlite3
