@@ -5,11 +5,20 @@
 
 Two vaults: the made-up person from make.py, and a person with no data and no record. Bitácora's own tests open every screen on both.
 """
-import os, sys, glob, json, shutil, hashlib, sqlite3, zipfile, tempfile, subprocess, unittest
+import os, sys, glob, json, shutil, hashlib, sqlite3, zipfile, tempfile, subprocess, unittest, importlib.util
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import make   # noqa: E402
+
+
+def load(rel):
+    """A pipeline file, loaded by its path under this repository (make.CODE), as the builders load their helpers."""
+    path = os.path.join(make.CODE, rel)
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 CATALOGUE = json.load(open(os.path.join(os.path.dirname(HERE), 'catalogue', 'labs.json'), encoding='utf-8'))
 
@@ -515,6 +524,24 @@ class Archive(unittest.TestCase):
             before = zipped()
             self.assertIn('ALL VERIFIED', run('documents').stdout)
             self.assertEqual(zipped(), before)   # nothing new: the archive is left as it is
+
+
+class Quotes(unittest.TestCase):
+    def test_found_ignores_layout_and_accents(self):
+        q = load('pipeline/read/quotes.py')
+        # soft hyphen in "Apendicecto­mía"; the OCR separator ¦ between two phrases
+        text = 'Levotiroxina 25\nµg en  ayunas ¦ cada 24 h. Apendicecto­mía'
+        self.assertTrue(q.found('Levotiroxina 25 µg en ayunas cada 24 h', text))
+        self.assertTrue(q.found('apendicectomía', text))
+        self.assertTrue(q.found('Apendicectomía', text))   # decomposed accent
+        self.assertTrue(q.found('apendicectomia', text))         # accent dropped by the reader
+        self.assertFalse(q.found('Metformina 850 mg', text))
+        self.assertFalse(q.found('   ', text))
+
+    def test_build_db_uses_the_same_squash(self):
+        with open(os.path.join(make.CODE, 'loaders', 'build_db.py'), encoding='utf-8') as f: src = f.read()
+        self.assertIn('quotes.py', src)
+        self.assertNotIn('def squash(s)', src)
 
 
 if __name__ == '__main__':

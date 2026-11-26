@@ -24,6 +24,8 @@ in_originals = lambda k: os.path.join(HOME, SRC[k]) if SRC.get(k) else None   # 
 DB = os.path.join(ME, 'health.sqlite')
 PIPE = os.path.join(ME, 'pipeline')   # files worked out from the originals
 sys.path.insert(0, os.path.join(HD, 'pipeline')); import originals   # the Apple export from its folder or its archive
+import importlib.util   # pipeline/read/quotes.py: the one squash every quote is checked with, loaded by its path
+_qs = importlib.util.spec_from_file_location('quotes', os.path.join(HD, 'pipeline', 'read', 'quotes.py')); quotes = importlib.util.module_from_spec(_qs); _qs.loader.exec_module(quotes)
 AH = in_originals('apple_health')
 AH_ZIP = in_originals('apple_health_zip')   # the archived export; route files can be read straight from it
 AH_EARLIER = in_originals('apple_health_earlier')   # records an earlier export held and the latest one no longer does, as small export-format files
@@ -684,7 +686,6 @@ def load_archive():
 def load_docfacts():
     import unicodedata
     N = lambda s: unicodedata.normalize('NFC', s or '')
-    def squash(s): return re.sub(r'\s+', ' ', N(s).replace('­', '').replace(' ', ' ')).strip().lower()
     drop('doc_purchases', 'doc_claims', 'doc_vitals', 'doc_recommendations', 'doc_procedures', 'doc_medications', 'doc_findings', 'doc_diagnoses', 'doc_timeline', 'doc_facts', 'doc_meta')
     text = collections.defaultdict(str)          # every text we hold for a file: embedded, rendered, recognised
     for sub in ('txt', 'txt2', 'ocr'):
@@ -703,12 +704,12 @@ def load_docfacts():
     for ex in sorted(glob.glob(os.path.join(PIPE, 'extract', 'docs', '*.json'))):
         for d in json.load(open(ex, encoding='utf-8')):
             f = N(d['file']); names = [f] + [N(c) for c in d.get('copies', [])]
-            src = squash(' '.join(text[n] for n in names)); fsrc = squash(' '.join(forms[n] for n in names))
+            src = quotes.squash(' '.join(text[n] for n in names)); fsrc = quotes.squash(' '.join(forms[n] for n in names))
             con.execute('INSERT OR REPLACE INTO doc_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)', (f, d['kind'], d.get('date'), d.get('issuer'), d.get('author'), d.get('title'), d.get('claim'), None, 1 if d.get('ocr') else 0, os.path.basename(ex), len(d['facts'])))
             for c in d.get('copies', []):
                 con.execute('INSERT OR REPLACE INTO doc_meta VALUES (?,?,?,?,?,?,?,?,?,?,?)', (N(c), d['kind'], d.get('date'), d.get('issuer'), d.get('author'), d.get('title'), d.get('claim'), f, 0, os.path.basename(ex), 0))
             for x in d['facts']:
-                raw = x.get('raw') or ''; q = squash(raw)
+                raw = x.get('raw') or ''; q = quotes.squash(raw)
                 where = 'document text' if q and q in src else 'form field' if q and q in fsrc else None
                 con.execute('INSERT INTO doc_facts (file,doc_kind,date,type,text,fields,raw,raw_in,verified) VALUES (?,?,?,?,?,?,?,?,?)',
                             (f, d['kind'], x.get('date') or d.get('date'), x['type'], x['text'], json.dumps(x.get('fields') or {}, ensure_ascii=False), raw, where, 1 if where else 0))
