@@ -27,10 +27,11 @@ ocr. For one added by this command, what was left out of it then is not proposed
 
 --add adds the document with what the person chose, so the model isn't run again: review.json is the review's --json answer, and
 choices.json gives the document's details ("doc", its date among them) and the proposals taken ("choices": each one's "n", "take", any
-"fields" edited, and "settle", document or on_file, for one the record disagrees with). A proposal not listed is not taken. A proposal
-whose fields were edited is compared with the vault again with them, so its entry says what the edit says. The add is refused for a
-document already in the vault (checked again on the file itself), without a date, with a disagreement taken and not settled, with a
-medication that stops before it starts, or when another file of the same name is in the documents folder. The file is kept under its
+"fields" edited, and "settle", document or on_file, for one the record disagrees with). A proposal not listed is not taken, and the edits
+of one not taken are dropped. A proposal taken whose fields were edited is compared with the vault again with them, so its entry says
+what the edit says. The add is refused for a document already in the vault (checked again on the file itself), without a date or with a
+date other than the review's (review it again then), with a disagreement taken and not settled, with a medication that stops before it
+starts, or when another file of the same name is in the documents folder; the refusal is a sentence for the person. The file is kept under its
 own name in the documents folder (sources.json's documents, or the originals), its text saved in pipeline/txt (pipeline/ocr when it was
 recognised), and it joins pipeline/docs_unique.json; its entry in record/confirmed.json holds the document's details, what was read and
 compared, the choices, the text's source, today's date and the file's sha256. Then build2.py and the record, docfacts, kept, sources
@@ -398,6 +399,14 @@ def already(name, same_as):
     return f'{name} is already in the vault' + (f' as {same_as}' if same_as and same_as != name else '') + '.'
 
 
+SAID = dict(name='the name', dose='the dose', how_often='how often', start='the start date', stop='the stop date', status='the status',
+            since='since when', date='the date', by='who', where='where', time='the time', systolic='the systolic pressure',
+            diastolic='the diastolic pressure', pulse='the pulse', temp_c='the temperature', weight_kg='the weight', height_cm='the height',
+            test='the test', text='the text')   # a field as an error names it to the person
+DATES = ('start', 'stop', 'date', 'since', 'time')
+CHANGED_DATE = "The document's date changed since it was reviewed; review it again."
+
+
 def about(p, f=None):
     """What a proposal is about, for an error: its name or test, else its kind and number."""
     f = f or p.get('fields') or {}
@@ -405,26 +414,29 @@ def about(p, f=None):
 
 
 def chosen(r, ch):
-    """The choices, checked against the review: each of one of its proposals, once; edited fields the kind's own, in the record's form (a
-    date as YYYY-MM-DD, a measurement a number), and one that can't be read refused; settle document or on_file."""
+    """The choices, checked against the review: each of one of its proposals, once; settle document or on_file; for one taken, its edited
+    fields the kind's own, in the record's form (a date as YYYY-MM-DD, a measurement a number), and one that can't be read refused. The
+    edits of a proposal not taken are dropped. Every refusal is a sentence the person can read."""
     props = {p['n']: p for p in r['proposals']}
-    if not isinstance(ch.get('choices'), list): raise SystemExit('The choices give no list of the proposals taken ("choices").')
+    if not isinstance(ch.get('choices'), list): raise SystemExit("The choices don't say which lines of the review were taken.")
     out = []
     for c in ch['choices']:
         n = c.get('n') if isinstance(c, dict) else None
-        if type(n) is not int or n not in props: raise SystemExit(f"{n!r} is not the number of one of the review's proposals.")
-        if any(x['n'] == n for x in out): raise SystemExit(f'Proposal {n} is chosen twice.')
-        p, edits = props[n], c.get('fields') or {}
-        if not isinstance(edits, dict): raise SystemExit(f"{about(p)}: the edited fields aren't a list of names and values.")
-        fields = {}
-        for k, v in edits.items():
-            if k not in FIELDS[p['kind']]: raise SystemExit(f'{about(p)}: a {p["kind"]} has no field {k!r}.')
+        if type(n) is not int or n not in props: raise SystemExit("One of the choices doesn't match a line of the review.")
+        p = props[n]
+        if any(x['n'] == n for x in out): raise SystemExit(f'{about(p)} is chosen twice.')
+        settle = c.get('settle')
+        if settle not in (None, 'document', 'on_file'): raise SystemExit(f'{about(p)}: it can be settled only as the document says or as on file.')
+        take, edits, fields = bool(c.get('take')), c.get('fields') or {}, {}
+        if take and not isinstance(edits, dict): raise SystemExit(f"{about(p)}: the changes made to it can't be read.")
+        for k, v in edits.items() if take else ():
+            if k not in FIELDS[p['kind']]: raise SystemExit(f"{about(p)}: one of its changes is to something a {p['kind']} doesn't have.")
+            if isinstance(v, (dict, list)): raise SystemExit(f"{about(p)}: {SAID[k]} can't be read.")
             fields[k] = field(p['kind'], k, v)
             if fields[k] is None and plain(v) is not None:
-                raise SystemExit(f"{about(p)}: {k} {v!r} can't be read" + (' as a date (YYYY-MM-DD).' if k in DEFAULT.values() or k == 'stop' else '.'))
-        settle = c.get('settle')
-        if settle not in (None, 'document', 'on_file'): raise SystemExit(f'{about(p)}: settle is document or on_file, not {settle!r}.')
-        out.append(dict(n=n, take=bool(c.get('take')), **({'fields': fields} if fields else {}), **({'settle': settle} if settle else {})))
+                raise SystemExit(f"{about(p)}: {SAID[k]} '{plain(v)}' " + ("isn't a date." if k in DATES else "isn't a number." if k in WHAT['vital']
+                                 else "isn't one of active, being looked into or past." if k == 'status' else "can't be read."))
+        out.append(dict(n=n, take=take, **({'fields': fields} if fields else {}), **({'settle': settle} if settle else {})))
     return out
 
 
@@ -451,10 +463,10 @@ def add(path, review_path, choices_path):
     r, ch = answer_file(review_path, 'a review answer'), answer_file(choices_path, 'a set of choices')
     if r.get('lab'): raise SystemExit(f'{name} is a lab report: add it with loaders/add_lab_report.py.')
     ok = lambda p, kinds: isinstance(p, dict) and type(p.get('n')) is int and p.get('kind') in kinds and isinstance(p.get('fields'), dict)
-    if r.get('error') or not isinstance(r.get('proposals'), list) or not isinstance(r.get('kept'), list) \
+    if r.get('error') or not isinstance(r.get('doc'), dict) or not isinstance(r.get('proposals'), list) or not isinstance(r.get('kept'), list) \
        or not all(ok(p, GROUPS) for p in r['proposals']) or not all(ok(p, KEPT) for p in r['kept']):
         raise SystemExit(f'{review_path} is not the review of a document' + (f" (it says: {str(r['error']).rstrip('.')})" if r.get('error') else '') + '.')
-    if unicodedata.normalize('NFC', str(r.get('name'))) != name: raise SystemExit(f'{review_path} is the review of {r.get("name")}, not of {name}.')
+    if unicodedata.normalize('NFC', str(r.get('name'))) != name: raise SystemExit(f'{review_path} is not the review of {name}.')
     if r.get('known'): raise SystemExit(already(name, r.get('same_as')))
     if not os.path.exists(VAULT): raise SystemExit(f'There is no vault at {VAULT} to add the document to: build it first.')
 
@@ -462,8 +474,9 @@ def add(path, review_path, choices_path):
     given = ch.get('doc') if isinstance(ch.get('doc'), dict) else {}
     doc = {k: plain(given.get(k)) for k in ('kind', 'date', 'issuer', 'author', 'title')}
     if not doc['date']: raise SystemExit(NO_DATE)
-    if not when(doc['date']): raise SystemExit(f"{doc['date']!r} is not a date: give the document's date as YYYY-MM-DD.")
+    if not when(doc['date']): raise SystemExit(f"'{doc['date']}' isn't a date: give the document's date as YYYY-MM-DD.")
     doc['date'] = when(doc['date'])
+    if doc['date'] != r['doc'].get('date'): raise SystemExit(CHANGED_DATE)   # the review compared everything as of its own date
     if doc['kind']: doc['kind'] = doc['kind'].lower() if doc['kind'].lower() in DOC_KINDS else 'other'
     picks = chosen(r, ch)
     # a proposal whose fields were edited is compared again with them, so that its entry says what the edit says
@@ -480,11 +493,11 @@ def add(path, review_path, choices_path):
     for p in took:
         f = p['fields']
         if p['kind'] in WHAT and all(f.get(k) is None for k in WHAT[p['kind']]):
-            raise SystemExit(f"{about(p)}: the edit leaves nothing to add (it needs {' or '.join(WHAT[p['kind']])}).")
+            raise SystemExit(f'{about(p)}: the changes leave it saying nothing to add.')
         if p['kind'] == 'medication' and f.get('stop') and f['stop'] < (f.get('start') or doc['date']):
             raise SystemExit(f'{about(p, f)}: the stop date is before the start.')
-        if p.get('compare') == 'disagrees' and not p.get('settle'):
-            raise SystemExit(f"{p.get('says') or about(p, f)}: settle it as the document says or as on file before adding it.")
+        if p.get('compare') == 'disagrees' and not p.get('settle'):   # says starts with what it is about ('<name>: ...')
+            raise SystemExit(f"{(p.get('says') or about(p, f)).rstrip('.')}. Choose how to settle it (as the document says or as on file) before adding it.")
 
     # the file itself: not already in the vault, under any name, and its name not another document's
     tmp = tempfile.mkdtemp(prefix='read-document-')
