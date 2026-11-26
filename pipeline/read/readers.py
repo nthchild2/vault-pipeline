@@ -47,16 +47,20 @@ def _which():
 
 
 def _binary():
-    """The compiled Swift reader, built first when it is missing or older than reader.swift. Raises Failed when it can't be built."""
+    """The compiled Swift reader, built first when it is missing or older than reader.swift. Raises Failed when it can't be built. It is
+    built beside its place and then put there, so that two reviews at once never find half a binary."""
     if not os.path.exists(BINARY) or os.path.getmtime(SOURCE) > os.path.getmtime(BINARY):
         os.makedirs(os.path.dirname(BINARY), exist_ok=True)
+        new = f'{BINARY}.{os.getpid()}'
         try:
-            r = subprocess.run([SWIFTC, '-O', '-parse-as-library', SOURCE, '-o', BINARY], capture_output=True, text=True)
+            r = subprocess.run([SWIFTC, '-O', '-parse-as-library', SOURCE, '-o', new], capture_output=True, text=True, encoding='utf-8')
         except OSError as e:
             raise Failed(f"the Swift compiler ({SWIFTC}) couldn't be run ({e.strerror or e}); install Xcode or its command line tools")
         if r.returncode:
+            if os.path.exists(new): os.remove(new)
             raise Failed('the reader could not be built (FoundationModels needs the macOS 26 SDK or later): '
                          + (r.stderr.strip().splitlines() or ['no message'])[-1])
+        os.replace(new, BINARY)
     return BINARY
 
 
@@ -64,7 +68,7 @@ def _run(args, timeout, stdin=None):
     """The JSON the Swift reader prints for these arguments. Raises Failed when it can't be built or run, runs past the timeout,
     exits with an error or prints something that isn't a JSON object."""
     try:
-        r = subprocess.run([_binary(), *args], input=stdin, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run([_binary(), *args], input=stdin, capture_output=True, text=True, encoding='utf-8', timeout=timeout)
     except subprocess.TimeoutExpired:
         raise Failed(f'the reader took longer than {timeout} seconds and was stopped')
     except OSError as e:

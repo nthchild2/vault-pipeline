@@ -25,7 +25,8 @@ import FoundationModels
 
 let instructions = """
 You read a part of a person's own medical document, written in Spanish or English, and list what it states, for that person's record.
-Take only what the text states: never add, guess or complete anything. Write every date as YYYY-MM-DD.
+Take only what the text states: never add, guess or complete anything. Write every date as YYYY-MM-DD. \
+Dates in these documents are written day first (DD/MM/YYYY): 06/07/2024 is 6 July 2024, written 2024-07-06.
 Make one proposal for each medicine (medication), condition or diagnosis (condition), procedure or surgery (procedure), \
 vital-sign reading such as blood pressure, pulse, temperature, weight or height (vital), and test or study ordered (order).
 A condition is a disease or diagnosis the text says the person has: in a diagnosis, an impression or the person's history. \
