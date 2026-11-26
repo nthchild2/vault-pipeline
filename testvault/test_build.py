@@ -766,6 +766,34 @@ class ReadDocument(unittest.TestCase):
         try: return r.returncode, json.loads(r.stdout)
         except ValueError: self.fail(f'stdout is not one JSON object (exit {r.returncode}): {r.stdout[-500:]!r}\n{r.stderr[-2000:]}')
 
+    def doc_command(self, person, code, *args):
+        """read_document.py with --json and no reader to ask (an add never runs the model): (exit code, the one JSON object it printed)"""
+        r = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'read_document.py'), *args, '--json'], capture_output=True, text=True,
+                           env=dict(os.environ, VAULT_HOME=person, VAULT_READER=f'fixed:{os.path.join(person, "no-reading.json")}'))
+        try: return r.returncode, json.loads(r.stdout)
+        except ValueError: self.fail(f'stdout is not one JSON object (exit {r.returncode}): {r.stdout[-500:]!r}\n{r.stderr[-2000:]}')
+
+    def add(self, t, person, code, file, review, choices):
+        """read_document.py --add on the file, with the review answer and the choices written to t"""
+        rv, ch = os.path.join(t, 'review.json'), os.path.join(t, 'choices.json')
+        for path, x in ((rv, review), (ch, choices)):
+            with open(path, 'w', encoding='utf-8') as f: json.dump(x, f, ensure_ascii=False)
+        return self.doc_command(person, code, file, '--add', '--review', rv, '--choices', ch)
+
+    def clear(self, person, code, test, day):
+        return self.doc_command(person, code, '--clear-order', test, '--date', day)
+
+    def reviewed_receta(self, t):
+        """the made-up person with the prescription reviewed and every proposal taken, each disagreement settled as on file, but not added
+        yet: (vault, person, code, the PDF, its review, the choices, the day, the weight it says)"""
+        vault, person, code = self.person(t)
+        day, kg = self.scale_day(vault); w = round(kg + 2, 1)
+        pdf = self.pdf_of(t, self.prescription(day, w), 'receta')
+        rc, rev = self.read(t, person, code, pdf, self.reading(day, w), '--review')
+        self.assertEqual(rc, 0, rev)
+        ch = dict(doc=rev['doc'], choices=[dict(n=p['n'], take=True, **({'settle': 'on_file'} if p['compare'] == 'disagrees' else {})) for p in rev['proposals']])
+        return vault, person, code, pdf, rev, ch, day, w
+
     def test_each_rule_of_a_confirmed_entry(self):
         L = {'name': 'Levothyroxine 25 µg', 'start': '2026-06-10', 'end': None, 'dose': None}
         F = {'name': 'Ferrous sulfate 325 mg', 'start': '2026-05-21', 'end': '2026-07-16', 'dose': None}
@@ -1092,6 +1120,134 @@ class ReadDocument(unittest.TestCase):
             rc, j = self.read(t, person, code, self.pdf_of(t, REPORT, 'lab'), self.reading('2026-11-15', 60), '--review')
             self.assertEqual((rc, j.get('lab')), (0, True))
             self.assertEqual(j, dict(lab=True, name='lab.pdf'))
+
+    # ---- the add: loaders/read_document.py --add, and --clear-order
+    @on_a_mac
+    def test_review_then_add_then_a_later_dose(self):
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code = self.person(t)
+            day, kg = self.scale_day(vault); w = round(kg + 2, 1)
+            pdf = self.pdf_of(t, self.prescription(day, w), 'receta')
+            rc, rev = self.read(t, person, code, pdf, self.reading(day, w), '--review')
+            ch = dict(doc=rev['doc'], choices=[dict(n=p['n'], take=True, **({'settle': 'on_file'} if p['compare'] == 'disagrees' else {})) for p in rev['proposals']])
+            rc, j = self.add(t, person, code, pdf, rev, ch)
+            self.assertEqual((rc, j.get('added')), (0, 9), j)
+            self.assertEqual(j, dict(added=9, file='receta.pdf'))
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True); q = lambda s: db.execute(s).fetchall()
+            self.assertEqual(q("SELECT dose FROM treatments WHERE name='Levothyroxine 25 µg'"), [('25 µg',)])
+            self.assertEqual(q(f"SELECT name FROM treatments WHERE start='{day}'"), [('Ferrous sulfate 325 mg',)])
+            self.assertEqual(q("SELECT kind FROM documents WHERE file='receta.pdf'"), [('Prescription',)])
+            self.assertEqual(q(f"SELECT count(*) FROM vital_signs WHERE weight_kg={w}"), [(0,)])   # settled as on file
+            self.assertEqual(dict(q("SELECT test, state FROM orders")), {'TSH': 'registered', 'Holter de 24 hrs': 'open'})
+            db.close()
+            # what was filed: the original under its own name, its text, its line in the document list, and the entry as shapes.md gives it
+            with open(pdf, 'rb') as a, open(os.path.join(person, 'originals', 'receta.pdf'), 'rb') as b: self.assertEqual(a.read(), b.read())
+            self.assertTrue(os.path.isfile(os.path.join(person, 'pipeline', 'txt', 'receta.pdf.txt')))
+            with open(os.path.join(person, 'pipeline', 'docs_unique.json'), encoding='utf-8') as f: row = json.load(f)[-1]
+            self.assertEqual(row[:4], ['receta.pdf', 1, 1, rev['chars']]); self.assertTrue(row[4].startswith('Receta médica. Fecha:'), row)
+            with open(os.path.join(person, 'record', 'confirmed.json'), encoding='utf-8') as f: e = json.load(f)['documents'][0]
+            self.assertEqual((e['file'], e['added'], e['doc'], e['text_source'], e['dropped'], e['kept'], e['choices'], e['proposals']),
+                             ('receta.pdf', time.strftime('%Y-%m-%d'), rev['doc'], 'pdf', 1, rev['kept'], ch['choices'], rev['proposals']))
+            with open(pdf, 'rb') as f: self.assertEqual(e['sha256'], hashlib.sha256(f.read()).hexdigest())
+            rc, j = self.clear(person, code, 'Holter de 24 hrs', day)
+            self.assertEqual((rc, j), (0, {'cleared': 'Holter de 24 hrs'}))
+            self.assertNotEqual(self.clear(person, code, 'Holter de 24 hrs', day)[0], 0)
+            self.assertEqual(self.clear(person, code, 'TSH', day), (1, {'error': f'There is no open order for TSH on {day}.'}))   # registered
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            self.assertEqual(db.execute("SELECT state FROM orders WHERE test='Holter de 24 hrs'").fetchall(), [('cleared',)]); db.close()
+            # a later prescription at a new dose: the course on file ends the day before
+            pdf2 = self.pdf_of(t, 'Receta médica. Fecha: 01/12/2026.\nLevotiroxina 50 µg en ayunas cada 24 h.', 'receta-2')
+            r2 = dict(available=True, reason=None, chunks=[dict(ok=True, doc=dict(kind='prescription', date='2026-12-01', title='Receta médica'),
+                      proposals=[dict(kind='medication', name='Levotiroxina', dose='50 µg', howOften='cada 24 h', quote='Levotiroxina 50 µg en ayunas cada 24 h')])])
+            rc, rev2 = self.read(t, person, code, pdf2, r2, '--review')
+            self.assertEqual(rc, 0, rev2); self.assertEqual(rev2['proposals'][0]['compare'], 'changes')
+            rc, j = self.add(t, person, code, pdf2, rev2, dict(doc=rev2['doc'], choices=[dict(n=0, take=True)]))
+            self.assertEqual(rc, 0, j)
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            self.assertEqual(db.execute("SELECT name, start, end, dose FROM treatments WHERE name LIKE 'Levothyroxine%' ORDER BY start").fetchall(),
+                             [('Levothyroxine 25 µg', '2026-06-10', '2026-11-30', '25 µg'), ('Levothyroxine 50 µg', '2026-12-01', None, '50 µg')])
+            db.close()
+
+    @on_a_mac
+    def test_the_same_document_under_another_name_is_known(self):
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code, pdf, rev, ch, day, w = self.reviewed_receta(t)
+            self.assertEqual(self.add(t, person, code, pdf, rev, ch)[0], 0)
+            other = os.path.join(t, 'otra.pdf'); shutil.copy(pdf, other)
+            rc, seen = self.read(t, person, code, other, self.reading(day, w), '--review')
+            self.assertEqual((rc, seen['known'], seen['same_as']), (0, True, 'receta.pdf'))
+            rc, j = self.add(t, person, code, other, seen, ch); self.assertEqual(rc, 1); self.assertIn('already', j['error'])
+            # the review's word isn't taken alone: one that says the document is new is refused as well
+            rc, j = self.add(t, person, code, other, dict(seen, known=False, same_as=None), ch); self.assertEqual(rc, 1); self.assertIn('already', j['error'])
+            self.assertFalse(os.path.exists(os.path.join(person, 'originals', 'otra.pdf')))
+            with open(os.path.join(person, 'record', 'confirmed.json'), encoding='utf-8') as f: self.assertEqual(len(json.load(f)['documents']), 1)
+
+    @on_a_mac
+    def test_a_stop_before_the_start_is_refused(self):
+        """and the other refusals: no date, a disagreement taken without settling it (also one an edit makes), a different file of the same
+        name in the originals. An edited proposal is compared again, and the entry says what the edit says"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code, pdf, rev, ch, day, w = self.reviewed_receta(t)
+            confirmed = os.path.join(person, 'record', 'confirmed.json')
+            edit = lambda n, **x: dict(ch, choices=[dict(c, **x) if c['n'] == n else c for c in ch['choices']])
+            rc, j = self.add(t, person, code, pdf, rev, edit(0, fields=dict(start=day, stop='2026-01-01')))
+            self.assertEqual(rc, 1); self.assertIn('the stop date is before the start', j['error'])
+            self.assertEqual(j, {'error': 'Levotiroxina: the stop date is before the start.'})
+            rc, j = self.add(t, person, code, pdf, rev, dict(ch, doc=dict(rev['doc'], date=None)))
+            self.assertEqual((rc, list(j)), (1, ['error']))
+            rc, j = self.add(t, person, code, pdf, rev, dict(ch, choices=[{k: v for k, v in c.items() if k != 'settle'} for c in ch['choices']]))
+            self.assertEqual((rc, list(j)), (1, ['error'])); self.assertIn('settle', j['error'])
+            # an edit that makes the procedure disagree with the record (which has only 2009) needs settling too
+            surgery = next(p['n'] for p in rev['proposals'] if p['kind'] == 'procedure')
+            self.assertEqual(next(p['compare'] for p in rev['proposals'] if p['n'] == surgery), 'upgrades')
+            rc, j = self.add(t, person, code, pdf, rev, edit(surgery, fields=dict(date='2010-05-01')))
+            self.assertEqual((rc, list(j)), (1, ['error'])); self.assertIn('settle', j['error'])
+            self.assertFalse(os.path.exists(confirmed))
+            # a different file of the same name in the originals
+            kept = os.path.join(person, 'originals', 'receta.pdf')
+            with open(kept, 'wb') as f: f.write(b'%PDF-1.4 another document')
+            rc, j = self.add(t, person, code, pdf, rev, ch)
+            self.assertEqual(rc, 1); self.assertIn('already exists and is a different file', j['error'])
+            os.remove(kept); self.assertFalse(os.path.exists(confirmed))
+            # settled, the edited proposal is kept compared again: the record's date stays, and the entry says what the edit says
+            rc, j = self.add(t, person, code, pdf, rev, edit(surgery, fields=dict(date='2010-05-01'), settle='on_file'))
+            self.assertEqual(rc, 0, j)
+            with open(confirmed, encoding='utf-8') as f: e = json.load(f)['documents'][0]
+            p = next(p for p in e['proposals'] if p['n'] == surgery)
+            self.assertEqual((p['fields']['date'], p['compare'], p['on_file']), ('2009-03-12', 'disagrees', {'name': 'Appendectomy', 'date': '2009'}))
+            self.assertIn('2010-05-01', p['says'])
+            self.assertEqual([p for p in e['proposals'] if p['n'] != surgery], [p for p in rev['proposals'] if p['n'] != surgery])
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            self.assertEqual(db.execute("SELECT date FROM surgeries WHERE name='Appendectomy'").fetchall(), [('2009',)])
+            db.close()
+
+    @on_a_mac
+    def test_a_failed_add_changes_nothing(self):
+        """as for a lab report: when a rebuild step fails, the record, the originals, the texts and the document list are as they were, and
+        the vault too; the error carries the step's own words, and the add works once the step is fixed"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code, pdf, rev, ch, day, w = self.reviewed_receta(t)
+            def state():
+                files = {}
+                for top in ('record', 'originals', 'pipeline/txt', 'pipeline/ocr'):
+                    for root, _, names in os.walk(os.path.join(person, top)):
+                        for n in names:
+                            p = os.path.join(root, n)
+                            with open(p, 'rb') as f: files[os.path.relpath(p, person)] = hashlib.sha256(f.read()).hexdigest()
+                with open(os.path.join(person, 'pipeline', 'docs_unique.json'), 'rb') as f: files['docs'] = f.read()
+                return files
+            before, vault_before = state(), fingerprint(vault)
+            b2 = os.path.join(code, 'pipeline', 'build2.py')
+            with open(b2, encoding='utf-8') as f: good = f.read()
+            with open(b2, 'w', encoding='utf-8') as f: f.write("import sys\nsys.exit('build2 broke on purpose')\n")
+            rc, j = self.add(t, person, code, pdf, rev, ch)
+            self.assertEqual(rc, 1)
+            self.assertIn('build2.py failed', j['error']); self.assertIn('build2 broke on purpose', j['error']); self.assertIn('Nothing was added', j['error'])
+            self.assertEqual(state(), before)
+            self.assertEqual(fingerprint(vault), vault_before)
+            with open(b2, 'w', encoding='utf-8') as f: f.write(good)
+            rc, j = self.add(t, person, code, pdf, rev, ch)
+            self.assertEqual((rc, j.get('added')), (0, 9), j)
 
 
 if __name__ == '__main__':

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Read one medical document, a PDF or a photo, and show what it would add to the record. Nothing is written to the vault or the record.
+"""Read one medical document, a PDF or a photo, show what it would add to the record, and add what the person chose from it.
 
-  python3 -I loaders/read_document.py <file> --review [--date YYYY-MM-DD] [--reading reading.json] [--json]
+  python3 -I loaders/read_document.py <file> --review [--date YYYY-MM-DD] [--reading reading.json] [--json]       nothing changes
+  python3 -I loaders/read_document.py <file> --add --review review.json --choices choices.json [--json]
+  python3 -I loaders/read_document.py --clear-order "<test>" --date YYYY-MM-DD [--json]
 
 The file is a PDF or a photo (JPEG, PNG or HEIC). Its text is the PDF's own or, for a photo or a PDF with almost no text of its own (a
 scan), what Apple's text recognition finds in it (pipeline/tools/pdfocr and ocrbin, built from their .swift files when they are missing or
@@ -23,11 +25,27 @@ A document already in the vault, under any name, is reported as known, with the 
 listed in pipeline/docs_unique.json or added by this command (record/confirmed.json), or the text saved for one in pipeline/txt, txt2 or
 ocr. For one added by this command, what was left out of it then is not proposed again.
 
-With --json, stdout is one JSON object and nothing else (for the app): the review; {"lab": true, "name": ...} for a lab report; on failure
-{"error": ...} and exit code 1, with "needs": "date" and what was read ("doc", "proposals" and "kept", not compared) when only the date is
-missing. The folders come from VAULT_HOME and VAULT_RECORD as for every other script.
+--add adds the document with what the person chose, so the model isn't run again: review.json is the review's --json answer, and
+choices.json gives the document's details ("doc", its date among them) and the proposals taken ("choices": each one's "n", "take", any
+"fields" edited, and "settle", document or on_file, for one the record disagrees with). A proposal not listed is not taken. A proposal
+whose fields were edited is compared with the vault again with them, so its entry says what the edit says. The add is refused for a
+document already in the vault (checked again on the file itself), without a date, with a disagreement taken and not settled, with a
+medication that stops before it starts, or when another file of the same name is in the documents folder. The file is kept under its
+own name in the documents folder (sources.json's documents, or the originals), its text saved in pipeline/txt (pipeline/ocr when it was
+recognised), and it joins pipeline/docs_unique.json; its entry in record/confirmed.json holds the document's details, what was read and
+compared, the choices, the text's source, today's date and the file's sha256. Then build2.py and the record, docfacts, kept, sources
+and search stages of build_db.py run again. If any step fails, or the add is stopped, every change is undone and the steps that ran are
+run again, so the vault matches the record as it was.
+
+--clear-order marks an order the vault shows as open (ordered, not registered) as no longer waiting for a result, in
+record/confirmed.json, and runs the record, sources and search stages again, undone the same way if they fail.
+
+With --json, stdout is one JSON object and nothing else (for the app): the review; {"lab": true, "name": ...} for a lab report;
+{"added": <proposals taken>, "file": <name>} for an add; {"cleared": <test>} for an order cleared; on failure {"error": ...} and exit code
+1, with "needs": "date" and what was read ("doc", "proposals" and "kept", not compared) when only the review's date is missing. The
+folders come from VAULT_HOME and VAULT_RECORD as for every other script.
 """
-import os, re, sys, json, math, shutil, signal, tempfile, subprocess, importlib.util, unicodedata
+import os, re, sys, json, math, shutil, signal, sqlite3, tempfile, subprocess, importlib.util, unicodedata
 from datetime import date as Date
 
 CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +64,9 @@ Q, R, CMP, C = (_load(f'pipeline/read/{m}.py') for m in ('quotes', 'readers', 'c
 HOME, PIPE, REC = O.HOME, O.PIPE, O.REC
 DOCS = O.source('documents') or HOME   # where the person's documents are kept: sources.json's documents folder, or the originals themselves
 VAULT = os.path.join(O.ME, 'health.sqlite')
+CONFIRMED, LISTED = os.path.join(REC, C.FILE), os.path.join(PIPE, 'docs_unique.json')
+ADD_STEPS = [('pipeline/build2.py',), ('loaders/build_db.py', 'record', 'docfacts', 'kept', 'sources', 'fts')]   # the rebuild after an add, in order
+CLEAR_STEPS = [('loaders/build_db.py', 'record', 'sources', 'fts')]
 TOOLS = os.path.join(CODE, 'pipeline', 'tools')
 SWIFTC = 'swiftc'
 
@@ -168,22 +189,27 @@ def bare(text):
 def known(path, text):
     """(same_as, entry): the document in the vault that this one repeats under any name, and its record/confirmed.json entry when it was
     added by this command (else None); (None, None) for a new one. A document repeats another when it has the bytes of that one's original
-    in the documents source, or the text saved for it in pipeline/txt, txt2 or ocr: first those added from confirmed.json, then any
-    other text saved, then any other original listed in pipeline/docs_unique.json."""
+    in the documents source (for one added by this command, the sha256 its entry keeps), or the text saved for it in pipeline/txt, txt2
+    or ocr: first those added from confirmed.json, then any other text saved, then any other original listed in pipeline/docs_unique.json."""
     flat, size, digest = bare(text), os.path.getsize(path), []
+
+    def mine():
+        if not digest: digest.append(A.sha(path))
+        return digest[0]
 
     def same_bytes(f):
         o = os.path.join(DOCS, f)
         if not f or not os.path.isfile(o) or os.path.getsize(o) != size: return False
-        if not digest: digest.append(A.sha(path))
-        return A.sha(o) == digest[0]
+        return A.sha(o) == mine()
 
     def same_text(t):
         with open(t, encoding='utf-8', errors='replace') as fh: return bare(fh.read()) == flat
 
     for e in C.load(REC).get('documents') or []:
         f = e.get('file') or ''
-        if f and (same_bytes(f) or any(same_text(t) for t in (os.path.join(PIPE, d, f + '.txt') for d in SAVED) if os.path.isfile(t))): return f, e
+        if not f: continue
+        if (e['sha256'] == mine() if isinstance(e.get('sha256'), str) else same_bytes(f)) or \
+           any(same_text(t) for t in (os.path.join(PIPE, d, f + '.txt') for d in SAVED) if os.path.isfile(t)): return f, e
     for d in SAVED:
         folder = os.path.join(PIPE, d)
         for n in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
@@ -357,6 +383,163 @@ def show(r):
     print('\nNothing was changed.')
 
 
+# ---------------------------------------------------------------- the add, and clearing an order
+def answer_file(path, what):
+    """The JSON object in a file the app wrote (the review answer, or the choices)."""
+    try:
+        with open(path, encoding='utf-8') as f: x = json.load(f)
+    except OSError as e: raise SystemExit(f'{path} could not be read: {e.strerror or e}.')
+    except ValueError: x = None
+    if not isinstance(x, dict): raise SystemExit(f'{path} is not {what}.')
+    return x
+
+
+def already(name, same_as):
+    return f'{name} is already in the vault' + (f' as {same_as}' if same_as and same_as != name else '') + '.'
+
+
+def about(p, f=None):
+    """What a proposal is about, for an error: its name or test, else its kind and number."""
+    f = f or p.get('fields') or {}
+    return f.get('name') or f.get('test') or f"{p['kind'].capitalize()} {p['n']}"
+
+
+def chosen(r, ch):
+    """The choices, checked against the review: each of one of its proposals, once; edited fields the kind's own, in the record's form (a
+    date as YYYY-MM-DD, a measurement a number), and one that can't be read refused; settle document or on_file."""
+    props = {p['n']: p for p in r['proposals']}
+    if not isinstance(ch.get('choices'), list): raise SystemExit('The choices give no list of the proposals taken ("choices").')
+    out = []
+    for c in ch['choices']:
+        n = c.get('n') if isinstance(c, dict) else None
+        if type(n) is not int or n not in props: raise SystemExit(f"{n!r} is not the number of one of the review's proposals.")
+        if any(x['n'] == n for x in out): raise SystemExit(f'Proposal {n} is chosen twice.')
+        p, edits = props[n], c.get('fields') or {}
+        if not isinstance(edits, dict): raise SystemExit(f"{about(p)}: the edited fields aren't a list of names and values.")
+        fields = {}
+        for k, v in edits.items():
+            if k not in FIELDS[p['kind']]: raise SystemExit(f'{about(p)}: a {p["kind"]} has no field {k!r}.')
+            fields[k] = field(p['kind'], k, v)
+            if fields[k] is None and plain(v) is not None:
+                raise SystemExit(f"{about(p)}: {k} {v!r} can't be read" + (' as a date (YYYY-MM-DD).' if k in DEFAULT.values() or k == 'stop' else '.'))
+        settle = c.get('settle')
+        if settle not in (None, 'document', 'on_file'): raise SystemExit(f'{about(p)}: settle is document or on_file, not {settle!r}.')
+        out.append(dict(n=n, take=bool(c.get('take')), **({'fields': fields} if fields else {}), **({'settle': settle} if settle else {})))
+    return out
+
+
+def changed(undo, work, nothing):
+    """work(), then the rebuild steps the undo was given. On any failure, or a stop, everything is put back as it was (with stops ignored
+    meanwhile, so a second one can't cut that short) and the error says so after the failing step's own words."""
+    try:
+        work()
+        for s in undo.steps: undo.ran(s); A.run(*s)
+    except BaseException as e:
+        try: signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        except ValueError: pass   # not the main thread, where no signal arrives anyway
+        note = undo.restore().replace('Nothing was added', nothing, 1)
+        if isinstance(e, SystemExit) and isinstance(e.code, str): raise SystemExit(f'{e.code} {note}.') from None
+        if isinstance(e, Exception):   # a fault of this script's own: its traceback for whoever fixes it, and the note in the answer
+            import traceback; traceback.print_exception(type(e), e, e.__traceback__)
+            raise SystemExit(f'{type(e).__name__}: {e}. {note}.') from None
+        sys.stderr.write(note + '.\n'); raise
+
+
+def add(path, review_path, choices_path):
+    """Adds the document at path with the choices made on its review: {"added": <proposals taken>, "file": <name>}."""
+    name = unicodedata.normalize('NFC', os.path.basename(path))
+    r, ch = answer_file(review_path, 'a review answer'), answer_file(choices_path, 'a set of choices')
+    if r.get('lab'): raise SystemExit(f'{name} is a lab report: add it with loaders/add_lab_report.py.')
+    ok = lambda p, kinds: isinstance(p, dict) and type(p.get('n')) is int and p.get('kind') in kinds and isinstance(p.get('fields'), dict)
+    if r.get('error') or not isinstance(r.get('proposals'), list) or not isinstance(r.get('kept'), list) \
+       or not all(ok(p, GROUPS) for p in r['proposals']) or not all(ok(p, KEPT) for p in r['kept']):
+        raise SystemExit(f'{review_path} is not the review of a document' + (f" (it says: {str(r['error']).rstrip('.')})" if r.get('error') else '') + '.')
+    if unicodedata.normalize('NFC', str(r.get('name'))) != name: raise SystemExit(f'{review_path} is the review of {r.get("name")}, not of {name}.')
+    if r.get('known'): raise SystemExit(already(name, r.get('same_as')))
+    if not os.path.exists(VAULT): raise SystemExit(f'There is no vault at {VAULT} to add the document to: build it first.')
+
+    # the document's details, its date first, and the choices
+    given = ch.get('doc') if isinstance(ch.get('doc'), dict) else {}
+    doc = {k: plain(given.get(k)) for k in ('kind', 'date', 'issuer', 'author', 'title')}
+    if not doc['date']: raise SystemExit(NO_DATE)
+    if not when(doc['date']): raise SystemExit(f"{doc['date']!r} is not a date: give the document's date as YYYY-MM-DD.")
+    doc['date'] = when(doc['date'])
+    if doc['kind']: doc['kind'] = doc['kind'].lower() if doc['kind'].lower() in DOC_KINDS else 'other'
+    picks = chosen(r, ch)
+    # a proposal whose fields were edited is compared again with them, so that its entry says what the edit says
+    edits = {c['n']: c['fields'] for c in picks if c['take'] and c.get('fields')}
+    proposals = []
+    with CMP.OnFile(VAULT) as on:
+        for p in r['proposals']:
+            f = {**p['fields'], **edits.get(p['n'], {})}
+            if f != p['fields']: p = {**p, **{k: v for k, v in CMP.compare({**p, 'fields': f}, doc['date'], on).items() if k in ('compare', 'on_file', 'says')}}
+            proposals.append(p)
+    entry = dict(file=name, added=Date.today().isoformat(), sha256=None, doc=doc, text_source=None, proposals=proposals, kept=r['kept'],
+                 dropped=r.get('dropped') or 0, choices=picks)
+    took = C.taken(entry)
+    for p in took:
+        f = p['fields']
+        if p['kind'] in WHAT and all(f.get(k) is None for k in WHAT[p['kind']]):
+            raise SystemExit(f"{about(p)}: the edit leaves nothing to add (it needs {' or '.join(WHAT[p['kind']])}).")
+        if p['kind'] == 'medication' and f.get('stop') and f['stop'] < (f.get('start') or doc['date']):
+            raise SystemExit(f'{about(p, f)}: the stop date is before the start.')
+        if p.get('compare') == 'disagrees' and not p.get('settle'):
+            raise SystemExit(f"{p.get('says') or about(p, f)}: settle it as the document says or as on file before adding it.")
+
+    # the file itself: not already in the vault, under any name, and its name not another document's
+    tmp = tempfile.mkdtemp(prefix='read-document-')
+    try: text, pages, source = text_of(path, name, tmp)
+    finally: shutil.rmtree(tmp, ignore_errors=True)
+    same_as, _ = known(path, text)
+    if same_as: raise SystemExit(already(name, same_as))
+    dest, digest = os.path.join(DOCS, name), A.sha(path)
+    if os.path.exists(dest) and A.sha(dest) != digest:
+        raise SystemExit(f'{dest} already exists and is a different file; nothing was added. Rename this one to add it.')
+    try:
+        with open(LISTED, encoding='utf-8') as f: listed = json.load(f)
+    except (OSError, ValueError): listed = []
+    names = {unicodedata.normalize('NFC', row[0]) for row in listed if isinstance(row, list) and row and isinstance(row[0], str)}
+    names |= {unicodedata.normalize('NFC', e.get('file') or '') for e in C.load(REC).get('documents') or []}
+    if name in names or any(os.path.exists(os.path.join(PIPE, d, name + '.txt')) for d in SAVED):
+        raise SystemExit(f'Another document named {name} is already in the vault; nothing was added. Rename this one to add it.')
+
+    # the add: what it changes is noted first, so that a failure anywhere undoes all of it
+    tdir = os.path.join(PIPE, 'txt' if source == 'pdf' else 'ocr'); txt = os.path.join(tdir, name + '.txt')
+    entry.update(sha256=digest, text_source=source)
+    undo = A.Undo(ADD_STEPS); undo.keep(CONFIRMED, LISTED, txt); undo.made(dest, tdir, DOCS)
+
+    def work():
+        os.makedirs(DOCS, exist_ok=True)
+        if not os.path.exists(dest): shutil.copy2(path, dest)
+        os.makedirs(tdir, exist_ok=True)
+        A.write(txt, text)
+        rows = json.loads(undo.saved[LISTED]) if undo.saved[LISTED] else []
+        rows.append([name, 1, pages, non_space(text), re.sub(r'\s+', ' ', re.sub(r'--- page \d+ ---', ' ', text)).strip()[:70]])
+        A.write(LISTED, json.dumps(rows, ensure_ascii=False))
+        data = C.load(REC); data['documents'] = list(data.get('documents') or []) + [entry]
+        C.save(REC, data)
+    changed(undo, work, 'Nothing was added')
+    return dict(added=len(took), file=name)
+
+
+def clear_order(test, day):
+    """The order for the test on that day, open in the vault, marked as cleared: {"cleared": <test>}."""
+    if not os.path.exists(VAULT): raise SystemExit(f'There is no vault at {VAULT}: build it first.')
+    db = sqlite3.connect(f'file:{VAULT}?mode=ro', uri=True)
+    try: is_open = db.execute("SELECT 1 FROM orders WHERE test=? AND date=? AND state='open'", (test, day)).fetchone()
+    except sqlite3.OperationalError: is_open = None   # a vault built before orders were kept has none
+    finally: db.close()
+    data = C.load(REC); cleared = list(data.get('cleared_orders') or [])
+    if not is_open or any(c.get('test') == test and c.get('date') == day for c in cleared):
+        raise SystemExit(f'There is no open order for {test} on {day}.')
+    undo = A.Undo(CLEAR_STEPS); undo.keep(CONFIRMED)
+
+    def work():
+        C.save(REC, {**data, 'cleared_orders': cleared + [dict(test=test, date=day, cleared=Date.today().isoformat())]})
+    changed(undo, work, 'The order was not cleared')
+    return dict(cleared=test)
+
+
 def option(args, flag):
     """The value given after flag, taken out of args, or None."""
     if flag not in args: return None
@@ -368,14 +551,35 @@ def option(args, flag):
 
 def main():
     args = sys.argv[1:]
-    as_json, reviewing = '--json' in args, '--review' in args
-    args = [a for a in args if a not in ('--json', '--review')]
-    day, saved = option(args, '--date'), option(args, '--reading')
-    if day is not None and when(day) != day: raise SystemExit('--date takes YYYY-MM-DD')
-    if not reviewing or len(args) != 1: raise SystemExit(__doc__)
+    as_json = '--json' in args
+    args = [a for a in args if a != '--json']
+    if '--clear-order' in args:
+        test, day = plain(option(args, '--clear-order')), option(args, '--date')
+        if args or not test or day is None: raise SystemExit(__doc__)
+        if when(day) != day: raise SystemExit('--date takes YYYY-MM-DD')
+        out = clear_order(test, day)
+        print(json.dumps(out, ensure_ascii=False) if as_json else f'Cleared: the order for {test} of {day} is no longer waiting for a result.')
+        return
+    adding = '--add' in args
+    if adding:
+        args.remove('--add')
+        answer, choices = option(args, '--review'), option(args, '--choices')
+        if not answer or not choices: raise SystemExit(__doc__)
+    else:
+        reviewing = '--review' in args
+        args = [a for a in args if a != '--review']
+        day, saved = option(args, '--date'), option(args, '--reading')
+        if day is not None and when(day) != day: raise SystemExit('--date takes YYYY-MM-DD')
+        if not reviewing: raise SystemExit(__doc__)
+    if len(args) != 1: raise SystemExit(__doc__)
     path = os.path.abspath(args[0]); name = unicodedata.normalize('NFC', os.path.basename(path))
     if not path.lower().endswith(('.pdf',) + PHOTOS): raise SystemExit(f'{name}: only PDFs and photos (JPEG, PNG, HEIC) can be read.')
     if not os.path.isfile(path): raise SystemExit(f'{name}: there is no such file.')
+    if adding:
+        out = add(path, answer, choices)
+        print(json.dumps(out, ensure_ascii=False) if as_json else
+              f"Added {name} to the record with {out['added']} of what it proposed; the vault was rebuilt.")
+        return
     try: r = review(path, day, saved)
     except NoDate as e:
         if as_json: raise
@@ -388,8 +592,10 @@ def main():
 
 
 if __name__ == '__main__':
-    # the app stops a review that takes too long: the temporary folder goes, a lab reader running is stopped too, and the answer says so
-    def stop(*a): raise Stopped('Stopped before the document was read.')
+    # the app stops a review that takes too long: the temporary folder goes, a lab reader running is stopped too, and the answer says so.
+    # An add or an order cleared that is stopped is undone, as for any other failure
+    what = 'the document was added' if '--add' in sys.argv else 'the order was cleared' if '--clear-order' in sys.argv else 'the document was read'
+    def stop(*a): raise Stopped(f'Stopped before {what}.')
     signal.signal(signal.SIGTERM, stop)
     try: main()
     except SystemExit as e:
