@@ -1320,6 +1320,37 @@ class ReadDocument(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(person, 'record', 'confirmed.json')))
 
     @on_a_mac
+    def test_a_file_under_the_originals_that_cannot_be_read_is_skipped(self):
+        """a link to nothing and a file no one may read, under the originals and listed in pipeline/docs_unique.json: the review and the add
+        go on without them, a document among the other originals is still known, and the review says how many couldn't be read"""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code, pdf, rev, ch, day, w = self.reviewed_receta(t)
+            self.assertEqual(rev['unreadable_originals'], 0)
+            originals = os.path.join(person, 'originals')
+            gone, locked = os.path.join(originals, 'a gone.pdf'), os.path.join(originals, 'a locked.pdf')
+            os.symlink(os.path.join(t, 'nowhere.pdf'), gone)
+            shutil.copy(pdf, locked); os.chmod(locked, 0)   # the document's own size, so its bytes would be read
+            try:
+                listed = os.path.join(person, 'pipeline', 'docs_unique.json')
+                with open(listed, encoding='utf-8') as f: rows = json.load(f)
+                with open(listed, 'w', encoding='utf-8') as f: json.dump(rows + [['a gone.pdf', 1, 1, 0, ''], ['a locked.pdf', 1, 1, 0, '']], f)
+                os.makedirs(os.path.join(originals, 'paper-photos'))
+                kept = os.path.join(originals, 'paper-photos', 'receta en papel.pdf'); shutil.copy(pdf, kept)
+                rc, j = self.read(t, person, code, pdf, self.reading(day, w), '--review')
+                self.assertEqual((rc, j.get('known'), j.get('same_as'), j.get('unreadable_originals')), (0, True, 'paper-photos/receta en papel.pdf', 0), j)
+                self.assertEqual(self.add(t, person, code, pdf, dict(rev, known=False), ch), (1, {'error': 'receta.pdf is already in the vault as paper-photos/receta en papel.pdf.'}))
+                # not among them now: the review says that the two it couldn't read weren't compared, and the add goes on
+                os.remove(kept)
+                rc, j = self.read(t, person, code, pdf, self.reading(day, w), '--review')
+                self.assertEqual((rc, j.get('known'), j.get('unreadable_originals')), (0, False, 2), j)
+                r = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'read_document.py'), pdf, '--review'], capture_output=True, text=True,
+                                   env=dict(os.environ, VAULT_HOME=person, VAULT_READER=f'fixed:{os.path.join(t, "reading.json")}'))
+                self.assertIn("2 files under the originals couldn't be read, so this document may be in the vault already.", r.stdout, r.stderr)
+                rc, j = self.add(t, person, code, pdf, rev, ch)
+                self.assertEqual((rc, j), (0, dict(added=len(ch['choices']), file='receta.pdf')))
+            finally: os.chmod(locked, 0o644)
+
+    @on_a_mac
     def test_a_reading_with_no_part_read_is_an_error_and_is_not_kept(self):
         """when the model read none of the parts, the review says so (not that the date is missing), and the reading isn't saved, so the
         next review asks the model again"""

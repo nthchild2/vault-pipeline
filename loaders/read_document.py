@@ -30,7 +30,8 @@ chosen after a first review that had none); otherwise the reading is saved there
 A document already in the vault, under any name, is reported as known, with the name it is kept under: one with the bytes of an original
 listed in pipeline/docs_unique.json or added by this command (record/confirmed.json), or the text saved for one in pipeline/txt, txt2 or
 ocr, or the bytes of any other original (a paper photo's folder among them) or of an archived one (originals/archive/manifest.json gives
-its size and sha256; sizes are compared first). For one added by this command, what was left out of it then is not proposed again.
+its size and sha256; sizes are compared first). For one added by this command, what was left out of it then is not proposed again. A file
+among the originals that can't be sized or read (a link to nothing, one no one may read) is skipped, and the review says how many were.
 
 --add adds the document with what the person chose, so the model isn't run again: review.json is the review's --json answer, and
 choices.json gives the document's details ("doc", its date among them) and the proposals taken ("choices": each one's "n", "take", any
@@ -104,6 +105,7 @@ ARCHIVED = os.path.join(HOME, 'archive', 'manifest.json')   # the originals kept
 # a lab report's own headings and columns, accents and case ignored. Never "referencia" alone: in a clinical note it is also a referral
 LAB_MARKS = ('valores de referencia', 'intervalo de referencia', 'rango de referencia', 'toma de muestra', 'fecha toma')
 LAB_PHOTO = "This looks like a photo of a lab report: lab values are added from the report's PDF, on Labs."
+UNREADABLE = lambda n: f"{n} file{'s' if n != 1 else ''} under the originals couldn't be read, so this document may be in the vault already."
 # an imaging report's headings: what it saw (a condition quoted there is a finding), then what it concludes
 SEEN, CONCLUDED = ('hallazgos', 'descripcion'), ('impresion diagnostica', 'impresion', 'conclusiones', 'conclusion')
 HEADING = re.compile(r'^(%s)\b|\b(%s)\s*:' % (('|'.join(SEEN + CONCLUDED),) * 2))
@@ -218,20 +220,29 @@ def bare(text):
 
 
 def known(path, text):
-    """(same_as, entry): the document in the vault that this one repeats under any name, and its record/confirmed.json entry when it was
-    added by this command (else None); (None, None) for a new one. A document repeats another when it has the bytes of that one's original
-    in the documents source (for one added by this command, the sha256 its entry keeps), or the text saved for it in pipeline/txt, txt2
-    or ocr: first those added from confirmed.json, then any other text saved, then any other original listed in pipeline/docs_unique.json."""
-    flat, size, digest = bare(text), os.path.getsize(path), []
+    """(same_as, entry, unreadable): the document in the vault that this one repeats under any name, and its record/confirmed.json entry
+    when it was added by this command (else None); (None, None, n) for a new one. A document repeats another when it has the bytes of that
+    one's original in the documents source (for one added by this command, the sha256 its entry keeps), or the text saved for it in
+    pipeline/txt, txt2 or ocr: first those added from confirmed.json, then any other text saved, then any other original listed in
+    pipeline/docs_unique.json. A file among the originals that can't be sized or read (a link to nothing, one no one may read) is skipped,
+    never an error: unreadable is how many were, so a new one may be among them."""
+    flat, size, digest, skipped = bare(text), os.path.getsize(path), [], set()
 
     def mine():
         if not digest: digest.append(A.sha(path))
         return digest[0]
 
+    def same_as_mine(o):
+        try: n = os.path.getsize(o)
+        except OSError: skipped.add(os.path.normpath(o)); return False
+        if n != size: return False
+        want = mine()   # this document's own bytes: one that can't be read is an error, as before
+        try: return A.sha(o) == want
+        except OSError: skipped.add(os.path.normpath(o)); return False
+
     def same_bytes(f):
         o = os.path.join(DOCS, f)
-        if not f or not os.path.isfile(o) or os.path.getsize(o) != size: return False
-        return A.sha(o) == mine()
+        return bool(f) and os.path.lexists(o) and not os.path.isdir(o) and same_as_mine(o)
 
     def same_text(t):
         with open(t, encoding='utf-8', errors='replace') as fh: return bare(fh.read()) == flat
@@ -240,23 +251,23 @@ def known(path, text):
         f = e.get('file') or ''
         if not f: continue
         if (e['sha256'] == mine() if isinstance(e.get('sha256'), str) else same_bytes(f)) or \
-           any(same_text(t) for t in (os.path.join(PIPE, d, f + '.txt') for d in SAVED) if os.path.isfile(t)): return f, e
+           any(same_text(t) for t in (os.path.join(PIPE, d, f + '.txt') for d in SAVED) if os.path.isfile(t)): return f, e, len(skipped)
     for d in SAVED:
         folder = os.path.join(PIPE, d)
         for n in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-            if n.endswith('.txt') and same_text(os.path.join(folder, n)): return unicodedata.normalize('NFC', n[:-4]), None
+            if n.endswith('.txt') and same_text(os.path.join(folder, n)): return unicodedata.normalize('NFC', n[:-4]), None, len(skipped)
     try:
         with open(os.path.join(PIPE, 'docs_unique.json'), encoding='utf-8') as fh: listed = json.load(fh)
     except (OSError, ValueError): listed = []
     for row in listed if isinstance(listed, list) else []:
-        if isinstance(row, list) and row and isinstance(row[0], str) and same_bytes(row[0]): return unicodedata.normalize('NFC', row[0]), None
+        if isinstance(row, list) and row and isinstance(row[0], str) and same_bytes(row[0]): return unicodedata.normalize('NFC', row[0]), None, len(skipped)
     # any other original: a file under the originals (the paper photos among them), or one kept in an archive, whose manifest gives its
     # size and sha256. Sizes are compared first, so a big file (an export, a scan) is never read
     for rel, full in originals():
-        if os.path.getsize(full) == size and A.sha(full) == mine(): return rel, None
+        if same_as_mine(full): return rel, None, len(skipped)
     for rel, n, h in archived():
-        if n == size and h == mine(): return rel, None
-    return None, None
+        if n == size and h == mine(): return rel, None, len(skipped)
+    return None, None, len(skipped)
 
 
 def originals():
@@ -440,7 +451,7 @@ def review(path, day=None, saved=None):
         text, pages, source = text_of(path, name, tmp)
         if source == 'pdf' and is_lab_report(path, text): return dict(lab=True, name=name)   # the lab reader reads a PDF's own text only, never a scan's
         if not os.path.exists(VAULT): raise SystemExit(f'There is no vault at {VAULT} to compare the document with: build it first.')
-        same_as, before = known(path, text)
+        same_as, before, unreadable = known(path, text)
         a = reading_of(text, saved)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -482,7 +493,7 @@ def review(path, day=None, saved=None):
     note = LAB_PHOTO if not path.lower().endswith('.pdf') and doc['kind'] == 'lab report' else None
     return dict(name=name, pages=pages, chars=non_space(text), text_source=source, doc=doc, proposals=proposals, kept=kept,
                 dropped=len(lines) - len(there), unread=dict(parts=len(chunks) - len(ok), of=len(chunks)), known=same_as is not None,
-                same_as=same_as, left_out_before=len(there) - len(shown), note=note)
+                same_as=same_as, left_out_before=len(there) - len(shown), note=note, unreadable_originals=0 if same_as else unreadable)
 
 
 def show(r):
@@ -502,6 +513,7 @@ def show(r):
     if r['left_out_before']: print(f"{r['left_out_before']} thing(s) left out when this document was added before are not proposed again.")
     if r['unread']['parts']: print(f"{r['unread']['parts']} of {r['unread']['of']} parts could not be read.")
     if r.get('note'): print(r['note'])
+    if r.get('unreadable_originals'): print(UNREADABLE(r['unreadable_originals']))
     print('\nNothing was changed.')
 
 
@@ -630,11 +642,13 @@ def add(path, review_path, choices_path):
     tmp = tempfile.mkdtemp(prefix='read-document-')
     try: text, pages, source = text_of(path, name, tmp)
     finally: shutil.rmtree(tmp, ignore_errors=True)
-    same_as, _ = known(path, text)
+    same_as, _, _ = known(path, text)   # files among the originals it couldn't read: the review said so
     if same_as: raise SystemExit(already(name, same_as))
     dest, digest = os.path.join(DOCS, name), A.sha(path)
-    if os.path.exists(dest) and A.sha(dest) != digest:
-        raise SystemExit(f'{dest} already exists and is a different file; nothing was added. Rename this one to add it.')
+    if os.path.lexists(dest):   # (a link to nothing among them: never written through)
+        try: theirs = A.sha(dest)
+        except OSError: raise SystemExit(f"{dest} already exists and can't be read; nothing was added. Rename this one to add it.") from None
+        if theirs != digest: raise SystemExit(f'{dest} already exists and is a different file; nothing was added. Rename this one to add it.')
     try:
         with open(LISTED, encoding='utf-8') as f: listed = json.load(f)
     except (OSError, ValueError): listed = []
