@@ -68,8 +68,9 @@ def _in_order(data):
 
 
 def _changes_something(p):
-    """False for a proposal taken that asks for nothing: it matches, or it disagrees and was settled as on file."""
-    return p.get('compare') != 'matches' and not (p.get('compare') == 'disagrees' and p.get('settle') != 'document')
+    """False for a proposal taken that asks for nothing: it matches, it was settled as on file (whatever it says: the app keeps the settle of
+    a line an edit made disagree, and the edit may be undone since), or it disagrees and wasn't settled as the document says."""
+    return p.get('compare') != 'matches' and p.get('settle') != 'on_file' and not (p.get('compare') == 'disagrees' and p.get('settle') != 'document')
 
 
 def _file(e): return unicodedata.normalize('NFC', e.get('file') or '')

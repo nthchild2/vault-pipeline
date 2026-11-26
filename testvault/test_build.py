@@ -1423,6 +1423,32 @@ class ReadDocument(unittest.TestCase):
             db.close()
 
     @on_a_mac
+    def test_kept_on_file_changes_nothing_whatever_the_line_says(self):
+        """A line taken and settled as on file changes nothing in the record, whatever its verdict: as the app sends one whose edit made it
+        disagree and was then undone (its fields as read, its settle kept). It is kept with the document like a disagreement kept on file."""
+        with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
+            vault, person, code, pdf, rev, ch, day, w = self.reviewed_receta(t)
+            meds = {p['fields']['name']: p for p in rev['proposals'] if p['kind'] == 'medication'}
+            levo, iron = meds['Levotiroxina'], meds['Sulfato ferroso']
+            self.assertEqual((levo['compare'], iron['compare']), ('upgrades', 'changes'))
+            kept = {levo['n']: dict(settle='on_file', fields=dict(dose=levo['fields']['dose'])), iron['n']: dict(settle='on_file')}
+            ch = dict(doc=rev['doc'], choices=[{**c, **kept.get(c['n'], {})} for c in ch['choices']])
+            rc, j = self.add(t, person, code, pdf, rev, ch)
+            self.assertEqual(rc, 0, j)
+            for when in ('added', 'built again'):
+                if when == 'built again': self.rebuild(person, code)
+                db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True); q = lambda s, *a: db.execute(s, a).fetchall()
+                self.assertEqual(q("SELECT dose, how_often, end FROM treatments WHERE name='Levothyroxine 25 µg'"), [(None, None, None)], when)
+                self.assertEqual(q("SELECT name, start, end FROM treatments WHERE name LIKE 'Ferrous%' ORDER BY start"), [('Ferrous sulfate 325 mg', '2026-05-21', '2026-07-16')], when)
+                said = q("SELECT text FROM events WHERE source_file='receta.pdf' AND text LIKE 'Added to the record:%'")[0][0]
+                self.assertFalse(levo['says'] in said or iron['says'] in said, said)
+                # still read from the document, and not left out
+                self.assertEqual(q("SELECT text, json_extract(fields, '$.left_out') FROM doc_facts WHERE file='receta.pdf' AND type='medication' ORDER BY text"),
+                                 sorted([(iron['says'], None), (levo['says'], None)]), when)
+                self.assertEqual(q('SELECT * FROM confirmed_conflicts'), [], when)
+                db.close()
+
+    @on_a_mac
     def test_the_same_document_under_another_name_is_known(self):
         with tempfile.TemporaryDirectory(prefix='read-doc-') as t:
             vault, person, code, pdf, rev, ch, day, w = self.reviewed_receta(t)

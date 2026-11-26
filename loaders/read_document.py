@@ -34,12 +34,13 @@ its size and sha256; sizes are compared first). For one added by this command, w
 
 --add adds the document with what the person chose, so the model isn't run again: review.json is the review's --json answer, and
 choices.json gives the document's details ("doc", its date among them) and the proposals taken ("choices": each one's "n", "take", any
-"fields" edited, and "settle", document or on_file, for one the record disagrees with). A proposal not listed is not taken, and the edits
-of one not taken are dropped. A proposal taken whose fields were edited is compared with the vault again with them, so its entry says
-what the edit says. The add is refused for a document already in the vault (checked again on the file itself), without a date or with a
-date other than the review's (review it again then), with a disagreement taken and not settled (one an edit made among them: the answer
-then carries those proposals, compared again, as "settle"), with a medication that stops before it starts, or when another file of the
-same name is in the vault (the documents folder, the other originals, an archive); the refusal is a sentence for the person. The file is kept under its
+"fields" edited, and "settle", document or on_file, for one the record disagrees with; one settled as on_file changes nothing, whatever it
+says). A proposal not listed is not taken, and the edits of one not taken are dropped. A proposal taken whose fields were edited is
+compared with the vault again with them, so its entry says what the edit says. The add is refused for a document already in the vault
+(checked again on the file itself), without a date or with a date other than the review's (review it again then), with a disagreement
+taken and not settled (one an edit made among them: the answer then carries those proposals, compared again, as "settle"), with a
+medication that stops before it starts, or when another file of the same name is in the vault (the documents folder, the other originals,
+an archive); the refusal is a sentence for the person. The file is kept under its
 own name in the documents folder (sources.json's documents, or the originals), its text saved in pipeline/txt (pipeline/ocr when it was
 recognised), and it joins pipeline/docs_unique.json; its entry in record/confirmed.json holds the document's details, what was read and
 compared, the choices, the text's source, today's date and the file's sha256. Then build2.py and the record, docfacts, kept, sources
