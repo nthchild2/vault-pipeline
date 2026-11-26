@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Take a person's exports and build their vault, with nothing set up by hand.
 
-  python3 -I loaders/intake.py <person folder> <file or folder> ... [--tz Area/City] [--quiet]
+  python3 -I loaders/intake.py <person folder> <file or folder> ... [--tz Area/City] [--quiet] [--json]
+  python3 -I loaders/intake.py --check <file or folder> ...      say what each file is, as JSON, and build nothing
+
+--json is for an app: the scripts' own output goes to stderr, and stdout holds one JSON answer, the result or {"error": …}
+({"error": …, "needs": "tz"} when no time zone could be read). --check answers a list of {file, kind, label} or {file, kind: null, reason}.
 
 Each file is recognised by what is inside it, not by its name:
 - an Apple Health export: the zip the Health app makes ("Export All Health Data"), or its unpacked folder
@@ -67,6 +71,23 @@ def home_zone(path, top):
     return seen.most_common(1)[0][0] if seen else None
 
 
+NOT_ONE = 'not an Apple Health export, a CPAP card or a Google Takeout'
+
+
+def describe(path):
+    """What a file given to intake is, in words, without building anything: {file, kind, label} or {file, kind: None, reason}."""
+    name = os.path.basename(os.path.normpath(path))
+    if not os.path.exists(path): return dict(file=name, kind=None, reason='not found')
+    try: kind, top = recognise(path)
+    except (zipfile.BadZipFile, OSError) as e: return dict(file=name, kind=None, reason=f'could not be opened ({e})')
+    if kind == 'apple': return dict(file=name, kind=kind, label=f'Apple Health export of {export_date(path, top)}')
+    if kind == 'cpap': return dict(file=name, kind=kind, label='CPAP card')
+    if kind == 'fit':
+        if os.path.isdir(path): return dict(file=name, kind=None, reason='a Google Takeout folder; give it as the zip Takeout made')
+        return dict(file=name, kind=kind, label='Google Fit, from a Google Takeout')
+    return dict(file=name, kind=None, reason=NOT_ONE)
+
+
 def keep(src, dst):
     """Copy a file or folder into the person's originals, unless the same name is already there."""
     if os.path.exists(dst): return False
@@ -75,7 +96,7 @@ def keep(src, dst):
     return True
 
 
-def intake(person, paths, tz=None, quiet=False):
+def intake(person, paths, tz=None, quiet=False, to_stderr=False):
     person = os.path.abspath(person); home = os.path.join(person, 'originals'); rec = os.path.join(person, 'record')
     os.makedirs(home, exist_ok=True); os.makedirs(rec, exist_ok=True)
     sp = os.path.join(rec, 'sources.json')
@@ -116,24 +137,37 @@ def intake(person, paths, tz=None, quiet=False):
             keep(p, os.path.join(home, name)); src['google_fit_zip'] = name
             read.append('Google Fit, from a Google Takeout')
         else:
-            left_out.append(f'{os.path.basename(p)}: not an Apple Health export, a CPAP card or a Google Takeout')
+            left_out.append(f'{os.path.basename(p)}: {NOT_ONE}')
     src['home_time_zone'] = tz or src.get('home_time_zone') or zone
     if not src['home_time_zone']:
-        raise SystemExit('No time zone could be read from the exports. Give the home time zone with --tz, for example --tz America/Mexico_City')
+        raise NoZone('No time zone could be read from the exports. Give the home time zone with --tz, for example --tz America/Mexico_City')
     json.dump(src, open(sp, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
     env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
     env['VAULT_HOME'] = person
-    out = subprocess.DEVNULL if quiet else None
+    out = subprocess.DEVNULL if quiet else (sys.stderr if to_stderr else None)
     for script in SCRIPTS + ['pipeline/build2.py', 'loaders/build_db.py']:
+        if not quiet: print(f'Running {script}', file=sys.stderr if to_stderr else sys.stdout, flush=True)
         subprocess.run([sys.executable, '-I', os.path.join(CODE, script)], env=env, cwd=person, check=True, stdout=out)
     return dict(vault=os.path.join(person, 'health.sqlite'), read=read, left_out=left_out, home_time_zone=src['home_time_zone'])
 
 
+class NoZone(SystemExit):
+    """No home time zone: none was given and no export named one."""
+
+
 if __name__ == '__main__':
-    args = sys.argv[1:]; tz = None; quiet = '--quiet' in args
-    args = [a for a in args if a != '--quiet']
+    args = sys.argv[1:]; tz = None; quiet = '--quiet' in args; as_json = '--json' in args
+    args = [a for a in args if a not in ('--quiet', '--json')]
+    if args[:1] == ['--check']:
+        print(json.dumps([describe(os.path.abspath(p)) for p in args[1:]], ensure_ascii=False)); sys.exit()
     if '--tz' in args: i = args.index('--tz'); tz = args[i + 1]; del args[i:i + 2]
     if not args: raise SystemExit(__doc__)
+    if as_json:
+        try: got = intake(args[0], args[1:], tz, quiet, to_stderr=True)
+        except NoZone as e: print(json.dumps(dict(error=str(e.code), needs='tz'))); sys.exit(2)
+        except subprocess.CalledProcessError as e:
+            print(json.dumps(dict(error=f'{os.path.relpath(e.cmd[2], CODE)} stopped with an error (exit {e.returncode}).'))); sys.exit(1)
+        print(json.dumps(got, ensure_ascii=False)); sys.exit()
     got = intake(args[0], args[1:], tz, quiet)
     print('Read:', '; '.join(got['read']) or 'nothing')
     for x in got['left_out']: print('Left out:', x)

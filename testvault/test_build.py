@@ -141,6 +141,30 @@ class Vaults(unittest.TestCase):
             os.makedirs(os.path.join(t, 'card', 'DATALOG')); open(os.path.join(t, 'card', 'STR.edf'), 'w').close()
             self.assertEqual(intake.recognise(os.path.join(t, 'card')), ('cpap', ''))
 
+    def test_intake_check_and_json_answers(self):
+        script = os.path.join(os.path.dirname(HERE), 'loaders', 'intake.py')
+        with tempfile.TemporaryDirectory() as t:
+            def zipped(name, files):
+                p = os.path.join(t, name)
+                with zipfile.ZipFile(p, 'w') as z:
+                    for f, body in files.items(): z.writestr(f, body)
+                return p
+            apple = zipped('export.zip', {'apple_health_export/export.xml': '<HealthData><ExportDate value="2026-10-05 08:00:00 -0500"/></HealthData>'})
+            card = zipped('card.zip', {'STR.edf': 'x', 'DATALOG/20260101/a_PLD.edf': 'x'})
+            open(os.path.join(t, 'notes.txt'), 'w').close()
+            got = json.loads(subprocess.run([sys.executable, '-I', script, '--check', apple, card, os.path.join(t, 'notes.txt'), os.path.join(t, 'gone.zip')],
+                                            capture_output=True, text=True, check=True).stdout)
+            self.assertEqual(got, [dict(file='export.zip', kind='apple', label='Apple Health export of 2026-10-05'),
+                                   dict(file='card.zip', kind='cpap', label='CPAP card'),
+                                   dict(file='notes.txt', kind=None, reason='not an Apple Health export, a CPAP card or a Google Takeout'),
+                                   dict(file='gone.zip', kind=None, reason='not found')])
+            # a card alone names no time zone: the JSON answer says what is needed, and nothing is built
+            env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_HOME')}
+            r = subprocess.run([sys.executable, '-I', script, os.path.join(t, 'person'), card, '--json'], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(json.loads(r.stdout)['needs'], 'tz')
+            self.assertFalse(os.path.exists(os.path.join(t, 'person', 'health.sqlite')))
+
     def test_nothing_is_written_beside_the_code(self):
         code = os.path.join(os.path.dirname(os.path.dirname(self.path)), 'code')
         written = [os.path.relpath(os.path.join(r, f), code) for r, _, fs in os.walk(code) for f in fs
