@@ -816,14 +816,19 @@ def load_sources():
         reports = {}
         if has('doc_meta'):
             for d, t in con.execute("SELECT date, title FROM doc_meta WHERE kind='imaging report' AND copy_of IS NULL AND date IS NOT NULL AND title IS NOT NULL"): reports.setdefault(d, set()).add(t)
-        held = {r[0]: r[1] for r in con.execute('SELECT path, collection FROM archive_files')} if has('archive_files') else {}
+        # the archive that holds a study, found by the content of one of its files: archived paths are where files were when archived
+        held = {r[0]: r[1] for r in con.execute('SELECT sha256, collection FROM archive_files')} if has('archive_files') else {}
+        import hashlib
+        def holder(sample):
+            try: return held.get(hashlib.sha256(open(os.path.join(ME, sample), 'rb').read()).hexdigest(), 'imaging')
+            except OSError: return 'imaging'
         for study, a, n, nser, sample in con.execute("SELECT coalesce(study,''), date, count(*), count(DISTINCT coalesce(series_number, series)), min(path) FROM dicom_files GROUP BY upper(coalesce(study,'')), date ORDER BY date").fetchall():   # one study can spell its own name in two ways
             iso = f'{a[:4]}-{a[4:6]}-{a[6:8]}' if a and len(a) == 8 else None
             only = next(iter(reports[iso])) if len(reports.get(iso, ())) == 1 else None   # the report written that day names the study, when there is exactly one
             name = titles.get(iso) or only or study.title() or 'Scan study'
             sid = 'scan:' + (iso or study)
             while one('SELECT 1 FROM sources WHERE id=?', sid): sid += '+'   # two different studies on one day each keep their own row
-            S(sid, 'Scan (DICOM)', name, f'{nser} series', iso, iso, n, 'images', held.get(sample, 'imaging'), '')
+            S(sid, 'Scan (DICOM)', name, f'{nser} series', iso, iso, n, 'images', holder(sample), '')
     arch = 'personal-database-import'
     if has('appointments') and one("SELECT count(*) FROM appointments WHERE source='doctoralia'")[0]:
         n, a, b = one("SELECT count(*), min(date), max(date) FROM appointments WHERE source='doctoralia'")
