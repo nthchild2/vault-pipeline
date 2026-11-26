@@ -13,7 +13,14 @@ import os, json, subprocess
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.join(HERE, 'reader.swift')
 BINARY = os.path.join(HERE, '.build', 'reader')
+SWIFTC = 'swiftc'   # the compiler; the tests point it elsewhere
 PER_CHUNK = 120   # seconds
+UNAVAILABLE = ("Apple's on-device model isn't available on this Mac: {}. "
+               'Reading documents needs macOS 26 or later with Apple Intelligence on.')
+
+
+class Failed(Exception):
+    """The Swift reader could not be built or run, or gave no answer; the message says why."""
 
 
 def chunks(text, size=3000):
@@ -40,41 +47,57 @@ def _which():
 
 
 def _binary():
-    """The compiled Swift reader, built first when it is missing or older than reader.swift."""
+    """The compiled Swift reader, built first when it is missing or older than reader.swift. Raises Failed when it can't be built."""
     if not os.path.exists(BINARY) or os.path.getmtime(SOURCE) > os.path.getmtime(BINARY):
         os.makedirs(os.path.dirname(BINARY), exist_ok=True)
-        r = subprocess.run(['swiftc', '-O', '-parse-as-library', SOURCE, '-o', BINARY], capture_output=True, text=True)
-        if r.returncode: raise SystemExit(f'Could not build the reader:\n{r.stderr.strip()}')
+        try:
+            r = subprocess.run([SWIFTC, '-O', '-parse-as-library', SOURCE, '-o', BINARY], capture_output=True, text=True)
+        except OSError as e:
+            raise Failed(f"the Swift compiler ({SWIFTC}) couldn't be run ({e.strerror or e}); install Xcode or its command line tools")
+        if r.returncode:
+            raise Failed('the reader could not be built (FoundationModels needs the macOS 26 SDK or later): '
+                         + (r.stderr.strip().splitlines() or ['no message'])[-1])
     return BINARY
 
 
+def _run(args, timeout, stdin=None):
+    """The JSON the Swift reader prints for these arguments. Raises Failed when it can't be built or run, runs past the timeout,
+    exits with an error or prints something that isn't a JSON object."""
+    try:
+        r = subprocess.run([_binary(), *args], input=stdin, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Failed(f'the reader took longer than {timeout} seconds and was stopped')
+    except OSError as e:
+        raise Failed(f"the reader couldn't be run ({e.strerror or e})")
+    if r.returncode: raise Failed(f'the reader exited with {r.returncode}: {r.stderr.strip() or "no message"}')
+    try: a = json.loads(r.stdout)
+    except ValueError: a = None
+    if not isinstance(a, dict): raise Failed(f'the reader gave an answer that isn\'t a reading: {r.stdout.strip()[:200]!r}')
+    return a
+
+
 def check():
-    """(True, None) when Apple's on-device model can run here, else (False, the reason it can't)."""
+    """(True, None) when Apple's on-device model can run here, else (False, the reason it can't). Never raises for a reader that
+    can't be built or run: that is a reason too."""
     kind, _ = _which()
     if kind == 'fixed': return True, None
-    r = subprocess.run([_binary(), '--check'], capture_output=True, text=True, timeout=PER_CHUNK)
-    if r.returncode: return False, (r.stderr.strip() or f'the reader exited with {r.returncode}')
-    a = json.loads(r.stdout)
+    try: a = _run(['--check'], PER_CHUNK)
+    except Failed as e: return False, str(e)
+    if 'available' not in a: return False, f'the reader gave an answer without "available": {a!r}'[:300]
     return bool(a['available']), a.get('reason')
 
 
 def read(parts):
-    """A reading of the parts: {"available", "reason", "chunks": [one per part]}. Stops with a message when the model isn't available."""
+    """A reading of the parts: {"available", "reason", "chunks": [one per part]}. Stops with a message when the model isn't available,
+    or the reader fails or runs past len(parts) * 120 seconds."""
     kind, path = _which()
     if kind == 'fixed':
         with open(path, encoding='utf-8') as f: return json.load(f)
     ok, reason = check()
-    if not ok:
-        raise SystemExit(f"Apple's on-device model isn't available on this Mac: {reason}. "
-                         'Reading documents needs macOS 26 or later with Apple Intelligence on.')
-    try:
-        r = subprocess.run([_binary()], input=json.dumps({'chunks': list(parts)}, ensure_ascii=False), capture_output=True, text=True,
-                           timeout=max(1, len(parts)) * PER_CHUNK)
-    except subprocess.TimeoutExpired:
-        raise SystemExit(f'The reader took longer than {max(1, len(parts)) * PER_CHUNK} seconds for {len(parts)} parts and was stopped.')
-    if r.returncode: raise SystemExit(f'The reader failed:\n{r.stderr.strip()}')
-    a = json.loads(r.stdout)
-    if not a.get('available'):
-        raise SystemExit(f"Apple's on-device model isn't available on this Mac: {a.get('reason')}. "
-                         'Reading documents needs macOS 26 or later with Apple Intelligence on.')
+    if not ok: raise SystemExit(UNAVAILABLE.format(reason))
+    timeout = max(1, len(parts)) * PER_CHUNK
+    try: a = _run([], timeout, json.dumps({'chunks': list(parts)}, ensure_ascii=False))
+    except Failed as e: raise SystemExit(f'The document could not be read: {e}.')
+    if not a.get('available'): raise SystemExit(UNAVAILABLE.format(a.get('reason')))
+    if not isinstance(a.get('chunks'), list): raise SystemExit('The document could not be read: the reader gave no parts.')
     return a

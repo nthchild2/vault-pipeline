@@ -583,6 +583,19 @@ class Reader(unittest.TestCase):
         ok, reason = load('pipeline/read/readers.py').check()   # compiles the Swift reader
         self.assertIsInstance(ok, bool)
         if not ok: self.assertTrue(reason)
+    def test_apple_reader_that_cannot_build_or_answer_says_why(self):
+        with tempfile.TemporaryDirectory() as t:
+            r = load('pipeline/read/readers.py')
+            r.BINARY, r.SWIFTC = os.path.join(t, 'reader'), os.path.join(t, 'no-swiftc')   # no compiler: nothing can be built
+            ok, reason = r.check()
+            self.assertFalse(ok); self.assertIn('swiftc', reason)
+            with self.assertRaises(SystemExit) as e: r.read(['a'])
+            self.assertIn("Apple's on-device model isn't available on this Mac: ", str(e.exception.code))
+            with open(r.BINARY, 'w') as f: f.write('#!/bin/sh\necho not json\n')   # a reader that answers garbage
+            os.chmod(r.BINARY, 0o755); os.utime(r.BINARY, (os.path.getmtime(r.SOURCE) + 1,) * 2)
+            ok, reason = r.check()
+            self.assertFalse(ok); self.assertTrue(reason)
+            with self.assertRaises(SystemExit): r.read(['a'])
 
 
 if __name__ == '__main__':
