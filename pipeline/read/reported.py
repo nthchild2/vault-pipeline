@@ -215,6 +215,16 @@ class Replay:
         self._write(('event', key), 'events', (f['date'], f['category'] or 'other', f['title'], x.get('quote'), None, 1))
 
 
+def device_facts(con):
+    """What the Apple Health profile holds (date of birth, sex, blood type), copied into Profile's own facts as device facts, for each
+    one that has no row: a fact the person stated, in profile.json or in an answer, is already there and wins. Run last."""
+    apple = dict(con.execute("SELECT substr(key, 14), value FROM profile_facts WHERE key LIKE 'apple_health.%'"))
+    for k, key in answers.DEVICE.items():
+        v = answers.device_value(k, apple.get(k))
+        if v and not con.execute('SELECT 1 FROM profile_facts WHERE key=?', (key,)).fetchone():
+            con.execute('INSERT INTO profile_facts VALUES (?,?,?,?,?,?,?,?,?)', (key, v, 'device', 'Apple Health', None, None, None, None, None))
+
+
 def derive_events(con, flow):
     """A line on the timeline for each condition the flow dates ("Diagnosed: Asthma", on its since) and each procedure with a date,
     unless that date already has an event that names it."""

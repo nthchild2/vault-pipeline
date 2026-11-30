@@ -541,6 +541,7 @@ def load_record():
     # pair listed in confirmed_conflicts
     confirmed.apply_record(con, confirmed.load(REC))
     meta('confirmed_seq', confirmed.last_seq(confirmed.load(REC)))   # how far into confirmed.json this build got: the guided flow waits for its own answers
+    confirmed.device_facts(con)   # last, so that what the person stated wins: date of birth, sex and blood type from the Apple Health profile
     con.execute('CREATE INDEX ix_results ON results(test_key, date)'); con.execute('CREATE INDEX ix_events ON events(date)')
     log('record done', con.execute('SELECT count(*) FROM results').fetchone()[0], 'results')
 

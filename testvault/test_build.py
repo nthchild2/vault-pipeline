@@ -2086,6 +2086,27 @@ class Reported(unittest.TestCase):
             self.assertEqual(db.execute("SELECT name FROM treatments WHERE name LIKE 'Metformin%'").fetchall() + db.execute("SELECT value FROM _about WHERE key='confirmed_seq'").fetchall(), [('Metformin 1000',), ('5',)])
             db.close()
 
+    def test_apple_health_facts_reach_profile_unless_said(self):
+        with tempfile.TemporaryDirectory() as t:
+            os.environ['QUIET'] = '1'; vault = make.make(os.path.join(t, 'new'), new=True)
+            db = sqlite3.connect(vault)
+            facts = dict((k, (v, b)) for k, v, b in db.execute("SELECT key, value, basis FROM profile_facts WHERE key NOT LIKE 'apple_health.%'"))
+            self.assertEqual(facts, {'birth_date': ('1988-03-14', 'device'), 'sex': ('Female', 'device'), 'blood_type': ('A+', 'device')})
+            self.assertEqual(db.execute("SELECT DISTINCT source FROM profile_facts WHERE basis='device' AND key NOT LIKE 'apple_health.%'").fetchall(), [('Apple Health',)])
+            self.assertEqual(db.execute('SELECT count(*) FROM conditions').fetchone()[0], 0)
+            self.assertEqual([db.execute(f'SELECT count(*) FROM {x}').fetchone()[0] for x in ('treatments', 'documents', 'results')], [0, 0, 0])   # her exports, and nothing else
+            self.assertGreater(db.execute("SELECT count(*) FROM records").fetchone()[0], 0)
+            db.close()
+            person = os.path.dirname(vault)
+            # she says her blood type is O+: hers wins after a rebuild
+            Reported.confirm(person, answers=[dict(seq=1, kind='answer', section='about', said='2026-11-26', proposals=[dict(n=0, kind='fact',
+                fields=dict(key='blood_type', value='O+'), approx=[], quote='O+', compare='upgrades', on_file=None, says='')], choices=[dict(n=0, take=True)])])
+            ReadDocument.rebuild(self, person, os.path.join(t, 'new', 'code'))
+            db = sqlite3.connect(vault)
+            self.assertEqual(db.execute("SELECT value, basis FROM profile_facts WHERE key='blood_type'").fetchone(), ('O+', 'reported'))
+            self.assertEqual(db.execute("SELECT value, basis FROM profile_facts WHERE key='sex'").fetchone(), ('Female', 'device'))
+            db.close()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

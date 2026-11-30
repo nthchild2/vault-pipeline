@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Build the test vault: a made-up person, Elena Prueba Sanz, with realistic data that belongs to no one.
 
-  python3 -I testvault/make.py <folder> [--empty]
+  python3 -I testvault/make.py <folder> [--empty | --new]
 
 Writes her Apple Health export as the zip an iPhone makes, and her record, then builds her vault the way any person's is built: with
 loaders/intake.py, which keeps the zip in her folder and runs the pipeline with VAULT_HOME set to it. The code runs from a copy in
 <folder>/code and her folder is <folder>/person, so the vault is <folder>/person/health.sqlite. Nothing outside <folder> is read or
 written, so the real vault next to this code is never touched. --empty builds a person who gives nothing, with a home time zone only.
+--new builds her from her Apple Health export and nothing else: no record, no documents, no lab reports, as a vault built from exports
+in the app is before the person has said anything.
 
 Everything is drawn from a fixed seed, so every run gives the same vault. What she has:
 - Apple Health from an Apple Watch and an iPhone, 1 May to 31 Oct 2026: heart rate, resting heart rate, heart rate variability,
@@ -299,7 +301,7 @@ def run(person, script, *args):
                    stdout=subprocess.DEVNULL if os.environ.get('QUIET') else None)
 
 
-def make(folder, empty=False):
+def make(folder, empty=False, new=False):
     folder = os.path.abspath(folder)
     code, person, given = (os.path.join(folder, x) for x in ('code', 'person', 'given'))
     if os.path.exists(folder) and os.listdir(folder): raise SystemExit(f'{folder} is not empty; give a new or empty folder')
@@ -313,6 +315,7 @@ def make(folder, empty=False):
         exports.append(os.path.join(given, 'export.zip'))
         with zipfile.ZipFile(exports[0], 'w', zipfile.ZIP_DEFLATED) as z: z.write(xml, 'apple_health_export/export.xml')
         shutil.rmtree(os.path.join(given, 'apple_health_export'))
+    if not empty and not new:
         # her documents as a reading of them gives them, and her record
         docs = lab_reports(person)
         for file, text in OTHER_DOCS.items():
@@ -328,4 +331,4 @@ def make(folder, empty=False):
 if __name__ == '__main__':
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(args) != 1: raise SystemExit(__doc__)
-    print(make(args[0], empty='--empty' in sys.argv))
+    print(make(args[0], empty='--empty' in sys.argv, new='--new' in sys.argv))

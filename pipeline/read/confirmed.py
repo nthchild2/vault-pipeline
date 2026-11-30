@@ -15,6 +15,7 @@ answers entry is written by reported.py. Each change a document's entry takes is
   save(rec_dir, data)         written whole or not at all
   taken(entry)                the proposals taken, with edited fields over the read ones and settle attached
   apply_record(con, data)     treatments, conditions, surgeries, orders, an event per document, the documents list (build stage record)
+  device_facts(con)           the Apple Health profile's facts, for those nobody stated (build stage record, last)
   apply_vitals(con, data)     vital_signs (build stage kept)
   apply_docfacts(con, data)   doc_meta and doc_facts (build stage docfacts)
 """
@@ -296,6 +297,9 @@ def apply_record(con, data):
     _register_orders(con)
     for c in data.get('cleared_orders') or []:
         con.execute("UPDATE orders SET state='cleared' WHERE test=? AND date=?", (c.get('test'), c.get('date')))
+
+
+def device_facts(con): reported.device_facts(con)
 
 
 def apply_vitals(con, data):
