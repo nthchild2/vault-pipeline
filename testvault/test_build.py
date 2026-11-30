@@ -658,6 +658,41 @@ class Names(unittest.TestCase):
         self.assertNotEqual(n.procedure_key('Artroscopia de hombro derecho'), n.procedure_key('Left shoulder arthroscopy'))
 
 
+class Said(unittest.TestCase):
+    S = load('pipeline/read/said.py')
+    def test_dates_in_spanish_and_english(self):
+        d = lambda s: self.S.date(s, '2026-11-26')
+        self.assertEqual(d('desde 2022'), ('2022', False))
+        self.assertEqual(d('en marzo de 2025'), ('2025-03', False))
+        self.assertEqual(d('March 2025'), ('2025-03', False))
+        self.assertEqual(d('el 12 de marzo de 2009'), ('2009-03-12', False))
+        self.assertEqual(d('12/03/2009'), ('2009-03-12', False))
+        self.assertEqual(d('2023-07'), ('2023-07', False))
+        self.assertEqual(d('como en 2019'), ('2019', True))
+        self.assertEqual(d('about 2019'), ('2019', True))
+        self.assertEqual(d('mediados de 2023'), ('2023', True))
+        self.assertEqual(d('mid-2023'), ('2023', True))
+        self.assertEqual(d('hace dos años'), ('2024', True))
+        self.assertEqual(d('3 years ago'), ('2023', True))
+        self.assertEqual(d('el año pasado'), ('2025', True))
+        self.assertEqual(d('hace un año'), ('2025', True)); self.assertEqual(d('a year ago'), ('2025', True))
+        self.assertEqual(d('2019 más o menos'), ('2019', True))
+        self.assertEqual(d('Tomo 2000 UI de vitamina D desde 2021'), ('2021', False))   # a dose is not a year
+        self.assertEqual(d('lo dejé en 2020 y volví en 2023'), ('2020', False))          # only the first date
+    def test_what_is_not_a_date(self):
+        for s in ('en febrero', 'cuando me casé', '', 'dos veces al día', '1000 mg'):
+            self.assertIsNone(self.S.date(s, '2026-11-26'), s)
+    def test_dont_know(self):
+        for s in ('no sé', 'No se', 'no me acuerdo', 'no recuerdo', 'ni idea', "I don't know", 'not sure', "don't remember"):
+            self.assertTrue(self.S.dont_know(s), s)
+        for s in ('no', 'ninguna', 'None known', 'sé que fue en 2020'):
+            self.assertFalse(self.S.dont_know(s), s)
+    def test_first_and_last_day(self):
+        self.assertEqual((self.S.first_day('2022'), self.S.last_day('2022')), ('2022-01-01', '2022-12-31'))
+        self.assertEqual((self.S.first_day('2024-02'), self.S.last_day('2024-02')), ('2024-02-01', '2024-02-29'))
+        self.assertEqual(self.S.last_day('2025-03-14'), '2025-03-14')
+
+
 class Reader(unittest.TestCase):
     def test_chunks_split_at_line_ends(self):
         r = load('pipeline/read/readers.py')
