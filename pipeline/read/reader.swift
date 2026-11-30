@@ -1,10 +1,13 @@
 // Read parts of a medical document with Apple's on-device model (FoundationModels) and print what they say, as "a reading":
 // {"available", "reason", "chunks": [{"ok": true, "doc": {...}, "proposals": [...]} or {"ok": false, "error": "..."}]}.
+// With "answer" in the input, the parts are a person's own words in answer to a question about their health, and each part comes back
+// as {"ok": true, "proposals": [...]}: no "doc", and the proposals are of the kinds a person tells (see Said).
 // Each part gets its own session; an error on one part (a guardrail refusal, a part too long for the context) is reported for that
 // part and the next one is read. readers.py builds and runs this; nothing here writes a file.
 // Build:  swiftc -O -parse-as-library reader.swift -o .build/reader
 // Run:    .build/reader --check                      prints {"available": bool, "reason": str|null}
 //         echo '{"chunks": ["..."]}' | .build/reader  prints a reading
+//         echo '{"chunks": ["..."], "answer": {"section": "Conditions", "question": "...", "kinds": ["condition"]}}' | .build/reader
 import Foundation
 import FoundationModels
 
@@ -46,6 +49,71 @@ The document's kind is exactly one of: clinical note, prescription, imaging repo
 (a consultation is a clinical note). Its author is the person who signs it. Its issuer is the institution's own name, \
 and only when the text names one; otherwise leave the issuer out. Leave out any field the text doesn't give.
 """
+
+// ---------------------------------------------------------------- what a person says in answer to a question
+@Generable struct Said {
+    @Guide(description: "what this is: fact, condition, medication, procedure, symptom, effect, careTeam, goal, question, testWanted, idea, unknown or event",
+           .anyOf(["fact", "condition", "medication", "procedure", "symptom", "effect", "careTeam", "goal", "question", "testWanted", "idea", "unknown", "event"])) var kind: String
+    var key: String?; var value: String?
+    var name: String?; var status: String?; var since: String?; var basis: String?; var treatedWith: String?
+    var dose: String?; var howOften: String?; var start: String?; var stop: String?; var still: String?; var whyStopped: String?
+    var by: String?; var changed: String?
+    var date: String?; var place: String?; var why: String?
+    var area: String?; var item: String?; var howLong: String?; var betterWorse: String?
+    var treatment: String?; var effect: String?; var note: String?
+    var role: String?; var text: String?; var title: String?; var category: String?
+    @Guide(description: "a short run of the text's own words this comes from, copied exactly as written") var quote: String
+}
+
+@Generable struct Answer { var proposals: [Said] }
+
+let answerInstructions = """
+You read what a person wrote about their own health in answer to a question, in Spanish or English, and list what it states, \
+for that person's record. Take only what the text states: never add, guess or complete anything.
+Give a date only as the person gave it: YYYY for a year, YYYY-MM for a month and a year, YYYY-MM-DD for a full date. \
+Never invent a day or a month, and leave a date out when the text gives none.
+Make one proposal for each thing said:
+a medicine they take or took (medication): name, dose, howOften, start, stop, still (yes or no), whyStopped, by (who prescribed it);
+a disease or diagnosis (condition): name, status (active, being looked into or past), since, basis (diagnosed or suspected), \
+treatedWith;
+a surgery or procedure (procedure): name, date, place, by, why;
+a symptom (symptom): area (the part of their life or body, such as sleep, mood, digestion) and item (one thing they notice), \
+howLong, betterWorse (what makes it better or worse); one proposal for each item;
+what a medicine did (effect): treatment (the medicine), area, effect (better, worse, mixed, none or unclear), note;
+a person who treats them (careTeam): name, role, place;
+a fact about them (fact): key and value, where key is exactly one of name, birth_date, sex, height_cm, blood_type, drug_allergies, \
+other_allergies, tobacco, alcohol, location, family_history;
+what they want (goal), a question for their doctors (question), a test they would like (testWanted), an idea of their own (idea), \
+something nobody knows yet (unknown): the words in text;
+anything else that happened, such as a fall, a hospital stay or a move (event): title, date, category (illness, injury, visit, \
+procedure or other).
+A medication's changed is the date of a change the person says happened ("lo subieron a 20 en marzo de 2025" has dose 20 and \
+changed 2025-03); leave it out otherwise.
+Every proposal has a quote: a short run of the text's own words that shows it, copied exactly as written, with its accents, \
+abbreviations, typos and spacing; never corrected, never put in quotation marks, and never words joined from different places.
+Keep the names and words in the person's language. Leave out any field the text doesn't give.
+"""
+
+func said(_ p: Said) -> [String: Any] {
+    var d: [String: Any] = ["kind": p.kind, "quote": bare(p.quote)]
+    let fields: [(String, String?)] = [("key", p.key), ("value", p.value), ("name", p.name), ("status", p.status), ("since", p.since),
+        ("basis", p.basis), ("treatedWith", p.treatedWith), ("dose", p.dose), ("howOften", p.howOften), ("start", p.start), ("stop", p.stop),
+        ("still", p.still), ("whyStopped", p.whyStopped), ("by", p.by), ("changed", p.changed), ("date", p.date), ("place", p.place),
+        ("why", p.why), ("area", p.area), ("item", p.item), ("howLong", p.howLong), ("betterWorse", p.betterWorse),
+        ("treatment", p.treatment), ("effect", p.effect), ("note", p.note), ("role", p.role), ("text", p.text), ("title", p.title),
+        ("category", p.category)]
+    for (k, v) in fields {
+        guard let v = v?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, v.lowercased() != "null" else { continue }
+        d[k] = v
+    }
+    return d
+}
+
+/// A kind as the reader names it: care_team is careTeam.
+func camel(_ s: String) -> String {
+    let parts = s.split(separator: "_")
+    return parts.enumerated().map { $0.offset == 0 ? String($0.element) : $0.element.prefix(1).uppercased() + $0.element.dropFirst() }.joined()
+}
 
 func out(_ value: Any) {
     let data = try! JSONSerialization.data(withJSONObject: value, options: [.withoutEscapingSlashes])
@@ -128,8 +196,25 @@ func withDeadline<T: Sendable>(_ seconds: Double, _ work: @escaping @Sendable ()
             FileHandle.standardError.write("reader: expected {\"chunks\": [...]} on stdin\n".data(using: .utf8)!); exit(2)
         }
         var chunks: [[String: Any]] = []
+        // a person's answer: its section, the question asked and the kinds it mostly holds go before each part
+        var asked: String? = nil
+        if let a = obj["answer"] as? [String: Any] {
+            let kinds = (a["kinds"] as? [String] ?? []).map(camel).joined(separator: ", ")
+            asked = "Section: \(a["section"] as? String ?? "")\nQuestion: \(a["question"] as? String ?? "")\nExpect mostly: \(kinds)\nAnswer:\n"
+        }
         for part in parts {
             do {
+                if let asked {
+                    var answer: Answer? = nil
+                    for _ in 1...2 where answer == nil {
+                        let session = LanguageModelSession(model: model, instructions: answerInstructions)
+                        do { answer = try await withDeadline(perTry) { try await session.respond(to: asked + part, generating: Answer.self).content } }
+                        catch is TookTooLong { continue }
+                    }
+                    guard let r = answer else { throw TookTooLong() }
+                    chunks.append(["ok": true, "proposals": r.proposals.map(said)])
+                    continue
+                }
                 var answer: Reading? = nil
                 for _ in 1...2 where answer == nil {
                     let session = LanguageModelSession(model: model, instructions: instructions)

@@ -707,6 +707,30 @@ class Reader(unittest.TestCase):
             os.environ['VAULT_READER'] = f'fixed:{p}'
             try: self.assertEqual(load('pipeline/read/readers.py').read(['a', 'b'])['chunks'][0]['ok'], True)
             finally: del os.environ['VAULT_READER']
+    def test_fixed_reader_answers_an_answer_too(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, 'r.json'); json.dump(dict(available=True, reason=None, chunks=[dict(ok=True, proposals=[])]), open(p, 'w'))
+            os.environ['VAULT_READER'] = f'fixed:{p}'
+            try: self.assertEqual(load('pipeline/read/readers.py').read(['a'], answer=dict(section='Conditions', question='q', kinds=['condition']))['chunks'][0]['proposals'], [])
+            finally: del os.environ['VAULT_READER']
+    def test_the_swift_reader_still_builds(self):
+        r = load('pipeline/read/readers.py')
+        if shutil.which('swiftc') is None: self.skipTest('no swiftc')
+        self.assertTrue(os.path.exists(r._binary()))   # compiles reader.swift, answer mode included
+    def test_an_answer_goes_to_the_reader_with_its_section(self):
+        """what the Swift reader gets on stdin for an answer, and for a document"""
+        with tempfile.TemporaryDirectory() as t:
+            r = load('pipeline/read/readers.py')
+            r.BINARY = os.path.join(t, 'reader')
+            with open(r.BINARY, 'w') as f:   # a reader that says it is available and keeps what it was sent
+                f.write(f'#!/bin/sh\nif [ "$1" = "--check" ]; then echo \'{{"available": true, "reason": null}}\'; exit 0; fi\n'
+                        f'cat > "{t}/stdin.json"\necho \'{{"available": true, "reason": null, "chunks": []}}\'\n')
+            os.chmod(r.BINARY, 0o755); os.utime(r.BINARY, (os.path.getmtime(r.SOURCE) + 1,) * 2)
+            answer = dict(section='Conditions', question='¿Qué tienes?', kinds=['condition', 'event'])
+            r.read(['tengo asma'], answer=answer)
+            self.assertEqual(json.load(open(os.path.join(t, 'stdin.json'), encoding='utf-8')), dict(chunks=['tengo asma'], answer=answer))
+            r.read(['una nota'])
+            self.assertEqual(json.load(open(os.path.join(t, 'stdin.json'), encoding='utf-8')), dict(chunks=['una nota']))
     def test_apple_reader_reports_whether_it_can_run(self):
         ok, reason = load('pipeline/read/readers.py').check()   # compiles the Swift reader
         self.assertIsInstance(ok, bool)

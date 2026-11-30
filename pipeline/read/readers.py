@@ -1,11 +1,13 @@
-"""The reader: what turns a document's text into a reading (see reader.swift for its shape). Which reader is used comes from VAULT_READER:
+"""The reader: what turns a document's text, or a person's answer to a question, into a reading (see reader.swift for its shape).
+Which reader is used comes from VAULT_READER:
 
   unset or apple   Apple's on-device model, through reader.swift, compiled into pipeline/read/.build/reader when the source is newer
   fixed:<path>     the JSON file at <path>, returned whatever the input is (for tests)
 
   import readers     (after putting pipeline/read/ on sys.path, or load it by its path)
   readers.chunks(text)   the text in parts of at most 3,000 characters, split at line ends, for the model's 8,192-token context
-  readers.read(parts)    a reading of those parts
+  readers.read(parts)    a reading of those parts, as a document
+  readers.read(parts, answer={'section': title, 'question': q, 'kinds': [...]})   a reading of a person's answer to that question
   readers.check()        (available, reason) for the Apple reader
 """
 import os, json, subprocess
@@ -91,17 +93,22 @@ def check():
     return bool(a['available']), a.get('reason')
 
 
-def read(parts):
-    """A reading of the parts: {"available", "reason", "chunks": [one per part]}. Stops with a message when the model isn't available,
-    or the reader fails or runs past len(parts) * 120 seconds."""
+def read(parts, answer=None):
+    """A reading of the parts: {"available", "reason", "chunks": [one per part]}. With `answer` (the section's title, the question asked
+    and the kinds expected) the parts are a person's own words in answer to that question, and each part comes back as
+    {"ok": true, "proposals": [...]} with no "doc". Stops with a message when the model isn't available, or the reader fails or runs
+    past len(parts) * 120 seconds."""
+    what = 'Your answer' if answer else 'The document'
     kind, path = _which()
     if kind == 'fixed':
         with open(path, encoding='utf-8') as f: return json.load(f)
     ok, reason = check()
     if not ok: raise SystemExit(UNAVAILABLE.format(reason))
     timeout = max(1, len(parts)) * PER_CHUNK
-    try: a = _run([], timeout, json.dumps({'chunks': list(parts)}, ensure_ascii=False))
-    except Failed as e: raise SystemExit(f'The document could not be read: {e}.')
+    sent = {'chunks': list(parts)}
+    if answer: sent['answer'] = answer
+    try: a = _run([], timeout, json.dumps(sent, ensure_ascii=False))
+    except Failed as e: raise SystemExit(f'{what} could not be read: {e}.')
     if not a.get('available'): raise SystemExit(UNAVAILABLE.format(a.get('reason')))
-    if not isinstance(a.get('chunks'), list): raise SystemExit('The document could not be read: the reader gave no parts.')
+    if not isinstance(a.get('chunks'), list): raise SystemExit(f'{what} could not be read: the reader gave no parts.')
     return a
