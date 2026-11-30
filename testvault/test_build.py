@@ -2108,5 +2108,107 @@ class Reported(unittest.TestCase):
             db.close()
 
 
+class Followups(unittest.TestCase):
+    """What the guided flow asks next: each missing field once, in order, and never what the exports already hold."""
+    F, A = load('pipeline/read/followups.py'), load('pipeline/read/answers.py')
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(); os.environ['QUIET'] = '1'
+        cls.vault = make.make(os.path.join(cls.tmp.name, 'new'), new=True)   # a person with her Apple Health export and nothing said yet
+    @classmethod
+    def tearDownClass(cls): cls.tmp.cleanup()
+
+    def layer(self, *answers): return self.A.Layer(self.vault, dict(schema=1, documents=[], answers=list(answers), cleared_orders=[]))
+    def next(self, section, *answers): return self.F.next_question(section, self.layer(*answers))
+    MET = dict(kind='medication', key='metformin')
+    fill = staticmethod(lambda seq, entry, field, value: dict(seq=seq, kind='fill', entry=entry, field=field, value=value, said='2026-11-26'))
+    close = staticmethod(lambda seq, entry, field, how: dict(seq=seq, kind='close', entry=entry, field=field, how=how, said='2026-11-26'))
+    med = staticmethod(lambda seq, name, **f: Reported.said(seq, 'medicines', ('medication', 'new', dict(name=name, **f))))
+    area = staticmethod(lambda seq, *items: Reported.said(seq, 'symptoms', *[('symptom', 'new', dict(area=a, item=i)) for a, i in items]))
+
+    def test_each_missing_field_is_asked_once_in_order(self):
+        said, asked = [self.med(1, 'Metformin', dose='850')], []
+        for value in ('dos veces al día', '2022-01-01', 'no', '2025-06-30', 'me cayó mal', 'Dra. Ruiz'):
+            q = self.next('medicines', *said)
+            asked.append((q['field'], q['type'], q['question']))
+            self.assertEqual(q['entry'], dict(kind='medication', key='metformin', name='Metformin'))
+            said.append(self.fill(len(said) + 1, self.MET, q['field'], value))
+        self.assertEqual(asked, [('how_often', 'text', 'How often do you take Metformin?'), ('start', 'date', 'Since when have you taken Metformin?'),
+                                 ('still', 'choice', 'Do you still take Metformin?'), ('stop', 'date', 'When did you stop Metformin?'),
+                                 ('why_stopped', 'text', 'Why did you stop Metformin?'), ('by', 'text', 'Who prescribed Metformin?')])
+        self.assertIsNone(self.next('medicines', *said))
+        # still taken: when and why it stopped are not asked; a second medicine is asked after the first, in the order they were added
+        still = [self.med(1, 'Metformin', dose='850', how_often='x', start='2022-01-01'), self.med(2, 'Escitalopram'), self.fill(3, self.MET, 'still', 'yes')]
+        self.assertEqual(self.next('medicines', *still[:2])['choices'], ['yes', 'no'])
+        self.assertEqual(self.next('medicines', *still)['field'], 'by')
+        self.assertEqual(self.next('medicines', *still, self.fill(4, self.MET, 'by', 'x'))['question'], 'What dose of Escitalopram do (or did) you take?')
+        # a section nobody has answered asks its opening question, to be read
+        self.assertEqual(self.next('conditions'), dict(entry=None, field=None, type='read', question='What health conditions have you been diagnosed with, or suspect you have?'))
+        c = Reported.said(1, 'conditions', ('condition', 'new', dict(name='Asthma')))
+        self.assertEqual([(q['field'], q['question'], q.get('choices')) for q in [self.next('conditions', c)]],
+                         [('since', 'Since when have you had Asthma?', None)])
+        self.assertEqual(self.next('conditions', c, self.fill(2, dict(kind='condition', key='asthma'), 'since', '2010'))['choices'], ['active', 'being looked into', 'past'])
+
+    def test_dont_know_and_skip_close_a_question(self):
+        said = [self.med(1, 'Metformin', dose='850'), self.close(2, self.MET, 'how_often', 'unknown')]
+        self.assertEqual(self.next('medicines', *said)['field'], 'start')
+        said.append(self.close(3, self.MET, 'start', 'skip'))
+        self.assertEqual(self.next('medicines', *said)['field'], 'still')
+        said += [self.fill(4, self.MET, 'still', 'yes'), self.fill(5, self.MET, 'by', 'Dra. Ruiz')]
+        self.assertIsNone(self.next('medicines', *said))   # what was closed is never asked again
+        e = self.F.state(self.layer(*said), 5, 0)['sections'][2]['entries'][0]
+        self.assertEqual((e['unknown'], e['says']), (['how_often'], 'Metformin 850, prescribed by Dra. Ruiz'))
+
+    def test_what_the_exports_hold_is_not_asked(self):
+        fact = lambda key: dict(kind='fact', key=key)
+        said, asked = [], []
+        while (q := self.next('about', *said)):
+            asked.append((q['entry']['key'], q['field'], q['type'], q['question']))
+            said.append(self.fill(len(said) + 1, fact(q['entry']['key']), 'value', 'x'))
+        self.assertEqual(asked, [('name', 'value', 'text', 'What is your full name?'), ('drug_allergies', 'value', 'text', 'Are you allergic to any medicine?'),
+                                 ('tobacco', 'value', 'text', 'Do you smoke, or did you?'), ('location', 'value', 'text', 'Where do you live?')])
+        st = self.F.state(self.layer(), 0, 0)
+        self.assertEqual(st['device'], [dict(key='birth_date', label='Date of birth', value='1988-03-14', source='Apple Health'), dict(key='sex', label='Sex', value='Female', source='Apple Health'),
+                                        dict(key='height_cm', label='Height', value='165', source='Apple Health'), dict(key='blood_type', label='Blood type', value='A+', source='Apple Health')])
+        # she corrects her blood type: it is hers now, among her entries, and no longer shown as the device's
+        st = self.F.state(self.layer(self.fill(1, fact('blood_type'), 'value', 'O+')), 1, 0)
+        self.assertEqual(([d['key'] for d in st['device']], [(e['key'], e['says']) for e in st['sections'][0]['entries']]), (['birth_date', 'sex', 'height_cm'], [('blood_type', 'Blood type: O+')]))
+
+    def test_effects_ask_one_grid_per_medicine(self):
+        base = [self.med(1, 'Metformin'), self.med(2, 'Escitalopram'), self.area(3, ('Sleep', 'Ronco'), ('Energy', 'Cansancio'), ('Sleep', 'Insomnio'))]
+        grid = lambda key, name, rows: dict(entry=dict(kind='medication', key=key, name=name), field='effect', type='grid', question=f'What did {name} do for each of these?',
+                                            rows=rows, choices=['better', 'worse', 'mixed', 'none', 'unclear'])
+        self.assertEqual(self.next('effects', *base), grid('metformin', 'Metformin', ['Sleep', 'Energy']))
+        fx = Reported.said(4, 'effects', ('effect', 'new', dict(treatment='Metformin', area='Sleep', effect='better')), ('effect', 'new', dict(treatment='Metformin', area='Energy', effect='none')))
+        self.assertEqual(self.next('effects', *base, fx), grid('escitalopram', 'Escitalopram', ['Sleep', 'Energy']))
+        skipped = self.close(5, dict(kind='effect', key='escitalopram|sleep'), 'effect', 'skip')
+        self.assertEqual(self.next('effects', *base, fx, skipped)['rows'], ['Energy'])
+        last = self.close(6, dict(kind='effect', key='escitalopram|energy'), 'effect', 'unknown')
+        self.assertIsNone(self.next('effects', *base, fx, skipped, last))
+        self.assertEqual(self.F.state(self.layer(*base, fx, skipped, last), 6, 6)['sections'][5]['state'], 'done')
+        # with no symptom area there is nothing to ask about: the section says so, and counts as done
+        s = self.F.state(self.layer(*base[:2]), 2, 2)['sections'][5]
+        self.assertEqual((s['id'], s['next'], s['note'], s['state']), ('effects', None, 'This section uses your medicines and your symptoms: add those first.', 'done'))
+
+    def test_section_states(self):
+        states = lambda *said: {s['id']: s['state'] for s in self.F.state(self.layer(*said), 0, 0)['sections']}
+        nothing = states()
+        self.assertEqual(({k: v for k, v in nothing.items() if k != 'effects'}, list(nothing)),
+                         (dict.fromkeys(('about', 'conditions', 'medicines', 'procedures', 'symptoms', 'care_team', 'goals'), 'not started'),
+                          ['about', 'conditions', 'medicines', 'procedures', 'symptoms', 'effects', 'care_team', 'goals']))
+        self.assertEqual(states(self.med(1, 'Metformin'))['medicines'], 'partly')
+        self.assertEqual(states(self.med(1, 'Metformin'), dict(seq=2, kind='done', section='medicines', said='2026-11-26'))['medicines'], 'done')
+        # goals have nothing to ask after: answered is done; a pasted text's entries leave their sections partly done until the person says so
+        self.assertEqual(states(Reported.said(1, 'goals', ('goal', 'new', dict(text='Dormir mejor'))))['goals'], 'done')
+        paste = Reported.said(1, 'paste', ('goal', 'new', dict(text='Dormir mejor')), ('care_team', 'new', dict(name='Dra. Ruiz', role='x', where='y')))
+        self.assertEqual((states(paste)['goals'], states(paste)['care_team'], states(paste)['conditions']), ('partly', 'partly', 'not started'))
+        st = self.F.state(self.layer(self.med(1, 'Metformin', dose='850', start='2022-01-01')), 7, 3)
+        m = st['sections'][2]
+        self.assertEqual((st['seq'], st['built_seq'], m['title'], m['answered'], m['opening'][:20], m['next']['field']), (7, 3, 'Medicines, now and before', True, 'What medicines do yo', 'how_often'))
+        self.assertEqual(m['entries'], [dict(kind='medication', key='metformin', fields=dict(name='Metformin', dose='850', how_often=None, start='2022-01-01', stop=None, still=None, why_stopped=None,
+                         by=None, changed=None), approx=[], unknown=[], said='2026-11-26', says='Metformin 850, since 2022-01-01')])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
