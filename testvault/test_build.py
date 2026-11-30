@@ -693,6 +693,91 @@ class Said(unittest.TestCase):
         self.assertEqual(self.S.last_day('2025-03-14'), '2025-03-14')
 
 
+class Answers(unittest.TestCase):
+    A = load('pipeline/read/answers.py')
+    T = 'metformina 850 dos veces al día desde 2022. Tomé escitalopram 10 casi todo 2025 y lo dejé en febrero.'
+    def line(self, **raw): return self.A.line(raw, self.T, '2026-11-26')
+    def test_a_line_keeps_only_what_its_quote_says(self):
+        x = self.line(kind='medication', name='metformina', dose='850', howOften='dos veces al día', start='2022', quote='metformina 850 dos veces al día desde 2022')
+        self.assertEqual((x['fields']['name'], x['fields']['start'], x['approx']), ('Metformin', '2022-01-01', ['start']))
+        y = self.line(kind='medication', name='escitalopram', dose='10', start='2025', stop='2026-02', quote='escitalopram 10 casi todo 2025 y lo dejé en febrero')
+        self.assertEqual((y['fields']['start'], y['fields']['stop']), ('2025-01-01', None))   # "febrero" gives no year
+        self.assertIsNone(self.line(kind='medication', name='losartán', quote='losartán 50 mg'))   # not in the text
+        self.assertIsNone(self.line(kind='fact', key='shoe_size', value='42', quote='metformina 850'))
+        # a dose the quote doesn't write is dropped; the reader's own names for kinds and fields are read; a choice in Spanish is read
+        z = self.line(kind='medication', name='metformina', dose='1000 mg', howOften='dos veces al día', still='sí', quote='metformina 850 dos veces al día')
+        self.assertEqual((z['fields']['dose'], z['fields']['how_often'], z['fields']['still']), (None, 'dos veces al día', 'yes'))
+        self.assertEqual(self.line(kind='careTeam', name='Tomé', role='x', quote='Tomé')['kind'], 'care_team')
+        self.assertIsNone(self.line(kind='horoscope', name='x', quote='metformina'))    # not a kind
+        self.assertIsNone(self.line(kind='medication', dose='850', quote='metformina 850'))   # nothing to call it
+        # a symptom may name only its area: the flow then asks what is noticed there
+        self.assertEqual(self.line(kind='symptom', area='día', quote='al día')['fields']['item'], None)
+    def test_a_date_counted_back_is_read_from_the_quote(self):
+        t = 'Empecé hace dos años con levotiroxina. Me operaron del apéndice en marzo de 2009.'
+        x = self.A.line(dict(kind='medication', name='levotiroxina', start='2024-11', quote='Empecé hace dos años con levotiroxina'), t, '2026-11-26')
+        self.assertEqual((x['fields']['start'], x['approx']), ('2024-01-01', ['start']))   # the month was the reader's own
+        y = self.A.line(dict(kind='procedure', name='apendicectomía', date='2009-03', quote='Me operaron del apéndice en marzo de 2009'), t, '2026-11-26')
+        self.assertEqual((y['fields']['date'], y['approx']), ('2009-03', []))               # a procedure's date stays as given
+    def test_same_medicine_in_other_words_is_one_entry(self):
+        k = self.A.key
+        self.assertEqual(k('medication', {'name': 'Glucophage'}), k('medication', {'name': 'metformina 850'}))
+    def fold(self, *answers): return self.A.fold(dict(schema=1, documents=[], answers=list(answers), cleared_orders=[]))
+    def answer(self, seq, section, *props, settle=None):
+        return dict(seq=seq, kind='answer', section=section, said='2026-11-26', proposals=[dict(n=i, **p) for i, p in enumerate(props)],
+                    choices=[dict(n=i, take=True, **({'settle': settle} if settle else {})) for i in range(len(props))])
+    def test_fold_fills_closes_corrects_and_withdraws(self):
+        med = dict(kind='medication', fields=dict(name='Metformin', dose='850'), approx=[], quote='q', compare='new')
+        f = self.fold(self.answer(1, 'medicines', med),
+                      dict(seq=2, kind='fill', section='medicines', entry=dict(kind='medication', key='metformin'), field='start', value='2022-01-01', approx=True, said='2026-11-26'),
+                      dict(seq=3, kind='close', section='medicines', entry=dict(kind='medication', key='metformin'), field='by', how='unknown', said='2026-11-26'),
+                      dict(seq=4, kind='correct', entry=dict(kind='medication', key='metformin'), fields=dict(dose='1000 mg'), said='2026-11-27'),
+                      dict(seq=5, kind='done', section='medicines', said='2026-11-27'))
+        e = f.entries[('medication', 'metformin')]
+        self.assertEqual((e['fields']['dose'], e['fields']['start'], e['approx']), ('1000 mg', '2022-01-01', {'start'}))
+        self.assertIn(('medication', 'metformin', 'by'), f.unknown); self.assertIn('medicines', f.done); self.assertIn('medicines', f.answered)
+        g = self.fold(self.answer(1, 'medicines', med), dict(seq=2, kind='correct', entry=dict(kind='medication', key='metformin'), withdraw=True, said='2026-11-27'))
+        self.assertNotIn(('medication', 'metformin'), g.entries)
+    def test_fold_settles_changes_and_leaves_what_was_not_taken(self):
+        med = lambda compare, **f: dict(kind='medication', fields=dict(name='Metformin', **f), approx=[], quote='q', compare=compare)
+        first = self.answer(1, 'medicines', med('new', dose='850'))
+        dose = lambda *more: self.fold(first, *more).entries[('medication', 'metformin')]['fields']['dose']
+        self.assertEqual(dose(self.answer(2, 'medicines', med('disagrees', dose='1000'), settle='said')), '1000')
+        self.assertEqual(dose(self.answer(2, 'medicines', med('disagrees', dose='1000'), settle='on_file')), '850')
+        self.assertEqual(dose(self.answer(2, 'medicines', med('upgrades', dose='1000', how_often='cada 12 h'))), '850')   # only what was empty
+        not_taken = self.answer(2, 'medicines', med('disagrees', dose='1000'), settle='said'); not_taken['choices'][0]['take'] = False
+        self.assertEqual(dose(not_taken), '850')
+        e = self.fold(first, self.answer(2, 'medicines', med('changes', dose='1000', changed='2025-03-01'))).entries[('medication', 'metformin')]
+        self.assertEqual((e['fields']['dose'], e['changes']), ('1000', [dict(date='2025-03-01', dose='1000', was='850')]))
+        # a fields edit made in the review is what is added, and entries come out in the order they were added, whatever the file's order
+        edited = self.answer(3, 'medicines', med('new', dose='850')); edited['proposals'][0]['fields']['name'] = 'Escitalopram'; edited['choices'][0]['fields'] = dict(dose='10')
+        f = self.fold(edited, first)
+        self.assertEqual([(k[1], e['fields']['dose']) for k, e in f.entries.items()], [('metformin', '850'), ('escitalopram', '10')])
+        # a paste answers no section's opening question; its entries go to their own sections
+        paste = self.answer(4, 'paste', dict(kind='condition', fields=dict(name='Asma'), approx=[], quote='q', compare='new'),
+                            dict(kind='event', fields=dict(title='Caída', date='2023'), approx=[], quote='q', compare='new'))
+        p = self.fold(paste)
+        self.assertEqual(([e['section'] for e in p.entries.values()], p.answered), (['conditions', 'about'], set()))
+    def test_compare_with_the_flow_and_the_vault(self):
+        with tempfile.TemporaryDirectory() as t:
+            os.environ['QUIET'] = '1'; vault = make.make(os.path.join(t, 'p'))
+            data = dict(schema=1, documents=[], cleared_orders=[], answers=[self.answer(1, 'medicines',
+                        dict(kind='medication', fields=dict(name='Metformin', dose='850'), approx=[], quote='q', compare='new'))])
+            L = self.A.Layer(vault, data)
+            c = lambda kind, **f: self.A.compare(dict(kind=kind, fields=f, approx=[], quote='q'), L)['compare']
+            self.assertEqual(c('medication', name='Metformina', how_often='cada 12 h'), 'upgrades')   # fills an empty field
+            self.assertEqual(c('medication', name='Glucophage', dose='850'), 'matches')
+            self.assertEqual(c('medication', name='Glucophage', dose='850 mg'), 'matches')            # the same dose with its unit
+            self.assertEqual(c('medication', name='Metformin', dose='1000'), 'disagrees')
+            self.assertEqual(c('medication', name='Metformin', dose='1000', changed='2025-03'), 'changes')
+            self.assertEqual(c('medication', name='Levotiroxina', dose='25 µg'), 'upgrades')  # her hand-made course has its dose only in its name
+            self.assertEqual(c('condition', name='Asma'), 'new')
+            self.assertEqual(c('fact', key='blood_type', value='A+'), 'matches')   # her Apple Health profile says A+
+            self.assertEqual(c('fact', key='blood_type', value='O+'), 'upgrades')  # yours wins over the device's
+            self.assertEqual(L.device, dict(birth_date='1988-03-14', sex='Female', blood_type='A+', height_cm='165'))
+            x = self.A.compare(dict(kind='medication', fields=dict(name='Metformina', how_often='cada 12 h'), approx=[], quote='q'), L)
+            self.assertEqual((x['says'], x['on_file']['fields']['dose'], x['on_file']['from']['dose']), ('Metformin: adds how often (cada 12 h)', '850', 'said'))
+
+
 class Reader(unittest.TestCase):
     def test_chunks_split_at_line_ends(self):
         r = load('pipeline/read/readers.py')
