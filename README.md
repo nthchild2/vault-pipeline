@@ -113,7 +113,7 @@ python3 -I testvault/make.py /tmp/elena
 
 ## The scripts that read the originals
 
-The scripts in `pipeline/ah`, `pipeline/cpap` and `pipeline/img` find a person's originals through `pipeline/originals.py`, which reads `sources.json` as the builders do. Each writes its usual file in `pipeline/` (or the path given as its argument), and a person without that source gets an empty file:
+The scripts in `pipeline/ah`, `pipeline/cpap`, `pipeline/spo2` and `pipeline/img` find a person's originals through `pipeline/originals.py`, which reads `sources.json` as the builders do. Each writes its usual file in `pipeline/` (or the path given as its argument), and a person without that source gets an empty file:
 
 ```bash
 python3 -I pipeline/ah/all.py
@@ -121,7 +121,8 @@ python3 -I pipeline/ah/all.py
 
 - `ah/all.py`, `ah/ecg.py`, `ah/routes.py`: daily values, ECGs and workout routes from the Apple Health export, read from its folder or, when that is gone, from `apple_health_zip`.
 - `cpap/str.py` and `cpap/full.py`: the CPAP card's daily summary and each night's summary, including the pressure delivered (`d50`, `d95`) beside the pressure at the mask (`p50`, `p95`). The card has to be a folder; unpack it from the archive first if it is only there.
+- `spo2/agg.py`: the blood oxygen summary that the record's text quotes (`{spo2 n}`, `{spo2 asleep.med}` and the rest). It reads every reading in the Apple Health export and matches each to the sleep the watch recorded (`ah/all.json`) and to the time on the CPAP mask (`cpap/nights2.json`), so it runs after `ah/all.py` and `cpap/full.py`. `build2.py` stops when the summary and `ah/all.json` come from different exports, as they do after a build by hand that skipped this script.
 - `img/us2jpg.py`: previews for the ultrasound and X-ray folders that match `scan_folder_pattern`.
 - `cpap/datalog.py` reads the card too, but nothing reads what it writes.
 
-`pipeline/spo2` and `pipeline/watch` still work from the retired dashboard's files, so they only run for the first vault.
+`pipeline/watch` still works from the retired dashboard's files, so it is not run. Nothing reads what it wrote (`watch/bystage.json`, which `build2.py` copies into `core.json`): Bitácora works out breathing events by sleep stage from the vault itself.

@@ -26,7 +26,8 @@ none of the above is reported and left out.
 import os, sys, json, shutil, zipfile, subprocess, collections, re, datetime as dt
 
 CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPTS = ['pipeline/ah/all.py', 'pipeline/ah/ecg.py', 'pipeline/ah/routes.py', 'pipeline/cpap/str.py', 'pipeline/cpap/full.py', 'pipeline/img/us2jpg.py']
+# in order: spo2/agg.py matches the export's blood oxygen readings to what ah/all.py and cpap/full.py wrote
+SCRIPTS = ['pipeline/ah/all.py', 'pipeline/ah/ecg.py', 'pipeline/ah/routes.py', 'pipeline/cpap/str.py', 'pipeline/cpap/full.py', 'pipeline/spo2/agg.py', 'pipeline/img/us2jpg.py']
 
 
 def members(path):

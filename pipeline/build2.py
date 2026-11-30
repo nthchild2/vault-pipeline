@@ -127,7 +127,12 @@ EC=work('ah/ecg.json',[]); ecgC=collections.Counter(e['c'] for e in EC)
 wd=collections.Counter(w['t'][:4] for w in ALL['workouts'])
 print('facts',dict(ahi=rnd(ahi,2),cai=rnd(cai,2),covr=rnd(covr,3),ge4=ge4,span=span,used=len(nd),S=S,pm=pm,p95m=p95m,plow=rnd(plow),bp=(bpn,rnd(bps,1),rnd(bpd,1),bp130,bp140)))
 fu=O['followup']
-SPO=work('spo2/agg.json',None)
+SPO=work('spo2/agg.json',None)   # the blood oxygen summary that spo2/agg.py works out from the export
+# It has to come from the export the daily values came from: a build that reads a new export with ah/all.py and skips spo2/agg.py
+# would quote the earlier export's readings, so that stops here
+_ox=sorted(DAILY['spo2']); _span=(_ox[0],_ox[-1]) if _ox else (None,None)
+if SPO and (SPO['first'],SPO['last'])!=_span:
+    raise SystemExit(f"The blood oxygen summary (spo2/agg.json) has readings from {SPO['first']} to {SPO['last']}, but the export that ah/all.py read has them from {_span[0]} to {_span[1]}. Run pipeline/spo2/agg.py, then this again")
 def _cai(m):
     g=[N[d] for d in N if d.startswith(m) and N[d]['mins']>=120]; h=sum(n['mins'] for n in g)/60; return sum(n['C'] for n in g)/h if h else 0
 hc=sum(1 for d in N if N[d]['mins']>=120 and N[d]['C']/(N[d]['mins']/60)>=5); n2=sum(1 for d in N if N[d]['mins']>=120)

@@ -117,6 +117,32 @@ class Vaults(unittest.TestCase):
         self.assertNotIn('{', text)
         self.assertRegex(text, r'was \d+ on the third day, against \d+ on average in August; she logged 75 workouts')
 
+    def test_the_record_quotes_blood_oxygen_from_her_export(self):
+        # pipeline/spo2/agg.py works the blood oxygen summary out from her export on every build, so the record's text can quote it
+        person = os.path.dirname(self.path)
+        with zipfile.ZipFile(os.path.join(person, 'originals', 'apple-health-2026-11-01.zip')) as z:
+            days = sorted(line.split('startDate="')[1][:10] for line in z.read('apple_health_export/export.xml').decode().splitlines() if 'IdentifierOxygenSaturation' in line)
+        self.assertEqual(len(days), 4 * 183)   # four readings on each night she slept
+        with open(os.path.join(person, 'pipeline', 'core.json'), encoding='utf-8') as fh: rows = dict(json.load(fh)['sources']['included'])
+        self.assertRegex(rows['Watch blood oxygen'], f'^{len(days)} readings from {days[0]} to {days[-1]}, with a median of 9\\d% asleep$')
+        # every reading falls in a night's sleep as her watch recorded it, the trip's nights included
+        with open(os.path.join(person, 'pipeline', 'spo2', 'agg.json'), encoding='utf-8') as fh: agg = json.load(fh)
+        self.assertEqual((agg['n'], agg['nSleep'], agg['nAwake'], agg['nights'], agg['perNight']), (732, 732, 0, 183, 4))
+
+    def test_a_build_stops_on_a_blood_oxygen_summary_from_another_export(self):
+        # a build by hand that reads a new export with ah/all.py and skips spo2/agg.py would quote the earlier export's readings
+        person = os.path.dirname(self.path); code = os.path.join(os.path.dirname(person), 'code'); p = os.path.join(person, 'pipeline', 'spo2', 'agg.json')
+        with open(p, encoding='utf-8') as fh: kept = fh.read()
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
+        try:
+            make.write_json(p, dict(json.loads(kept), n=700, last='2026-10-23'))
+            r = subprocess.run([sys.executable, '-I', os.path.join(code, 'pipeline', 'build2.py')], cwd=person, env={**env, 'VAULT_HOME': person}, capture_output=True, text=True)
+        finally:
+            make.write(p, kept)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('Run pipeline/spo2/agg.py', r.stderr)
+        self.assertIn('2026-10-23', r.stderr)
+
     def test_the_export_kept_as_given_and_read_from_the_zip(self):
         person = os.path.dirname(self.path); home = os.path.join(person, 'originals')
         self.assertEqual(os.listdir(home), ['apple-health-2026-11-01.zip'])   # named by its export date, never unpacked
@@ -249,8 +275,46 @@ class Vaults(unittest.TestCase):
         self.assertEqual(self.one('SELECT count(*) FROM modules', self.empty), 0)
         # with no sources, the scripts in pipeline/ wrote their empty files
         pipe = os.path.join(os.path.dirname(self.empty_path), 'pipeline')
-        for f, empty in (('ah/all.json', {}), ('ah/ecg.json', []), ('ah/routes.json', []), ('cpap/str.json', []), ('cpap/nights2.json', {}), ('img/us_meta.json', [])):
+        for f, empty in (('ah/all.json', {}), ('ah/ecg.json', []), ('ah/routes.json', []), ('cpap/str.json', []), ('cpap/nights2.json', {}), ('spo2/agg.json', {}), ('img/us_meta.json', [])):
             with open(os.path.join(pipe, f), encoding='utf-8') as fh: self.assertEqual(json.load(fh), empty, f)
+
+
+class BloodOxygen(unittest.TestCase):
+    """pipeline/spo2/agg.py: every blood oxygen reading in the export, matched to watch sleep (ah/all.json) and CPAP mask time (cpap/nights2.json)."""
+
+    def test_readings_are_matched_to_sleep_and_mask_time(self):
+        def reading(when, value, source='Apple Watch'):
+            return (f'  <Record type="HKQuantityTypeIdentifierOxygenSaturation" sourceName="{source}" unit="%" creationDate="{when} -0500" '
+                    f'startDate="{when} -0500" endDate="{when} -0500" value="{value}"/>')
+        with tempfile.TemporaryDirectory() as t:
+            make.write_json(os.path.join(t, 'record', 'sources.json'), dict(originals=os.path.join(t, 'originals'), home_time_zone=make.HOME_TZ, apple_health='apple_health_export'))
+            make.write(os.path.join(t, 'originals', 'apple_health_export', 'export.xml'), '\n'.join([
+                '<?xml version="1.0" encoding="UTF-8"?>', '<HealthData locale="es_CO">',
+                reading('2026-01-04 02:30:00', 0.93),                    # asleep on a later night without the mask
+                reading('2026-01-01 03:00:00', 0.97),                    # asleep, before the first night on CPAP
+                reading('2026-01-02 15:00:00', 98, 'Pulse oximeter'),    # awake, from a source that writes 98 and not 0.98
+                reading('2026-01-03 02:00:00', 0.95),                    # asleep, on the mask
+                reading('2026-01-03 05:00:10', 0.86),                    # asleep with the mask off, on a night it was used
+                '  <Record type="HKQuantityTypeIdentifierRespiratoryRate" sourceName="Apple Watch" unit="count/min" startDate="2026-01-03 02:00:00 -0500" endDate="2026-01-03 02:00:00 -0500" value="14"/>',
+                '</HealthData>']) + '\n')
+            make.write_json(os.path.join(t, 'pipeline', 'ah', 'all.json'), dict(bed={
+                '2025-12-31': [['2025-12-31T23:30', '2026-01-01T06:30']],
+                '2026-01-02': [['2026-01-02T23:00', '2026-01-03T03:00'], ['2026-01-03T03:40', '2026-01-03T06:00']],
+                '2026-01-03': [['2026-01-03T23:15', '2026-01-04T06:10']]}))
+            make.write_json(os.path.join(t, 'pipeline', 'cpap', 'nights2.json'), {'2026-01-02': dict(mins=180, s=[['2026-01-02T23:10', 180]], O=0, C=1, H=0, A=0)})
+            env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
+            subprocess.run([sys.executable, '-I', os.path.join(make.CODE, 'pipeline', 'spo2', 'agg.py')], env={**env, 'VAULT_HOME': t}, cwd=t, check=True, stdout=subprocess.DEVNULL)
+            with open(os.path.join(t, 'pipeline', 'spo2', 'agg.json'), encoding='utf-8') as fh: agg = json.load(fh)
+        self.assertEqual((agg['n'], agg['nSleep'], agg['nAwake'], agg['spot']), (5, 4, 1, 5))
+        self.assertEqual((agg['first'], agg['last']), ('2026-01-01', '2026-01-04'))
+        self.assertEqual(agg['asleep'], dict(n=4, med=94.0, mean=92.8, lt90=25.0, lt88=25.0))
+        self.assertEqual((agg['awake']['n'], agg['awake']['med']), (1, 98.0))
+        self.assertEqual({label: g['n'] for label, g in agg['groups']}, {'Asleep, on the mask': 1, 'Asleep, mask off, on nights you used it': 1,
+                         'Asleep, nights without the mask': 2, 'Asleep, before CPAP (Jan 2026)': 1, 'Awake': 1})
+        self.assertEqual(agg['low'], [['2026-01-03T05:00', 86.0]])
+        self.assertEqual((agg['nights'], agg['perNight']), (3, 1))
+        self.assertEqual(agg['monthly'], [['2026-01', 94.0, None, None, 98.0, 25.0, 4, 1]])
+        self.assertEqual([row for row in agg['hist'] if row[1] or row[2]], [[86, 25.0, 0.0], [93, 25.0, 0.0], [95, 25.0, 0.0], [97, 25.0, 0.0], [98, 0.0, 100.0]])
 
 
 # a made-up report as a lab prints it: a "+" before tests in the lab's accreditation, a name that starts with another test's name, a test

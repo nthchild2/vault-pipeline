@@ -272,6 +272,7 @@ def record(hd):
             dict(d='2026-09-14', cat='illness', title='A cold', text='About a week. No tests. Her resting heart rate was {day rhr 2026-09-16|.0f} on the third day, '
                  'against {month rhr 2026-08|.0f} on average in August; she logged {fact workouts} workouts in the half year.', reported=True)]),
         dict(section='studies', add=[dict(d='2026-06-03', type='Ultrasound', name='Thyroid', result='A 4 mm solid nodule in the right lobe with benign features (TI-RADS 2)', file=echo, state='done')]),
+        dict(section='sources.included', add=[['Watch blood oxygen', '{spo2 n|,} readings from {spo2 first} to {spo2 last}, with a median of {spo2 asleep.med|.0f}% asleep']]),
     ]))
     write_json(os.path.join(hd, 'profile.json'), dict(schema=1, about='A made-up person for the test vault', facts=[
         dict(key='name', value='Elena Prueba Sanz', basis='documented', source='Lab reports'),
