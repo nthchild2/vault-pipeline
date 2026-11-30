@@ -9,6 +9,7 @@ record/confirmed.json folded into the flow's entries, and the comparison of a pr
   answers.key(kind, fields)   an entry's identity, or None when it has none ("Glucophage" and "metformina 850" are one medicine)
   answers.line(raw, text, today)      a reader's proposal as {kind, fields, approx, quote}, or None when it can't stand
   answers.fold(data)          the flow: every entry the answers make, and which questions are closed
+  answers.step(flow, entry)   one more answers entry put into a flow; gives the (kind, key) of each entry it touched
   answers.Layer(vault, data)  the flow plus what the vault holds that the person didn't say: what a proposal is compared with
   answers.compare(p, layer)   p with `compare` (new, matches, upgrades, changes or disagrees), `on_file` and `says`
   answers.describe(kind, fields, approx)   one plain line for an entry
@@ -201,7 +202,7 @@ def line(raw, text, today):
 class Flow:
     """Every entry the answers make, in the order they were added, and what was closed along the way."""
     def __init__(self):
-        self.entries = {}       # (kind, key) -> {kind, key, section, fields, approx: set, said, changes: []}
+        self.entries = {}       # (kind, key) -> {kind, key, section, fields, approx: set, said, changes: [], quote}
         self.closed = set()     # (kind, key, field): answered with "I don't know" or "Skip", so not asked again
         self.unknown = set()    # the closed ones that were "I don't know"
         self.done = set()       # sections the person said hold nothing more
@@ -232,8 +233,8 @@ class Flow:
         return [e for (kd, _), e in self.entries.items() if kd == kind]
 
 
-def _entry(kind, key, section, said_on):
-    return dict(kind=kind, key=key, section=section, fields={k: None for k in KINDS[kind]}, approx=set(), said=said_on, changes=[])
+def _entry(kind, key, section, said_on, quote=None):
+    return dict(kind=kind, key=key, section=section, fields={k: None for k in KINDS[kind]}, approx=set(), said=said_on, changes=[], quote=quote)
 
 
 def _set(e, k, v, about):
@@ -243,7 +244,7 @@ def _set(e, k, v, about):
 
 def _answer(F, e):
     if e.get('section') != 'paste': F.answered.add(e.get('section'))
-    props = {p['n']: p for p in e.get('proposals') or []}
+    props, touched = {p['n']: p for p in e.get('proposals') or []}, []
     for c in e.get('choices') or []:
         p = props.get(c.get('n'))
         if not p or not c.get('take'): continue
@@ -254,8 +255,9 @@ def _answer(F, e):
         verdict, about = c.get('compare') or p.get('compare') or 'new', set(p.get('approx') or [])
         if verdict == 'matches' or (verdict == 'disagrees' and c.get('settle') != 'said'): continue
         at = F.find(kind, k)
+        touched.append((kind, k if at is None else at))
         if at is None:
-            x = F.entries[(kind, k)] = _entry(kind, k, p.get('section') or section_of(kind, e.get('section')), e.get('said'))
+            x = F.entries[(kind, k)] = _entry(kind, k, p.get('section') or section_of(kind, e.get('section')), e.get('said'), p.get('quote'))
             for fk, v in f.items(): _set(x, fk, v, fk in about and v is not None)
             if verdict == 'changes' and f.get('changed'): x['changes'].append(dict(date=f['changed'], dose=f.get('dose'), was=None))
             continue
@@ -266,34 +268,46 @@ def _answer(F, e):
         for fk, v in f.items():
             if v is None or fk in IDENTITY[kind] or fk == 'changed': continue
             if x['fields'][fk] is None or verdict == 'disagrees': _set(x, fk, v, fk in about)   # disagrees, settled as said: the answer's value
+    return touched
+
+
+def step(F, e):
+    """One more entry of confirmed.json's answers put into the flow. Gives the (kind, key) of every flow entry it touched, so that a
+    build can write just those again."""
+    what = e.get('kind')
+    if what == 'answer': return _answer(F, e)
+    if what == 'done': F.done.add(e.get('section')); return []
+    ref = e.get('entry') or {}
+    kind, k = ref.get('kind'), ref.get('key')
+    if kind not in KINDS or not k: return []
+    at = F.find(kind, k) or k
+    if what == 'close':
+        F.closed.add((kind, at, e.get('field')))
+        if e.get('how') == 'unknown': F.unknown.add((kind, at, e.get('field')))
+    elif what == 'fill':
+        x = F.entries.get((kind, at))
+        if x is None:   # a question about something the flow had no entry for yet: a fact, or a row the vault holds
+            x = F.entries[(kind, at)] = _entry(kind, at, e.get('section') or section_of(kind, 'about'), e.get('said'))
+            x['fields'][IDENTITY[kind][0]] = at if kind == 'fact' else ref.get('name') or at
+        if e.get('field') in x['fields']: _set(x, e['field'], e.get('value'), bool(e.get('approx')))
+    elif what == 'correct':
+        if e.get('withdraw'): F.entries.pop((kind, at), None); return [(kind, at)]
+        x = F.entries.get((kind, at))
+        for fk, v in (e.get('fields') or {}).items():
+            if x and fk in x['fields']: _set(x, fk, v if v not in ('', None) else None, fk in (e.get('approx') or []))
+    else: return []
+    return [(kind, at)]
+
+
+def in_order(entries):
+    """Entries in the order they were added: by seq, and one without a seq before every one with, in file order."""
+    return [e for _, e in sorted(enumerate(entries or []), key=lambda x: (x[1].get('seq') is not None, x[1].get('seq') or 0, x[0]))]
 
 
 def fold(data):
-    """The flow the answers make, replayed in the order they were added (by seq; an entry without one comes first, in file order)."""
+    """The flow the answers make, replayed in the order they were added."""
     F = Flow()
-    order = sorted(enumerate(data.get('answers') or []), key=lambda x: (x[1].get('seq') is not None, x[1].get('seq') or 0, x[0]))
-    for _, e in order:
-        what = e.get('kind')
-        if what == 'answer': _answer(F, e); continue
-        if what == 'done': F.done.add(e.get('section')); continue
-        ref = e.get('entry') or {}
-        kind, k = ref.get('kind'), ref.get('key')
-        if kind not in KINDS or not k: continue
-        at = F.find(kind, k) or k
-        if what == 'close':
-            F.closed.add((kind, at, e.get('field')))
-            if e.get('how') == 'unknown': F.unknown.add((kind, at, e.get('field')))
-        elif what == 'fill':
-            x = F.entries.get((kind, at))
-            if x is None:   # a question about something the flow had no entry for yet: a fact, or a row the vault holds
-                x = F.entries[(kind, at)] = _entry(kind, at, e.get('section') or section_of(kind, 'about'), e.get('said'))
-                x['fields'][IDENTITY[kind][0]] = at if kind == 'fact' else ref.get('name') or at
-            if e.get('field') in x['fields']: _set(x, e['field'], e.get('value'), bool(e.get('approx')))
-        elif what == 'correct':
-            if e.get('withdraw'): F.entries.pop((kind, at), None); continue
-            x = F.entries.get((kind, at))
-            for fk, v in (e.get('fields') or {}).items():
-                if x and fk in x['fields']: _set(x, fk, v if v not in ('', None) else None, fk in (e.get('approx') or []))
+    for e in in_order(data.get('answers')): step(F, e)
     return F
 
 

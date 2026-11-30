@@ -1,13 +1,17 @@
-"""record/confirmed.json: what a person confirmed from each document they added, and how a build puts it on top of the hand-made record.
+"""record/confirmed.json: what a person confirmed from each document they added and what they said in the guided flow (its `answers`),
+and how a build puts both on top of the hand-made record.
 
-The hand-made record files are never edited. Every build starts from them and applies these entries again, document by document in the
-order they were added (the file's order): each document was compared with the vault as the documents added before it had left it, so this
-order replays what the person saw. Each change taken is checked against the row as it is now:
+The hand-made record files are never edited. Every build starts from them and applies these entries again, one by one in the order they
+were added: by `seq`, which every entry gets when it is added (documents from before there was one come first, in the file's order).
+Each document was compared with the vault as the entries added before it had left it, so this order replays what the person saw. An
+answers entry is written by reported.py. Each change a document's entry takes is checked against the row as it is now:
 - the row already says what the document says: nothing is done;
 - the row is as it was when the document was reviewed (the proposal's on_file snapshot): the change is applied;
 - anything else, a hand edit since or a row that is gone: the row is left as it is and the pair is listed in confirmed_conflicts.
 
   load(rec_dir)               the file, or an empty one when there is none
+  next_seq(data), last_seq(data)   the seq for a new entry, and the highest there is (0 for none)
+  entries(data)               ('document' | 'answer', entry) for every entry, in the order they were added
   save(rec_dir, data)         written whole or not at all
   taken(entry)                the proposals taken, with edited fields over the read ones and settle attached
   apply_record(con, data)     treatments, conditions, surgeries, orders, an event per document, the documents list (build stage record)
@@ -21,6 +25,10 @@ _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'names.py')
 _s = importlib.util.spec_from_file_location('names', _p)
 names = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(names)
+_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reported.py')
+_s = importlib.util.spec_from_file_location('reported', _p)
+reported = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(reported)
 
 FILE = 'confirmed.json'
 KIND = {'clinical note': 'Clinical note', 'prescription': 'Prescription', 'imaging report': 'Imaging report', 'procedure report': 'Procedure report'}   # else Other
@@ -31,7 +39,22 @@ FACT = {'condition': 'diagnosis'}   # the doc_facts type, where it isn't the pro
 VITALS = ('systolic', 'diastolic', 'pulse', 'temp_c', 'weight_kg', 'height_cm')
 
 
-def _empty(): return {'schema': 1, 'documents': [], 'cleared_orders': []}
+def _empty(): return {'schema': 1, 'documents': [], 'answers': [], 'cleared_orders': []}
+
+
+def last_seq(data):
+    """The highest seq among the documents and the answers, or 0 when no entry has one."""
+    return max((e.get('seq') or 0 for k in ('documents', 'answers') for e in data.get(k) or []), default=0)
+
+
+def next_seq(data): return last_seq(data) + 1
+
+
+def entries(data):
+    """Every entry as ('document' | 'answer', entry), in the order they were added: by seq; an entry without one (a document added
+    before entries had one) comes before every entry with one, in the file's order."""
+    both = [('document', e) for e in data.get('documents') or []] + [('answer', e) for e in data.get('answers') or []]
+    return [x for _, x in sorted(enumerate(both), key=lambda x: (x[1][1].get('seq') is not None, x[1][1].get('seq') or 0, x[0]))]
 
 
 def load(rec_dir):
@@ -168,7 +191,12 @@ def _condition(D, p):
     state = STATE.get(x.get('status'), 'active')
     if verdict == 'new':
         key = names.condition_key(x.get('name'))
-        same = [r for r in con.execute('SELECT name, state FROM conditions').fetchall() if names.condition_key(r[0]) == key]
+        same = [r for r in con.execute('SELECT name, state, basis, rowid FROM conditions').fetchall() if names.condition_key(r[0]) == key]
+        if same and same[0][2] == 'reported':
+            # the person said it and the review didn't see that yet (it was added meanwhile, or the vault was still being rebuilt): the
+            # document documents it, as an upgrade would
+            con.execute("UPDATE conditions SET basis='documented', reported=0, source_file=coalesce(source_file,?) WHERE rowid=?", (D.file, same[0][3]))
+            return
         if same: return None if same[0][1] == state else D.clash('condition', same[0][0], same[0][1], state)
         # the catalogue's name when it knows the condition, else the document's; the document's own words are kept among the terms that
         # link the condition to the events and documents that name it
@@ -245,19 +273,26 @@ def _register_orders(con):
 
 
 # ---------------------------------------------------------------- the build stages
+def _document(con, e):
+    D = _Doc(con, e)
+    took = taken(e)
+    for p in took:
+        if not _changes_something(p): continue
+        fn = {'medication': _medication, 'condition': _condition, 'procedure': _procedure, 'order': _order}.get(p.get('kind'))
+        if fn: fn(D, p)
+    says = [p['says'] for p in took if _changes_something(p) and p.get('says')]
+    kind = D.doc.get('kind')
+    con.execute('INSERT INTO events VALUES (?,?,?,?,?,?)', (D.doc.get('date'), CATEGORY.get(kind, 'document'), D.doc.get('title') or D.file,
+                'Added to the record: ' + '; '.join(says) if says else None, D.file, 0))
+    con.execute('UPDATE documents SET kind=?, date=?, title=coalesce(?, title) WHERE file=?', (KIND.get(kind, 'Other'), D.doc.get('date'), D.doc.get('title'), D.file))
+
+
 def apply_record(con, data):
-    for e in _in_order(data):
-        D = _Doc(con, e)
-        took = taken(e)
-        for p in took:
-            if not _changes_something(p): continue
-            fn = {'medication': _medication, 'condition': _condition, 'procedure': _procedure, 'order': _order}.get(p.get('kind'))
-            if fn: fn(D, p)
-        says = [p['says'] for p in took if _changes_something(p) and p.get('says')]
-        kind = D.doc.get('kind')
-        con.execute('INSERT INTO events VALUES (?,?,?,?,?,?)', (D.doc.get('date'), CATEGORY.get(kind, 'document'), D.doc.get('title') or D.file,
-                    'Added to the record: ' + '; '.join(says) if says else None, D.file, 0))
-        con.execute('UPDATE documents SET kind=?, date=?, title=coalesce(?, title) WHERE file=?', (KIND.get(kind, 'Other'), D.doc.get('date'), D.doc.get('title'), D.file))
+    said = reported.Replay(con)     # what the person said in the guided flow, written as it is replayed
+    for what, e in entries(data):
+        if what == 'document': _document(con, e)
+        else: said.apply(e)
+    reported.derive_events(con, said.flow)
     _register_orders(con)
     for c in data.get('cleared_orders') or []:
         con.execute("UPDATE orders SET state='cleared' WHERE test=? AND date=?", (c.get('test'), c.get('date')))

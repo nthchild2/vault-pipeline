@@ -1779,7 +1779,8 @@ class ReadDocument(unittest.TestCase):
             # the review's word isn't taken alone: one that says the document is new is refused as well
             rc, j = self.add(t, person, code, other, dict(seen, known=False, same_as=None), ch); self.assertEqual(rc, 1); self.assertIn('already', j['error'])
             self.assertFalse(os.path.exists(os.path.join(person, 'originals', 'otra.pdf')))
-            with open(os.path.join(person, 'record', 'confirmed.json'), encoding='utf-8') as f: self.assertEqual(len(json.load(f)['documents']), 1)
+            with open(os.path.join(person, 'record', 'confirmed.json'), encoding='utf-8') as f: docs = json.load(f)['documents']
+            self.assertEqual((len(docs), docs[0]['seq']), (1, 1))   # each entry gets its place among the documents and the answers
 
     @on_a_mac
     def test_a_stop_before_the_start_is_refused(self):
@@ -1927,6 +1928,163 @@ class ReadDocument(unittest.TestCase):
             with open(b2, 'w', encoding='utf-8') as f: f.write(good)
             rc, j = self.add(t, person, code, pdf, rev, ch)
             self.assertEqual((rc, j.get('added')), (0, 9), j)
+
+
+class Reported(unittest.TestCase):
+    """What a person said in the guided flow (the answers in record/confirmed.json), built into the vault as reported rows on top of
+    the hand-made record and the documents, in the order everything was added."""
+    SAID = '2026-11-26'
+    TABLES = ('treatments', 'conditions', 'surgeries', 'events', 'symptoms', 'treatment_effects', 'reported_lists', 'care_team', 'profile_facts', 'confirmed_conflicts')
+
+    @staticmethod
+    def confirm(person, documents=(), answers=()):
+        with open(os.path.join(person, 'record', 'confirmed.json'), 'w', encoding='utf-8') as f:
+            json.dump(dict(schema=1, documents=list(documents), answers=list(answers), cleared_orders=[]), f, ensure_ascii=False)
+
+    @staticmethod
+    def said(seq, section, *props, **choice):
+        """an answer entry, every proposal taken; each is (kind, compare, fields) or (kind, compare, fields, approx)"""
+        P = [dict(n=i, kind=k, fields=f, approx=list(a[0]) if a else [], quote=f'quote {i}', compare=c, on_file=None, says='') for i, (k, c, f, *a) in enumerate(props)]
+        return dict(seq=seq, kind='answer', section=section, said=Reported.SAID, proposals=P, choices=[dict(n=i, take=True, **choice) for i in range(len(P))])
+
+    @staticmethod
+    def about(seq, what, kind, key, **more):
+        """a fill, close or correct entry about one of the flow's entries"""
+        return dict(seq=seq, kind=what, entry=dict(kind=kind, key=key), said=Reported.SAID, **more)
+
+    def built(self, t, *answers, documents=()):
+        """the made-up person's vault rebuilt with these entries: a query on it, her folder, the code copy and the vault"""
+        vault, person, code = ReadDocument.person(self, t)
+        Reported.confirm(person, documents, answers); ReadDocument.rebuild(self, person, code)
+        def q(sql, *args):
+            db = sqlite3.connect(f'file:{vault}?mode=ro', uri=True)
+            try: return db.execute(sql, args).fetchall()
+            finally: db.close()
+        return q, person, code, vault
+
+    METFORMIN = ('medication', 'new', dict(name='Metformin', dose='850', how_often='dos veces al día', start='2022-01-01', by='Dra. Ruiz'), ['start'])
+
+    def test_answers_become_reported_rows(self):
+        S = Reported.said
+        with tempfile.TemporaryDirectory() as t:
+            q, *_ = self.built(t,
+                S(1, 'medicines', self.METFORMIN),
+                S(2, 'conditions', ('condition', 'new', dict(name='Asthma', status='active', since='2010', treated_with='salbutamol')),
+                                   ('condition', 'new', dict(name='Celiaquía', basis='suspected'))),
+                S(3, 'procedures', ('procedure', 'new', {'name': 'Tonsillectomy', 'date': '1995', 'where': 'Hospital San José', 'by': 'Dr. Pérez', 'why': 'anginas'}, ['date'])),
+                S(4, 'symptoms', ('symptom', 'new', dict(area='Sleep', item='Me despierto a las 3', how_long='desde 2024', better_worse='peor con café')),
+                                 ('symptom', 'new', dict(area='Sleep', item='Ronco')), ('symptom', 'new', dict(area='Digestión'))),
+                S(5, 'effects', ('effect', 'new', dict(treatment='Metformin', area='Sleep', effect='better', note='duermo mejor'))),
+                S(6, 'care_team', ('care_team', 'new', {'name': 'Dra. Ana Ruiz', 'role': 'Endocrinóloga', 'where': 'Clínica Norte'})),
+                S(7, 'goals', ('goal', 'new', dict(text='Bajar de peso')), ('question', 'new', dict(text='¿Debo seguir con metformina?'))),
+                S(8, 'about', ('fact', 'new', dict(key='location', value='Medellín')), ('event', 'new', dict(title='Caída en la escalera', date='2023-05', category='injury'))))
+            self.assertEqual(q('SELECT name, grp, kind, start, "end", start_unknown, start_approx, end_approx, basis, note, dose, how_often, source_file FROM treatments WHERE name LIKE ?', 'Metformin%'),
+                             [('Metformin 850', 'Cardiometabolic', 'span', '2022-01-01', None, 0, 1, 0, 'reported', 'Prescribed by Dra. Ruiz.', '850', 'dos veces al día', None)])
+            self.assertEqual(q("SELECT name, since, status, reported, state, basis, match FROM conditions WHERE basis='reported' ORDER BY name"),
+                             [('Asthma', '2010', 'Treated with salbutamol', 1, 'active', 'reported', '["Asthma"]'),
+                              ('Celiaquía', None, 'Your own suspicion, not diagnosed by a doctor', 1, 'watch', 'reported', '["Celiaquía"]')])
+            self.assertEqual(q('SELECT name, date, date_note, detail, by, "where", basis, source, source_file FROM surgeries WHERE name=?', 'Tonsillectomy'),
+                             [('Tonsillectomy', '1995', 'About', 'anginas', 'Dr. Pérez', 'Hospital San José', 'reported', 'You said, 2026-11-26', None)])
+            # her record already had the area Energy; Sleep comes after it, and an area with nothing noticed yet has no row
+            self.assertEqual(q('SELECT area, area_order, item, item_order, context, note FROM symptoms WHERE area <> ? ORDER BY area_order, item_order', 'Energy'),
+                             [('Sleep', 1, 'Me despierto a las 3', 0, 'desde 2024', 'peor con café'), ('Sleep', 1, 'Ronco', 1, 'desde 2024', 'peor con café')])
+            self.assertEqual(q('SELECT treatment, area, area_order, effect, note FROM treatment_effects WHERE treatment LIKE ?', 'Metformin%'), [('Metformin 850', 'Sleep', 1, 'better', 'duermo mejor')])
+            self.assertEqual(q("SELECT name, role, organization, note, match, basis, source FROM care_team WHERE basis='reported'"),
+                             [('Dra. Ana Ruiz', 'Endocrinóloga', 0, 'Clínica Norte', '["Ruiz"]', 'reported', 'You said')])
+            self.assertEqual(q("SELECT kind, position, text FROM reported_lists WHERE kind IN ('goal', 'question') ORDER BY kind, position"),
+                             [('goal', 0, 'Understand the afternoon tiredness'), ('goal', 1, 'Bajar de peso'), ('question', 0, '¿Debo seguir con metformina?')])
+            self.assertEqual(q("SELECT value, basis, source, as_of, label, section FROM profile_facts WHERE key='location'"), [('Medellín', 'reported', 'You said', '2026-11-26', None, None)])
+            self.assertEqual(q("SELECT date, category, title, text, source_file, reported FROM events WHERE date IN ('2023-05', '2010', '1995') ORDER BY date"),
+                             [('1995', 'procedure', 'Tonsillectomy', None, None, 1), ('2010', 'diagnosis', 'Diagnosed: Asthma', None, None, 1),
+                              ('2023-05', 'injury', 'Caída en la escalera', 'quote 1', None, 1)])
+            self.assertEqual(q('SELECT * FROM confirmed_conflicts'), [])
+
+    def test_a_fill_and_an_unknown_reach_the_row(self):
+        S, A = Reported.said, Reported.about
+        with tempfile.TemporaryDirectory() as t:
+            q, *_ = self.built(t,
+                S(1, 'medicines', ('medication', 'new', dict(name='Metformin')), ('medication', 'new', dict(name='Escitalopram', start='2025-01-01', still='no'), ['start'])),
+                A(2, 'close', 'medication', 'metformin', field='start', how='unknown'),
+                A(3, 'fill', 'medication', 'metformin', field='dose', value='850'),
+                A(4, 'close', 'medication', 'escitalopram', field='dose', how='unknown'),
+                A(5, 'close', 'medication', 'escitalopram', field='stop', how='unknown'),
+                A(6, 'fill', 'medication', 'escitalopram', field='why_stopped', value='me daba sueño'),
+                # her hand-made courses: an empty field is filled, a field that says otherwise is left and listed
+                A(7, 'fill', 'medication', 'levothyroxine', field='how_often', value='cada mañana'),
+                A(8, 'fill', 'medication', 'ferrous sulfate', field='stop', value='2026-08-31'))
+            self.assertEqual(q('SELECT name, kind, start, start_unknown, dose, note FROM treatments WHERE name LIKE ?', 'Metformin%'), [('Metformin 850', 'undated', None, 1, '850', None)])
+            # no longer taken, and nobody knows since when: never shown as a course still running
+            self.assertEqual(q('SELECT name, kind, start, "end", start_approx, note FROM treatments WHERE name LIKE ?', 'Escitalopram%'),
+                             [('Escitalopram', 'undated', '2025-01-01', None, 1, 'Stopped: me daba sueño. Dose unknown. No longer taken; when it stopped is not known.')])
+            self.assertEqual(q('SELECT name, basis, how_often, "end" FROM treatments WHERE name LIKE ? OR name LIKE ? ORDER BY name', 'Levothyroxine%', 'Ferrous%'),
+                             [('Ferrous sulfate 325 mg', 'doc', None, '2026-07-16'), ('Levothyroxine 25 µg', 'doc', 'cada mañana', None)])
+            self.assertEqual(q('SELECT kind, topic, on_file, document, source_file FROM confirmed_conflicts'), [('medication', 'Ferrous sulfate 325 mg', '2026-07-16', '2026-08-31', None)])
+
+    def test_a_correction_amends_and_a_withdraw_removes_across_a_rebuild(self):
+        S, A = Reported.said, Reported.about
+        with tempfile.TemporaryDirectory() as t:
+            q, person, code, vault = self.built(t,
+                S(1, 'medicines', self.METFORMIN), S(2, 'conditions', ('condition', 'new', dict(name='Asthma', since='2010'))),
+                S(3, 'effects', ('effect', 'new', dict(treatment='Metformin', area='Energy', effect='worse'))),
+                A(4, 'correct', 'medication', 'metformin', fields=dict(dose='1000 mg', by=None)),
+                A(5, 'correct', 'condition', 'asthma', withdraw=True),
+                S(6, 'about', ('fact', 'new', dict(key='tobacco', value='Nunca'))), A(7, 'correct', 'fact', 'tobacco', withdraw=True))
+            self.assertEqual(q('SELECT name, dose, note FROM treatments WHERE name LIKE ?', 'Metformin%'), [('Metformin 1000 mg', '1000 mg', None)])
+            self.assertEqual(q('SELECT treatment, area, area_order, effect FROM treatment_effects WHERE treatment LIKE ?', 'Metformin%'), [('Metformin 1000 mg', 'Energy', 0, 'worse')])   # the effect follows the new name
+            self.assertEqual(q("SELECT count(*) FROM conditions WHERE name='Asthma'") + q("SELECT count(*) FROM events WHERE title LIKE '%Asthma%'") + q("SELECT count(*) FROM profile_facts WHERE key='tobacco'"),
+                             [(0,), (0,), (0,)])
+            first = {k: v for k, v in fingerprint(vault).items() if k in self.TABLES}
+            self.assertEqual(set(first), set(self.TABLES))
+            ReadDocument.rebuild(self, person, code)
+            self.assertEqual({k: v for k, v in fingerprint(vault).items() if k in self.TABLES}, first)
+
+    def test_a_dated_change_ends_one_course_and_starts_another(self):
+        S = Reported.said
+        with tempfile.TemporaryDirectory() as t:
+            q, *_ = self.built(t, S(1, 'medicines', self.METFORMIN), S(2, 'medicines', ('medication', 'changes', dict(name='Metformin', dose='1000', changed='2025-03-01'))),
+                               S(3, 'effects', ('effect', 'new', dict(treatment='Metformin', area='Energy', effect='better'))))
+            self.assertEqual(q('SELECT name, start, "end", dose, basis, start_approx FROM treatments WHERE name LIKE ? ORDER BY start', 'Metformin%'),
+                             [('Metformin 850', '2022-01-01', '2025-02-28', '850', 'reported', 1), ('Metformin 1000', '2025-03-01', None, '1000', 'reported', 0)])
+            self.assertEqual(q('SELECT treatment FROM treatment_effects WHERE treatment LIKE ?', 'Metformin%'), [('Metformin 1000',)])   # the course taken now
+
+    def test_a_document_after_an_answer_documents_it(self):
+        S, N = Reported.said, load('pipeline/read/names.py')
+        name = N.display('condition', N.condition_key('Migraña'), 'Migraña')
+        said = lambda seq, **f: S(seq, 'conditions', ('condition', 'new', dict(name=name, **f)))
+        def note(seq, cmp, on=None):
+            return dict(seq=seq, file='Nota migraña.pdf', doc=dict(kind='clinical note', date='2026-11-01', title='Nota'), choices=[dict(n=0, take=True)],
+                        proposals=[ReadDocument.proposal(0, 'condition', cmp, dict(name='Migraña', status='active'), on)])
+        row = 'SELECT name, basis, reported, since, source_file FROM conditions WHERE name=?'
+        with tempfile.TemporaryDirectory() as t:   # said first; the document's review saw the reported row
+            q, *_ = self.built(t, said(1), documents=[note(2, 'upgrades', dict(name=name, state='active', basis='reported', since=None))])
+            self.assertEqual(q(row, name), [(name, 'documented', 0, None, 'Nota migraña.pdf')])
+        with tempfile.TemporaryDirectory() as t:   # said first; the document's review didn't see it yet (the vault was still being rebuilt)
+            q, *_ = self.built(t, said(1), documents=[note(2, 'new')])
+            self.assertEqual(q(row, name), [(name, 'documented', 0, None, 'Nota migraña.pdf')])
+        with tempfile.TemporaryDirectory() as t:   # the document first: what the person says later fills what it left empty, and it stays documented
+            q, *_ = self.built(t, said(2, since='2015'), documents=[note(1, 'new')])
+            self.assertEqual(q(row, name), [(name, 'documented', 0, '2015', 'Nota migraña.pdf')])
+            self.assertEqual(q('SELECT * FROM confirmed_conflicts'), [])
+
+    def test_entries_replay_in_seq_order_and_old_files_still_build(self):
+        S, A, C = Reported.said, Reported.about, load('pipeline/read/confirmed.py')
+        mixed = dict(documents=[dict(file='a'), dict(file='b', seq=2)], answers=[dict(kind='done', seq=3), dict(kind='done', seq=1)])
+        self.assertEqual([(k, e.get('file'), e.get('seq')) for k, e in C.entries(mixed)], [('document', 'a', None), ('answer', None, 1), ('document', 'b', 2), ('answer', None, 3)])
+        self.assertEqual((C.last_seq(mixed), C.next_seq(mixed), C.last_seq(C._empty()), C.next_seq(C._empty()), C._empty()['answers']), (3, 4, 0, 1, []))
+        old = dict(file='Nota vieja.pdf', doc=dict(kind='clinical note', date='2026-11-01', title='Nota'), choices=[dict(n=0, take=True)],
+                   proposals=[ReadDocument.proposal(0, 'condition', 'new', dict(name='Gastritis', status='active'))])
+        with tempfile.TemporaryDirectory() as t:   # a 6.2 file: documents with no seq, and no answers
+            vault, person, code = ReadDocument.person(self, t)
+            ReadDocument.confirm(person, old); ReadDocument.rebuild(self, person, code)
+            db = sqlite3.connect(vault)
+            self.assertEqual(db.execute("SELECT basis FROM conditions WHERE name='Gastritis'").fetchall() + db.execute("SELECT value FROM _about WHERE key='confirmed_seq'").fetchall(), [('documented',), ('0',)])
+            db.close()
+            # the correction is first in the file but was added second: seq decides
+            Reported.confirm(person, [old], [A(5, 'correct', 'medication', 'metformin', fields=dict(dose='1000')), S(4, 'medicines', self.METFORMIN)])
+            ReadDocument.rebuild(self, person, code)
+            db = sqlite3.connect(vault)
+            self.assertEqual(db.execute("SELECT name FROM treatments WHERE name LIKE 'Metformin%'").fetchall() + db.execute("SELECT value FROM _about WHERE key='confirmed_seq'").fetchall(), [('Metformin 1000',), ('5',)])
+            db.close()
 
 
 if __name__ == '__main__':

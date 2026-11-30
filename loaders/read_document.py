@@ -695,7 +695,8 @@ def add(path, review_path, choices_path):
         rows = json.loads(undo.saved[LISTED]) if undo.saved[LISTED] else []
         rows.append([name, 1, pages, non_space(text), re.sub(r'\s+', ' ', re.sub(r'--- page \d+ ---', ' ', text)).strip()[:70]])
         A.write(LISTED, json.dumps(rows, ensure_ascii=False))
-        data = C.load(REC); data['documents'] = list(data.get('documents') or []) + [entry]
+        data = C.load(REC); entry['seq'] = C.next_seq(data)   # its place among the documents and the answers, in the order they were added
+        data['documents'] = list(data.get('documents') or []) + [entry]
         C.save(REC, data)
     changed(undo, work, 'Nothing was added')
     return dict(added=len(took), file=name)

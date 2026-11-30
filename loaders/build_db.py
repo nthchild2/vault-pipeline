@@ -540,6 +540,7 @@ def load_record():
     # later result or study registers them), an event per document and its kind, date and title. A hand edit that disagrees is kept, and the
     # pair listed in confirmed_conflicts
     confirmed.apply_record(con, confirmed.load(REC))
+    meta('confirmed_seq', confirmed.last_seq(confirmed.load(REC)))   # how far into confirmed.json this build got: the guided flow waits for its own answers
     con.execute('CREATE INDEX ix_results ON results(test_key, date)'); con.execute('CREATE INDEX ix_events ON events(date)')
     log('record done', con.execute('SELECT count(*) FROM results').fetchone()[0], 'results')
 
