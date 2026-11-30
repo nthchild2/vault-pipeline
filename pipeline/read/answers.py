@@ -13,6 +13,8 @@ record/confirmed.json folded into the flow's entries, and the comparison of a pr
   answers.Layer(vault, data)  the flow plus what the vault holds that the person didn't say: what a proposal is compared with
   answers.compare(p, layer)   p with `compare` (new, matches, upgrades, changes or disagrees), `on_file` and `says`
   answers.describe(kind, fields, approx)   one plain line for an entry
+  answers.choice(kind, field, value)       a field with a fixed set of values, in the flow's own word ("sí" is yes), or None
+  answers.fact_value(key, value, quote, today)   a fact's value in Profile's form, or None when it can't be read
 
 Nothing here writes. A medication's dates are kept as full days (a year or a month becomes its first day for a start and its last
 for a stop, marked approximate); a condition's since and a procedure's date stay as the person gave them.
@@ -151,6 +153,14 @@ def _fact(k, value, quote, today):
     return v
 
 
+def choice(kind, field, value):
+    """The value of a field that takes one of a fixed set (CHOICES), in the flow's own word, or None when it is none of them."""
+    return _CHOICE[(kind, field)].get(quotes.unaccented(str(value or '')))
+
+
+fact_value = _fact
+
+
 def line(raw, text, today):
     """A reader's proposal about a person's answer, as {kind, fields, approx, quote}: its fields under the record's names, each date
     kept only as the quote writes it (or as the quote says it in words: "hace dos años"), a dose only when the quote writes its
@@ -252,7 +262,8 @@ def _answer(F, e):
         f = {**{k: None for k in KINDS[kind]}, **(p.get('fields') or {}), **{k: (v if v not in ('', None) else None) for k, v in (c.get('fields') or {}).items()}}
         k = key(kind, f)
         if k is None: continue
-        verdict, about = c.get('compare') or p.get('compare') or 'new', set(p.get('approx') or [])
+        # a review edit is compared again when it is added (loaders/tell.py), and what that gave is kept on the choice
+        verdict, about = c.get('compare') or p.get('compare') or 'new', set(c['approx'] if 'approx' in c else p.get('approx') or [])
         if verdict == 'matches' or (verdict == 'disagrees' and c.get('settle') != 'said'): continue
         at = F.find(kind, k)
         touched.append((kind, k if at is None else at))

@@ -2199,6 +2199,9 @@ class Followups(unittest.TestCase):
                           ['about', 'conditions', 'medicines', 'procedures', 'symptoms', 'effects', 'care_team', 'goals']))
         self.assertEqual(states(self.med(1, 'Metformin'))['medicines'], 'partly')
         self.assertEqual(states(self.med(1, 'Metformin'), dict(seq=2, kind='done', section='medicines', said='2026-11-26'))['medicines'], 'done')
+        # every question of About you skipped: it is done, not "not started"
+        skip = [self.close(i, dict(kind='fact', key=k), 'value', 'skip') for i, k in enumerate(('name', 'drug_allergies', 'tobacco', 'location'), 1)]
+        self.assertEqual((states(*skip[:1])['about'], states(*skip)['about']), ('partly', 'done'))
         # goals have nothing to ask after: answered is done; a pasted text's entries leave their sections partly done until the person says so
         self.assertEqual(states(Reported.said(1, 'goals', ('goal', 'new', dict(text='Dormir mejor'))))['goals'], 'done')
         paste = Reported.said(1, 'paste', ('goal', 'new', dict(text='Dormir mejor')), ('care_team', 'new', dict(name='Dra. Ruiz', role='x', where='y')))
@@ -2208,6 +2211,249 @@ class Followups(unittest.TestCase):
         self.assertEqual((st['seq'], st['built_seq'], m['title'], m['answered'], m['opening'][:20], m['next']['field']), (7, 3, 'Medicines, now and before', True, 'What medicines do yo', 'how_often'))
         self.assertEqual(m['entries'], [dict(kind='medication', key='metformin', fields=dict(name='Metformin', dose='850', how_often=None, start='2022-01-01', stop=None, still=None, why_stopped=None,
                          by=None, changed=None), approx=[], unknown=[], said='2026-11-26', says='Metformin 850, since 2022-01-01')])
+
+
+class Tell(unittest.TestCase):
+    """The guided flow's command, loaders/tell.py, run as the app's helper runs it (one JSON object out) for a person built from her
+    exports who has said nothing yet. The reader is a fixed reading."""
+    MEDS = 'Tomo metformina 850 dos veces al día desde 2022. Tomé escitalopram 10 casi todo 2025 y lo dejé en febrero.'
+    P = staticmethod(lambda kind, quote, **f: dict(kind=kind, quote=quote, **f))
+    MET = json.dumps(dict(kind='medication', key='metformin'))
+
+    def person(self, t, **how):
+        os.environ['QUIET'] = '1'
+        vault = make.make(os.path.join(t, 'p'), **(how or dict(new=True)))
+        return vault, os.path.dirname(vault), os.path.join(t, 'p', 'code')
+
+    def tell(self, person, code, *args, reading=None):
+        """tell.py with --json: (exit code, the one JSON object it printed)"""
+        env = dict(os.environ, VAULT_HOME=person, **({'VAULT_READER': f'fixed:{reading}'} if reading else {}))
+        r = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'tell.py'), *args, '--json'], capture_output=True, text=True, env=env)
+        try: return r.returncode, json.loads(r.stdout)
+        except ValueError: self.fail(f'stdout is not one JSON object (exit {r.returncode}): {r.stdout[-500:]!r}\n{r.stderr[-2000:]}')
+
+    def read(self, t, person, code, section, text, *chunks, more=()):
+        """--read of the text, the fixed reader answering one part for each list of proposals given (None: a part it couldn't read)"""
+        self.n = getattr(self, 'n', 0) + 1
+        tp, rp = os.path.join(t, f'answer-{self.n}.txt'), os.path.join(t, f'reading-{self.n}.json')
+        with open(tp, 'w', encoding='utf-8') as f: f.write(text)
+        with open(rp, 'w', encoding='utf-8') as f:
+            json.dump(dict(available=True, reason=None, chunks=[dict(ok=True, proposals=c) if c is not None else dict(ok=False, error='stalled') for c in chunks]), f, ensure_ascii=False)
+        return self.tell(person, code, '--read', '--section', section, '--text', tp, *more, reading=rp)
+
+    def add(self, t, person, code, review, choices=None):
+        """--add of a review, every proposal taken unless choices are given"""
+        rp, cp = os.path.join(t, 'review.json'), os.path.join(t, 'choices.json')
+        with open(rp, 'w', encoding='utf-8') as f: json.dump(review, f, ensure_ascii=False)
+        with open(cp, 'w', encoding='utf-8') as f: json.dump(dict(choices=choices if choices is not None else [dict(n=p['n'], take=True) for p in review['proposals']]), f)
+        return self.tell(person, code, '--add', '--review', rp, '--choices', cp)
+
+    def said(self, t, person, code, section, text, *proposals):
+        """an answer read and added whole: the add's answer"""
+        rc, r = self.read(t, person, code, section, text, list(proposals)); self.assertEqual(rc, 0, r)
+        rc, a = self.add(t, person, code, r); self.assertEqual(rc, 0, a)
+        return a
+
+    def section(self, person, code, sid):
+        rc, s = self.tell(person, code, '--state'); self.assertEqual(rc, 0, s)
+        return next(x for x in s['sections'] if x['id'] == sid), s
+
+    @staticmethod
+    def confirmed(person):
+        p = os.path.join(person, 'record', 'confirmed.json')
+        return open(p, 'rb').read() if os.path.exists(p) else None
+
+    def test_read_add_and_follow_up(self):
+        today, P = time.strftime('%Y-%m-%d'), self.P
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t)
+            rc, r = self.read(t, person, code, 'medicines', self.MEDS, [
+                P('medication', 'metformina 850 dos veces al día desde 2022', name='metformina', dose='850', howOften='dos veces al día', start='2022'),
+                P('medication', 'escitalopram 10 casi todo 2025 y lo dejé en febrero', name='escitalopram', dose='10', start='2025', stop='2026-02'),
+                P('medication', 'losartán 50 mg', name='losartán', dose='50 mg')])   # not in what she wrote
+            self.assertEqual(rc, 0, r)
+            self.assertEqual((r['section'], r['question'], r['said'], r['chars'], r['text'], r['dropped'], r['unread']),
+                             ('medicines', 'What medicines do you take now, and which have you taken before?', today, len(self.MEDS), self.MEDS, 1, dict(parts=0, of=1)))
+            self.assertEqual([(p['n'], p['kind'], p['section'], p['fields']['name'], p['fields']['dose'], p['fields']['start'], p['fields']['stop'], p['approx'], p['compare'], p['on_file']) for p in r['proposals']],
+                             [(0, 'medication', 'medicines', 'Metformin', '850', '2022-01-01', None, ['start'], 'new', None),
+                              (1, 'medication', 'medicines', 'Escitalopram', '10', '2025-01-01', None, ['start'], 'new', None)])
+            self.assertEqual(r['proposals'][0]['says'], 'Metformin 850: new, dos veces al día, since about 2022')
+            self.assertEqual([(x['kind'], x['quote'], x['name'], x['found']) for x in r['not_found']], [('medication', 'losartán 50 mg', 'losartán', False)])
+            self.assertIsNone(self.confirmed(person))   # a review changes nothing
+            self.assertEqual(self.add(t, person, code, r), (0, dict(added=2, seq=1)))
+            med, s = self.section(person, code, 'medicines')
+            self.assertEqual((med['state'], med['next']['entry'], med['next']['field'], med['next']['question'], s['seq'], s['built_seq']),
+                             ('partly', dict(kind='medication', key='metformin', name='Metformin'), 'still', 'Do you still take Metformin?', 1, 0))
+            self.assertEqual(self.tell(person, code, '--fill', '--entry', self.MET, '--field', 'still', '--value', 'Sí'), (0, dict(filled='still', seq=2)))
+            self.assertEqual(self.section(person, code, 'medicines')[0]['next']['field'], 'by')
+            self.assertEqual(self.tell(person, code, '--fill', '--entry', self.MET, '--field', 'by', '--value', 'no sé'), (0, dict(closed='by', seq=3)))   # "I don't know", typed
+            med, _ = self.section(person, code, 'medicines')
+            self.assertEqual((med['next']['entry']['key'], med['next']['field'], med['entries'][0]['unknown'], med['entries'][0]['fields']['still']), ('escitalopram', 'how_often', ['by'], 'yes'))
+            self.assertEqual(self.tell(person, code, '--rebuild'), (0, dict(rebuilt=3)))
+            self.assertEqual(self.section(person, code, 'medicines')[1]['built_seq'], 3)
+            db = sqlite3.connect(vault)
+            self.assertEqual(db.execute('SELECT name, basis, start, start_approx FROM treatments ORDER BY name').fetchall(),
+                             [('Escitalopram 10', 'reported', '2025-01-01', 1), ('Metformin 850', 'reported', '2022-01-01', 1)])
+            db.close()
+            e = json.loads(self.confirmed(person))['answers'][0]   # the answer is kept whole: the question, her words, what was read and what she chose
+            self.assertEqual((e['seq'], e['kind'], e['section'], e['question'], e['text'], e['said'], e['dropped'], len(e['not_found']), e['choices'], len(e['proposals'])),
+                             (1, 'answer', 'medicines', r['question'], self.MEDS, today, 1, 1, [dict(n=0, take=True), dict(n=1, take=True)], 2))
+
+    def test_a_fill_that_is_not_a_date_asks_again(self):
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t)
+            self.said(t, person, code, 'medicines', 'Tomo metformina', self.P('medication', 'metformina', name='metformina'))
+            before = self.confirmed(person)
+            fill = lambda field, value, entry=self.MET: self.tell(person, code, '--fill', '--entry', entry, '--field', field, '--value', value)
+            self.assertEqual(fill('start', 'cuando me casé'), (1, dict(error="That isn't a date we can read. Give a year, or a month and a year.", needs='date')))
+            self.assertEqual(fill('still', 'quizás'), (1, dict(error='Choose one of: yes, no.')))
+            self.assertEqual(fill('stop', '2024'), (1, dict(error="That question isn't open any more.")))      # not asked while she may still take it
+            self.assertEqual(fill('dose', ' '), (1, dict(error="Write an answer, or choose I don't know or Skip.")))
+            self.assertEqual(self.confirmed(person), before)
+            # a date said in words, counted back from today; a question asked earlier and still open may be answered out of turn
+            self.assertEqual(fill('start', 'hace dos años'), (0, dict(filled='start', seq=2)))
+            e = self.section(person, code, 'medicines')[0]['entries'][0]
+            self.assertEqual((e['fields']['start'], e['approx']), (f'{int(time.strftime("%Y")) - 2}-01-01', ['start']))
+            self.assertEqual(fill('start', '2020'), (1, dict(error="That question isn't open any more.")))      # answered: a change now is a correction
+            self.assertEqual(fill('still', 'no'), (0, dict(filled='still', seq=3)))
+            self.assertEqual(fill('stop', '1999')[1]['error'][:27], 'That is before it was start')
+            # what her exports gave is not asked, but she may put her own value over it: a height typed in metres
+            fact = lambda k: json.dumps(dict(kind='fact', key=k))
+            self.assertEqual(fill('value', '1.70', fact('height_cm')), (0, dict(filled='value', seq=4)))
+            self.assertEqual(fill('value', 'alta', fact('name'))[0], 0)                                         # an open fact: any words
+            self.assertEqual(fill('value', 'Z+', fact('blood_type')), (1, dict(error='Choose one of: A+, A-, B+, B-, AB+, AB-, O+, O-.')))
+            about, s = self.section(person, code, 'about')
+            self.assertEqual(([d['key'] for d in s['device']], [x['says'] for x in about['entries']]), (['birth_date', 'sex', 'blood_type'], ['Height: 170 cm', 'Name: alta']))
+
+    def test_an_answer_that_contradicts_an_earlier_one_goes_to_settle(self):
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t)
+            self.said(t, person, code, 'medicines', 'Tomo metformina 850', self.P('medication', 'metformina 850', name='metformina', dose='850'))
+            rc, r = self.read(t, person, code, 'medicines', 'Ahora tomo metformina 1000', [self.P('medication', 'metformina 1000', name='metformina', dose='1000')])
+            self.assertEqual((rc, r['proposals'][0]['compare'], r['proposals'][0]['says'], r['proposals'][0]['on_file']['fields']['dose']), (0, 'disagrees', 'Metformin: dose 1000 (you said before: 850)', '850'))
+            rc, a = self.add(t, person, code, r)
+            self.assertEqual((rc, [(p['n'], p['compare']) for p in a['settle']]), (1, [(0, 'disagrees')]))
+            self.assertIn('settle', a['error'].lower())
+            self.assertEqual(self.add(t, person, code, r, [dict(n=0, take=True, settle='said')]), (0, dict(added=1, seq=2)))
+            self.assertEqual(self.tell(person, code, '--rebuild'), (0, dict(rebuilt=2)))
+            db = sqlite3.connect(vault)
+            self.assertEqual(db.execute('SELECT name, dose FROM treatments').fetchall(), [('Metformin 1000', '1000')])
+            db.close()
+            # the same review added again (a second click): everything in it is already there, and nothing is added twice
+            self.assertEqual(self.add(t, person, code, r, [dict(n=0, take=True, settle='said')])[1]['added'], 1)
+            self.assertEqual([x['says'] for x in self.section(person, code, 'medicines')[0]['entries']], ['Metformin 1000'])
+            # an edit in the review is what is added: a dose changed to the one on file matches it, a date said in words is read
+            rc, r = self.read(t, person, code, 'medicines', 'tomo metformina 500 y enalapril', [self.P('medication', 'metformina 500', name='metformina', dose='500'), self.P('medication', 'enalapril', name='enalapril')])
+            choices = [dict(n=r['proposals'][0]['n'], take=True, fields=dict(start='marzo de 2024', still='sí')), dict(n=r['proposals'][1]['n'], take=True, fields=dict(dose='1000'))]
+            self.assertEqual(sorted(p['compare'] for p in r['proposals']), ['disagrees', 'new'])
+            self.assertEqual(self.add(t, person, code, r, choices)[0], 0)
+            says = [x['says'] for x in self.section(person, code, 'medicines')[0]['entries']]
+            self.assertEqual(says, ['Metformin 1000', 'Enalapril, since about 2024-03'])
+            bad = lambda **f: self.add(t, person, code, r, [dict(n=r['proposals'][0]['n'], take=True, fields=f)])
+            self.assertEqual((bad(start='ayer no')[0], bad(still='tal vez')[0], bad(colour='red')[0], bad(start='2024', stop='2020')[0]), (1, 1, 1, 1))
+
+    def test_a_read_answer_not_added_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t)
+            rc, r = self.read(t, person, code, 'medicines', self.MEDS, [self.P('medication', 'metformina 850', name='metformina', dose='850')])
+            self.assertEqual((rc, len(r['proposals'])), (0, 1))
+            rc, s = self.tell(person, code, '--state')
+            self.assertIsNone(self.confirmed(person))
+            self.assertEqual(({x['state'] for x in s['sections'] if x['id'] != 'effects'}, s['seq'], [x['entries'] for x in s['sections']]), ({'not started'}, 0, [[]] * 8))
+            # what can't be read at all is said, not shown as an answer with nothing in it; a text too long is refused
+            self.assertEqual(self.read(t, person, code, 'medicines', self.MEDS, None), (1, dict(error='Your answer could not be read: stalled.')))
+            self.assertEqual(self.read(t, person, code, 'medicines', 'x' * 60001, []), (1, dict(error='That is too long to read at once: paste it in parts of up to 60,000 characters.')))
+            self.assertEqual(self.read(t, person, code, 'horoscope', 'x', [])[0], 1)
+
+    def test_a_long_paste_merges_parts(self):
+        filler = lambda n: ''.join(f'Línea {i} de mis notas, sin nada que añadir al expediente.\n' for i in range(n))
+        text = 'Tomo metformina.\n' + filler(62) + 'Subí a metformina 850 mg.\nMe caí en 2023.\n' + filler(62)
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t)
+            self.assertGreater(len(text), 7000)
+            rc, r = self.read(t, person, code, 'paste', text, [self.P('medication', 'Tomo metformina', name='metformina')],
+                              [self.P('medication', 'metformina 850 mg', name='metformina', dose='850 mg'), self.P('event', 'Me caí en 2023', title='Caída', date='2023')], None)
+            self.assertEqual(rc, 0, r)
+            self.assertEqual([(p['kind'], p['section'], p['fields'].get('name'), p['fields'].get('dose'), p['quote']) for p in r['proposals']],
+                             [('event', 'about', None, None, 'Me caí en 2023'), ('medication', 'medicines', 'Metformin', '850 mg', 'Tomo metformina')])
+            self.assertEqual((r['section'], r['dropped'], r['unread']), ('paste', 0, dict(parts=1, of=3)))
+            self.assertEqual(self.add(t, person, code, r)[1]['added'], 2)
+            rc, s = self.tell(person, code, '--state')
+            self.assertEqual({x['id']: x['state'] for x in s['sections'] if x['id'] in ('about', 'medicines', 'conditions')}, dict(about='partly', medicines='partly', conditions='not started'))
+
+    def test_a_failed_rebuild_keeps_the_answers(self):
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t)
+            self.said(t, person, code, 'medicines', 'Tomo metformina', self.P('medication', 'metformina', name='metformina'))
+            kept = self.confirmed(person)
+            core = os.path.join(person, 'pipeline', 'core_built.json')   # what the record stage reads first: without it the build stops
+            os.rename(core, core + '.away')
+            try:
+                rc, out = self.tell(person, code, '--rebuild')
+                self.assertEqual((rc, list(out)), (1, ['error']))
+                self.assertIn('build_db.py failed', out['error'])
+                self.assertEqual(self.confirmed(person), kept)
+                rc, s = self.tell(person, code, '--state')
+                self.assertEqual((rc, s['seq'], s['built_seq'], [e['says'] for e in s['sections'][2]['entries']]), (0, 1, 0, ['Metformin']))
+            finally: os.rename(core + '.away', core)
+            self.assertEqual(self.tell(person, code, '--rebuild'), (0, dict(rebuilt=1)))
+            db = sqlite3.connect(vault)
+            self.assertEqual(db.execute('SELECT name, basis FROM treatments').fetchall(), [('Metformin', 'reported')])
+            db.close()
+
+    def test_an_empty_person_skips_everything(self):
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t, empty=True)
+            ids = ['about', 'conditions', 'medicines', 'procedures', 'symptoms', 'effects', 'care_team', 'goals']
+            for i, sid in enumerate(ids, 1): self.assertEqual(self.tell(person, code, '--done', '--section', sid), (0, dict(done=sid, seq=i)))
+            self.assertEqual(self.tell(person, code, '--done', '--section', 'horoscope')[0], 1)
+            self.assertEqual(self.tell(person, code, '--rebuild'), (0, dict(rebuilt=8)))
+            rc, s = self.tell(person, code, '--state')
+            self.assertEqual(([x['state'] for x in s['sections']], s['device'], s['built_seq']), (['done'] * 8, [], 8))
+
+    def test_symptoms_effects_and_corrections(self):
+        P, tell = self.P, self.tell
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t)
+            self.said(t, person, code, 'medicines', 'Tomo metformina 850', P('medication', 'metformina 850', name='metformina', dose='850'))
+            self.said(t, person, code, 'symptoms', 'Duermo mal: me despierto a las 3. Estoy cansada.', P('symptom', 'me despierto a las 3', area='sueño', item='me despierto a las 3'), P('symptom', 'Estoy cansada', area='energía'))
+            sym, _ = self.section(person, code, 'symptoms')
+            self.assertEqual(([x['says'] for x in sym['entries']], sym['next']['question'], sym['next']['type']), (['Sueño: me despierto a las 3', 'Energía'], 'How long has Sueño been like this?', 'text'))
+            area = lambda key: json.dumps(dict(kind='symptom', key=key))
+            self.assertEqual(tell(person, code, '--close', '--entry', area('sueno|me despierto a las 3'), '--field', 'how_long', '--how', 'skip'), (0, dict(closed='how_long', seq=3)))
+            self.assertEqual(tell(person, code, '--fill', '--entry', area('sueno|me despierto a las 3'), '--field', 'better_worse', '--value', 'peor con café'), (0, dict(filled='better_worse', seq=4)))
+            q = self.section(person, code, 'symptoms')[0]['next']
+            self.assertEqual((q['entry'], q['field'], q['type'], q['question']), (dict(kind='symptom', key='energia|', name='Energía'), 'item', 'read', 'What do you notice about Energía?'))
+            self.assertEqual(tell(person, code, '--fill', '--entry', area('energia|'), '--field', 'item', '--value', 'me canso')[0], 1)   # read, not typed in
+            # what she notices there is read, and takes the area that was asked about
+            rc, r = self.read(t, person, code, 'symptoms', 'me canso por las tardes', [P('symptom', 'me canso por las tardes', item='me canso por las tardes')],
+                              more=('--question', q['question'], '--entry', area('energia|')))
+            self.assertEqual((rc, r['question'], [(p['fields']['area'], p['fields']['item'], p['compare']) for p in r['proposals']]), (0, 'What do you notice about Energía?', [('Energía', 'me canso por las tardes', 'new')]))
+            self.assertEqual(self.add(t, person, code, r)[0], 0)
+            # one grid for the medicine, a row for each area: one answered with a note, one left empty
+            fx, _ = self.section(person, code, 'effects')
+            self.assertEqual((fx['next']['type'], fx['next']['rows'], fx['next']['entry']['key']), ('grid', ['Sueño', 'Energía'], 'metformin'))
+            grid = lambda value: tell(person, code, '--fill', '--entry', self.MET, '--field', 'effect', '--value', json.dumps(value, ensure_ascii=False))
+            self.assertEqual(grid({'Sueño': 'regular'}), (1, dict(error='Choose one of: better, worse, mixed, none, unclear.')))
+            self.assertEqual(grid({'Sueño': 'mejor', 'note': 'duermo de corrido'})[1]['added'], 1)
+            fx, _ = self.section(person, code, 'effects')
+            self.assertEqual((fx['state'], fx['next'], [x['says'] for x in fx['entries']]), ('done', None, ['Metformin on Sueño, better, duermo de corrido']))
+            self.assertEqual(grid({'Energía': 'peor'}), (1, dict(error="That question isn't open any more.")))
+            # corrections: a field changed, what it is can't be, and an entry withdrawn; nothing is erased from the file
+            fix = lambda *a: tell(person, code, '--correct', '--entry', self.MET, *a)
+            self.assertEqual(fix('--fields', json.dumps(dict(dose='1000 mg', start='2021'))), (0, dict(corrected='metformin', seq=8)))
+            e = self.section(person, code, 'medicines')[0]['entries'][0]
+            self.assertEqual((e['says'], e['approx']), ('Metformin 1000 mg, since about 2021', ['start']))
+            self.assertEqual((fix('--fields', json.dumps(dict(name='Metoprolol')))[0], fix('--fields', json.dumps(dict(start='nunca')))[0], fix('--fields', '{}')[0]), (1, 1, 1))
+            self.assertEqual(tell(person, code, '--correct', '--entry', json.dumps(dict(kind='medication', key='aspirin')), '--withdraw')[0], 1)
+            self.assertEqual(fix('--withdraw'), (0, dict(corrected='metformin', seq=9)))
+            self.assertEqual(self.section(person, code, 'medicines')[0]['entries'], [])
+            self.assertEqual([a['kind'] for a in json.loads(self.confirmed(person))['answers']], ['answer', 'answer', 'close', 'fill', 'answer', 'answer', 'close', 'correct', 'correct'])
+            self.assertEqual(tell(person, code, '--rebuild'), (0, dict(rebuilt=9)))
+            db = sqlite3.connect(vault)
+            self.assertEqual(db.execute('SELECT count(*) FROM treatments').fetchall() + db.execute('SELECT area, item, context, note FROM symptoms ORDER BY area_order, item_order').fetchall(),
+                             [(0,), ('Sueño', 'me despierto a las 3', None, 'peor con café'), ('Energía', 'me canso por las tardes', None, None)])
+            db.close()
 
 
 if __name__ == '__main__':

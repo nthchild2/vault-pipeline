@@ -4,6 +4,8 @@ question, asked once. "I don't know" and "Skip" close a question for good.
   followups = load('pipeline/read/followups.py')
   followups.CHECKLIST                       per kind: the fields asked about, in order, each with its type and its question
   followups.next_question(section_id, layer)   the next question in a section, or None when it has nothing more to ask
+  followups.questions(section_id, layer)    every question the section still has, in the order it will ask them
+  followups.open_question(layer, kind, key, field)   that question when it is still open, or None
   followups.state(layer, seq, built_seq)    every section with its state, its entries and its next question, and the device facts
 
 A question is {entry, field, type, question} and, by type, choices or rows:
@@ -69,32 +71,31 @@ def _facts(layer):
         if ('fact', k, 'value') in layer.flow.closed: continue
         on = layer.on_file('fact', k)
         if on and on['fields']['value']: continue      # said, documented, or given by the exports
-        return _ask({**item, 'field': 'value'}, 'fact', k, answers.FACT_LABELS[k])
-    return None
+        yield _ask({**item, 'field': 'value'}, 'fact', k, answers.FACT_LABELS[k])
 
 
 def _effects(layer):
-    """(the next grid, a note): one grid for each medicine the person named, its rows the symptom areas it has no effect for yet."""
+    """(the grids still to ask, a note): one grid for each medicine the person named, its rows the symptom areas it has no effect for yet."""
     flow = layer.flow
     meds, areas = flow.of('medication'), flow.areas()
-    if not meds or not areas: return None, NO_EFFECTS
+    if not meds or not areas: return [], NO_EFFECTS
+    grids = []
     for m in meds:
         rows = [a['area'] for a in areas if flow.find('effect', f'{m["key"]}|{names.norm(a["area"])}') is None
                 and ('effect', f'{m["key"]}|{names.norm(a["area"])}', 'effect') not in flow.closed]
-        if rows: return _ask(CHECKLIST['effect'][0], 'medication', m['key'], m['fields']['name'], rows=rows), None
-    return None, None
+        if rows: grids.append(_ask(CHECKLIST['effect'][0], 'medication', m['key'], m['fields']['name'], rows=rows))
+    return grids, None
 
 
 def _entry(layer, e):
-    """The first field of an entry that is still to be asked, as a question, or None."""
+    """The fields of an entry that are still to be asked, as questions."""
     kind, key, flow = e['kind'], e['key'], layer.flow
     fields = (layer.on_file(kind, key) or {'fields': e['fields']})['fields']
     for item in CHECKLIST.get(kind, ()):
         k = item['field']
         if fields.get(k) or (kind, key, k) in flow.closed: continue
         if item.get('when') and not item['when'](fields): continue
-        return _ask(item, kind, key, fields.get('title' if kind == 'event' else 'name') or key)
-    return None
+        yield _ask(item, kind, key, fields.get('title' if kind == 'event' else 'name') or key)
 
 
 def _areas(layer):
@@ -105,28 +106,37 @@ def _areas(layer):
             k = item['field']
             if ('symptom', a['key'], k) in flow.closed: continue
             if (a['items'] if k == 'item' else a[k]): continue
-            return _ask(item, 'symptom', a['key'], a['area'])
-    return None
+            yield _ask(item, 'symptom', a['key'], a['area'])
 
 
-def next_question(section_id, layer):
-    """The next question in a section, or None. A section nobody has answered, with nothing in it, asks its opening question; then
-    each entry, in the order they were added, is asked its first missing field. About you asks its facts in order, whatever was
-    answered. What treatments did asks one grid for each medicine."""
+def questions(section_id, layer):
+    """Every question a section still has, in the order it asks them. A section nobody has answered, with nothing in it, asks its
+    opening question; then each entry, in the order they were added, is asked its missing fields. About you asks its facts in order,
+    whatever was answered. What treatments did asks one grid for each medicine."""
     flow = layer.flow
     section = next(s for s in answers.SECTIONS if s['id'] == section_id)
     mine = [e for e in flow.entries.values() if e['section'] == section_id]
-    if section_id == 'effects': return _effects(layer)[0]
-    if section_id == 'about':
-        q = _facts(layer)
-        if q: return q
+    if section_id == 'effects': yield from _effects(layer)[0]; return
+    if section_id == 'about': yield from _facts(layer)
     elif section_id not in flow.answered and not mine:
-        return dict(entry=None, field=None, type='read', question=section['opening'])
+        yield dict(entry=None, field=None, type='read', question=section['opening']); return
     for e in mine:
-        if e['kind'] in ('fact', 'symptom', 'effect'): continue
-        q = _entry(layer, e)
-        if q: return q
-    return _areas(layer) if section_id == 'symptoms' else None
+        if e['kind'] not in ('fact', 'symptom', 'effect'): yield from _entry(layer, e)
+    if section_id == 'symptoms': yield from _areas(layer)
+
+
+def next_question(section_id, layer):
+    """The next question in a section, or None when it has nothing more to ask."""
+    return next(questions(section_id, layer), None)
+
+
+def open_question(layer, kind, key, field):
+    """The question about that field of that entry when it is still open, in whichever section, with its section's id; else None."""
+    for s in answers.SECTIONS:
+        for q in questions(s['id'], layer):
+            e = q['entry']
+            if e and (e['kind'], e['key'], q['field']) == (kind, key, field): return {**q, 'section': s['id']}
+    return None
 
 
 def state(layer, seq, built_seq):
@@ -136,10 +146,12 @@ def state(layer, seq, built_seq):
     flow, out = layer.flow, []
     for s in answers.SECTIONS:
         mine = [e for e in flow.entries.values() if e['section'] == s['id']]
-        q, note = _effects(layer) if s['id'] == 'effects' else (next_question(s['id'], layer), None)
+        q, note = (next_question(s['id'], layer), _effects(layer)[1] if s['id'] == 'effects' else None)
         answered = s['id'] in flow.answered
-        if s['id'] in flow.done or note or (q is None and (answered or (s['id'] == 'about' and mine))): st = 'done'
-        elif not answered and not mine: st = 'not started'
+        # About you asks its facts whatever was answered, so a fact said or closed there is a start, and none left to ask is its end
+        begun = answered or bool(mine) or (s['id'] == 'about' and any(k == 'fact' for k, _, _ in flow.closed))
+        if s['id'] in flow.done or note or (q is None and (answered or (s['id'] == 'about' and begun))): st = 'done'
+        elif not begun: st = 'not started'
         else: st = 'partly'
         out.append(dict(id=s['id'], title=s['title'], state=st, opening=s['opening'], answered=answered, next=q, note=note, entries=[
             dict(kind=e['kind'], key=e['key'], fields=dict(e['fields']), approx=sorted(e['approx']), unknown=sorted(f for (k, key, f) in flow.unknown if (k, key) == (e['kind'], e['key'])),
