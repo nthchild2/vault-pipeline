@@ -7,16 +7,18 @@ Which reader is used comes from VAULT_READER:
   import readers     (after putting pipeline/read/ on sys.path, or load it by its path)
   readers.chunks(text)   the text in parts of at most 3,000 characters, split at line ends, for the model's 8,192-token context
   readers.read(parts)    a reading of those parts, as a document
-  readers.read(parts, answer={'section': title, 'question': q, 'kinds': [...]})   a reading of a person's answer to that question
+  readers.read(parts, answer={'id': section id, 'section': title, 'question': q, 'kinds': [...]})   a reading of a person's answer
   readers.check()        (available, reason) for the Apple reader
+  readers.wishes(text, marked)   what a person wants from their doctors, a sentence at a time, by rules: the goals section's reader
 """
-import os, json, subprocess
+import os, re, json, subprocess, unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.join(HERE, 'reader.swift')
 BINARY = os.path.join(HERE, '.build', 'reader')
 SWIFTC = 'swiftc'   # the compiler; the tests point it elsewhere
 PER_CHUNK = 120   # seconds
+PASSES = 7        # a pasted text is read once for each section of the guided flow the model reads, each with its own fields (reader.swift)
 UNAVAILABLE = ("Apple's on-device model isn't available on this Mac: {}. "
                'Reading documents needs macOS 26 or later with Apple Intelligence on.')
 
@@ -93,22 +95,58 @@ def check():
     return bool(a['available']), a.get('reason')
 
 
+# ---------------------------------------------------------------- goals, questions and the rest of what a person wants: read by rules
+# Apple's model refuses a text of wishes and questions, or its guardrails stop it ("quiero bajar de peso"): 7 readings out of 9 when it
+# was tried. These are plain lists, a sentence each, so they are read here. Accents and case are ignored.
+_QUESTION = re.compile(r'\?\s*$|^\s*¿')
+_UNKNOWN = re.compile(r'\b(nadie sabe|nadie me ha (explicado|dicho)|no se sabe|no sabemos|aun no se sabe|todavia no se sabe|nobody knows|no one knows|no one has (explained|told)|still (do not|don\'t) know)\b')
+_IDEA = re.compile(r'\b(creo que|pienso que|sospecho que|tal vez|quiza|quizas|puede que|i think|i suspect|maybe|perhaps|my theory)\b')
+_WISH = re.compile(r'\b(quiero|quisiera|me gustaria|necesito|deseo|espero|mi meta|mi objetivo|i want|i would like|i\'d like|i need|i hope|my goal)\b')
+_TEST = re.compile(r'\b(examen|examenes|prueba|pruebas|analisis|estudio|estudios|laboratorio|laboratorios|medir|midan|midieran|polisomnografia|resonancia|tomografia|ecografia|'
+                   r'ultrasonido|radiografia|biopsia|holter|endoscopia|colonoscopia|test|tests|scan|mri|x-ray|blood test|sleep study|measured|checked)\b')
+
+
+def wishes(text, marked):
+    """What the text says the person wants, as the reader's proposals, one for each sentence: a question (it is written as one), a test
+    wanted (it names a test or a study), something nobody knows yet, an idea of their own, or a goal. With `marked`, for a text that
+    is about more than this, only a sentence that says so in its own words is taken; otherwise every sentence is, as a goal when it
+    says nothing else."""
+    out = []
+    for raw in re.split(r'(?<=[.!?…])\s+|\n+', text or ''):
+        s = raw.strip().rstrip('.!… ').strip()
+        if len(re.sub(r'\W', '', s)) < 4: continue
+        u = ''.join(c for c in unicodedata.normalize('NFD', s.lower()) if unicodedata.category(c) != 'Mn')
+        wish = bool(_WISH.search(u))
+        kind = ('question' if _QUESTION.search(s) else 'unknown' if _UNKNOWN.search(u) else 'idea' if _IDEA.search(u)
+                else 'testWanted' if _TEST.search(u) and (wish or not marked) else 'goal' if wish or not marked else None)
+        if kind: out.append({'kind': kind, 'text': s, 'quote': s})
+    return out
+
+
 def read(parts, answer=None):
-    """A reading of the parts: {"available", "reason", "chunks": [one per part]}. With `answer` (the section's title, the question asked
-    and the kinds expected) the parts are a person's own words in answer to that question, and each part comes back as
-    {"ok": true, "proposals": [...]} with no "doc". Stops with a message when the model isn't available, or the reader fails or runs
-    past len(parts) * 120 seconds."""
+    """A reading of the parts: {"available", "reason", "chunks": [one per part]}. With `answer` (the section's id and title, the
+    question asked and the kinds expected) the parts are a person's own words in answer to that question, read with that section's
+    fields, and each part comes back as {"ok": true, "proposals": [...]} with no "doc". The section id `paste` reads each part once
+    for every section the model reads (PASSES times), and a part's "missed" lists the sections that couldn't be read for it. The
+    goals section is read by rules (wishes), in a paste too. Stops with a message when the model isn't available, or the reader
+    fails or runs past 120 seconds for each part and pass."""
     what = 'Your answer' if answer else 'The document'
     kind, path = _which()
     if kind == 'fixed':
         with open(path, encoding='utf-8') as f: return json.load(f)
+    section = (answer or {}).get('id')
+    if section == 'goals':   # read by rules: no model is asked, so none has to be there
+        return {'available': True, 'reason': None, 'chunks': [{'ok': True, 'proposals': wishes(p, marked=False)} for p in parts]}
     ok, reason = check()
     if not ok: raise SystemExit(UNAVAILABLE.format(reason))
-    timeout = max(1, len(parts)) * PER_CHUNK
+    timeout = max(1, len(parts)) * PER_CHUNK * (PASSES if answer and answer.get('id') == 'paste' else 1)
     sent = {'chunks': list(parts)}
     if answer: sent['answer'] = answer
     try: a = _run([], timeout, json.dumps(sent, ensure_ascii=False))
     except Failed as e: raise SystemExit(f'{what} could not be read: {e}.')
     if not a.get('available'): raise SystemExit(UNAVAILABLE.format(a.get('reason')))
     if not isinstance(a.get('chunks'), list): raise SystemExit(f'{what} could not be read: the reader gave no parts.')
+    if section == 'paste':   # what the person wants is read by rules, from each part the model read
+        for part, c in zip(parts, a['chunks']):
+            if isinstance(c, dict) and c.get('ok'): c['proposals'] = list(c.get('proposals') or []) + wishes(part, marked=True)
     return a

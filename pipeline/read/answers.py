@@ -8,6 +8,7 @@ record/confirmed.json folded into the flow's entries, and the comparison of a pr
   answers.section_of(kind, said_in)   the section an entry of that kind belongs to
   answers.key(kind, fields)   an entry's identity, or None when it has none ("Glucophage" and "metformina 850" are one medicine)
   answers.line(raw, text, today)      a reader's proposal as {kind, fields, approx, quote}, or None when it can't stand
+  answers.written(kind, name, quote, text)   a name as the person wrote it (a letter or two off is put right), or None
   answers.fold(data)          the flow: every entry the answers make, and which questions are closed
   answers.step(flow, entry)   one more answers entry put into a flow; gives the (kind, key) of each entry it touched
   answers.Layer(vault, data)  the flow plus what the vault holds that the person didn't say: what a proposal is compared with
@@ -153,9 +154,61 @@ def _fact(k, value, quote, today):
     return v
 
 
+# parts of words that say one of a field's values when the value isn't one of the words above: the reader answers "un doctor
+# diagnosticó" for diagnosed. In order: the first that is found decides
+_STEMS = {
+    ('condition', 'status'): (('being looked into', ('estudio', 'looked', 'investig', 'sospech', 'suspect')), ('past', ('pasad', 'past', 'resuel', 'resolv', 'curad')),
+                              ('active', ('activ', 'actual', 'current', 'ongoing'))),
+    ('condition', 'basis'): (('suspected', ('sospech', 'suspect', 'suspic')), ('diagnosed', ('diagnos', 'doctor', 'medic'))),
+    ('medication', 'still'): (('no', ('ya no', 'no longer', 'stopped')),),
+    ('effect', 'effect'): (('better', ('mejor', 'better', 'improv')), ('worse', ('peor', 'worse', 'empeor')), ('mixed', ('mixt', 'mixed')),
+                           ('none', ('ningun', 'nada', 'no change', 'sin cambio')), ('unclear', ('no claro', 'incierto', 'not sure'))),
+}
+
+
 def choice(kind, field, value):
     """The value of a field that takes one of a fixed set (CHOICES), in the flow's own word, or None when it is none of them."""
-    return _CHOICE[(kind, field)].get(quotes.unaccented(str(value or '')))
+    v = quotes.unaccented(str(value or '')).strip(' .!¡')
+    exact = _CHOICE[(kind, field)].get(v)
+    if exact or not v: return exact
+    return next((c for c, stems in _STEMS.get((kind, field), ()) if any(s in v for s in stems)), None)
+
+
+_ARTICLE = re.compile(r'^(?:la|el|los|las|un|una|the|an?)\s+', re.I)
+
+
+def _distance(a, b):
+    """How many letters have to change, be added or be taken out to make one word the other."""
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        prev, row[0] = row[0], i
+        for j, y in enumerate(b, 1):
+            prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (x != y))
+    return row[-1]
+
+
+def written(kind, name, quote, text):
+    """A name as the person wrote it, or None when they didn't write it. The reader now and then gives a name that is a letter or two
+    off ("hipertiroidismo" where the text says "hipotiroidismo", which is another disease), or one of its own making. A name counts
+    when the text writes it, or writes another of its catalogue names (the reader's "Omeprazole" for "omeprazol"). Failing that, each
+    word of it the text doesn't have is replaced by the word of the proposal's own quote that is one or two letters away; a name
+    with a word that has no such neighbour is not the person's."""
+    name = _ARTICLE.sub('', (name or '').strip())
+    n, t = names.norm(name), f' {names.norm(text)} '
+    if not n: return None
+    if f' {n} ' in t: return name
+    if kind in ('medication', 'condition', 'procedure'):
+        k = key(kind, {'name': name})
+        if any(f' {names.norm(x)} ' in t for x in [k, *names._section(kind).get(k, {}).get('names', [])] if names.norm(x)): return name
+    said_words = [w for w in re.findall(r'[^\W\d_]+', quote or '') if len(names.norm(w)) >= 5]
+    out = []
+    for w in name.split():
+        nw = names.norm(w)
+        if len(nw) < 4 or f' {nw} ' in t: out.append(w); continue
+        d, near = min(((_distance(nw, names.norm(o)), o) for o in said_words), default=(9, None))
+        if d > 2 or d / len(nw) > 0.34: return None
+        out.append(near)
+    return ' '.join(out)
 
 
 fact_value = _fact
@@ -164,7 +217,7 @@ fact_value = _fact
 def line(raw, text, today):
     """A reader's proposal about a person's answer, as {kind, fields, approx, quote}: its fields under the record's names, each date
     kept only as the quote writes it (or as the quote says it in words: "hace dos años"), a dose only when the quote writes its
-    numbers, a choice in the flow's own words. `approx` lists the date fields that were said approximately, or given as a year or
+    numbers, a choice in the flow's own words, and any other words only when the text has them. `approx` lists the date fields that were said approximately, or given as a year or
     a month where a day is kept. None when the quote isn't in the text, the kind isn't one, the proposal doesn't say which entry it
     is, or it is a fact the flow doesn't keep."""
     kind = READER_KINDS.get(raw.get('kind'), raw.get('kind'))
@@ -197,9 +250,16 @@ def line(raw, text, today):
     if kind == 'medication' and f['dose']:
         ns = quotes.numbers(f['dose'])
         if not ns or not all(quotes.number_in(n, quote) for n in ns): f['dose'] = None
-    for (kd, k), known in _CHOICE.items():
-        if kd == kind and f[k]:
-            f[k] = known.get(quotes.unaccented(f[k]), 'other' if k == 'category' else None)
+    for (kd, k) in _CHOICE:
+        if kd == kind and f[k]: f[k] = choice(kind, k, f[k]) or ('other' if k == 'category' else None)
+    # words in a field have to be the person's: the reader fills a field the text gives nothing for with "no especificado". Not so what
+    # is checked in its own way (what the entry is, a date, a dose, a choice, a fact's value) or an area, the reader's word for a part of life
+    for k in KINDS[kind]:
+        if f[k] and k not in IDENTITY[kind] and k not in DATES.get(kind, ()) and (kind, k) not in _CHOICE and k not in ('dose', 'value') and not quotes.found(f[k], text):
+            f[k] = None
+    # what it is called has to be the person's own word for it
+    if kind in ('medication', 'condition', 'procedure', 'care_team'): f['name'] = written(kind, f['name'], quote, text)
+    if kind == 'effect': f['treatment'] = written('medication', f['treatment'], quote, text)
     k = key(kind, f)
     if k is None: return None
     if kind in ('medication', 'condition', 'procedure'): f['name'] = names.display(kind, k, f['name'])

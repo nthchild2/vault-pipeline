@@ -1,13 +1,15 @@
 // Read parts of a medical document with Apple's on-device model (FoundationModels) and print what they say, as "a reading":
 // {"available", "reason", "chunks": [{"ok": true, "doc": {...}, "proposals": [...]} or {"ok": false, "error": "..."}]}.
 // With "answer" in the input, the parts are a person's own words in answer to a question about their health, and each part comes back
-// as {"ok": true, "proposals": [...]}: no "doc", and the proposals are of the kinds a person tells (see Said).
+// as {"ok": true, "proposals": [...]}: no "doc", and the proposals are of the kinds a person tells, read with the fields of the
+// section the answer names by "id". The id "paste" reads each part once for every section, and a part's "missed" lists the sections
+// that could not be read for it. The goals section is never read here: readers.py reads it by rules.
 // Each part gets its own session; an error on one part (a guardrail refusal, a part too long for the context) is reported for that
 // part and the next one is read. readers.py builds and runs this; nothing here writes a file.
 // Build:  swiftc -O -parse-as-library reader.swift -o .build/reader
 // Run:    .build/reader --check                      prints {"available": bool, "reason": str|null}
 //         echo '{"chunks": ["..."]}' | .build/reader  prints a reading
-//         echo '{"chunks": ["..."], "answer": {"section": "Conditions", "question": "...", "kinds": ["condition"]}}' | .build/reader
+//         echo '{"chunks": ["..."], "answer": {"id": "conditions", "section": "Conditions", "question": "..."}}' | .build/reader
 import Foundation
 import FoundationModels
 
@@ -51,57 +53,85 @@ and only when the text names one; otherwise leave the issuer out. Leave out any 
 """
 
 // ---------------------------------------------------------------- what a person says in answer to a question
-@Generable struct Said {
-    @Guide(description: "what this is: fact, condition, medication, procedure, symptom, effect, careTeam, goal, question, testWanted, idea, unknown or event",
-           .anyOf(["fact", "condition", "medication", "procedure", "symptom", "effect", "careTeam", "goal", "question", "testWanted", "idea", "unknown", "event"])) var kind: String
-    var key: String?; var value: String?
-    var name: String?; var status: String?; var since: String?; var basis: String?; var treatedWith: String?
-    var dose: String?; var howOften: String?; var start: String?; var stop: String?; var still: String?; var whyStopped: String?
-    var by: String?; var changed: String?
-    var date: String?; var place: String?; var why: String?
-    var area: String?; var item: String?; var howLong: String?; var betterWorse: String?
-    var treatment: String?; var effect: String?; var note: String?
-    var role: String?; var text: String?; var title: String?; var category: String?
+// One small struct for each section of the guided flow. The model fills none of the fields of a struct that holds every kind's (29
+// optional fields came back empty for every proposal, and a page of text never finished), so each section is read with its own
+// fields, plus a title and a date for something that happened (an event). A pasted text is read once for each section.
+@Generable struct FactSaid {
+    @Guide(description: "fact, or event for something that happened", .anyOf(["fact", "event"])) var kind: String
+    @Guide(description: "for a fact, exactly one of: name, birth_date, sex, height_cm, blood_type, drug_allergies, other_allergies, tobacco, alcohol, location, family_history") var key: String?
+    var value: String?; var title: String?; var date: String?
     @Guide(description: "a short run of the text's own words this comes from, copied exactly as written") var quote: String
 }
+@Generable struct ConditionSaid {
+    @Guide(description: "condition, or event for something that happened", .anyOf(["condition", "event"])) var kind: String
+    var name: String?; var status: String?; var since: String?; var basis: String?; var treatedWith: String?; var title: String?; var date: String?
+    @Guide(description: "a short run of the text's own words this comes from, copied exactly as written") var quote: String
+}
+@Generable struct MedicationSaid {
+    @Guide(description: "medication, or event for something that happened", .anyOf(["medication", "event"])) var kind: String
+    var name: String?; var dose: String?; var howOften: String?; var start: String?; var stop: String?; var still: String?
+    var whyStopped: String?; var by: String?; var changed: String?; var title: String?; var date: String?
+    @Guide(description: "a short run of the text's own words this comes from, copied exactly as written") var quote: String
+}
+@Generable struct ProcedureSaid {
+    @Guide(description: "procedure, or event for something that happened", .anyOf(["procedure", "event"])) var kind: String
+    var name: String?; var date: String?; var place: String?; var by: String?; var why: String?; var title: String?
+    @Guide(description: "a short run of the text's own words this comes from, copied exactly as written") var quote: String
+}
+@Generable struct SymptomSaid {
+    @Guide(description: "symptom, or event for something that happened", .anyOf(["symptom", "event"])) var kind: String
+    var area: String?; var item: String?; var howLong: String?; var betterWorse: String?; var title: String?; var date: String?
+    @Guide(description: "a short run of the text's own words this comes from, copied exactly as written") var quote: String
+}
+@Generable struct EffectSaid {
+    @Guide(description: "effect, or event for something that happened", .anyOf(["effect", "event"])) var kind: String
+    var treatment: String?; var area: String?; var effect: String?; var note: String?; var title: String?; var date: String?
+    @Guide(description: "a short run of the text's own words this comes from, copied exactly as written") var quote: String
+}
+@Generable struct CarerSaid {
+    @Guide(description: "careTeam, or event for something that happened", .anyOf(["careTeam", "event"])) var kind: String
+    var name: String?; var role: String?; var place: String?; var title: String?; var date: String?
+    @Guide(description: "a short run of the text's own words this comes from, copied exactly as written") var quote: String
+}
+@Generable struct Facts { var proposals: [FactSaid] }
+@Generable struct Conditions { var proposals: [ConditionSaid] }
+@Generable struct Medications { var proposals: [MedicationSaid] }
+@Generable struct Procedures { var proposals: [ProcedureSaid] }
+@Generable struct Symptoms { var proposals: [SymptomSaid] }
+@Generable struct Effects { var proposals: [EffectSaid] }
+@Generable struct Carers { var proposals: [CarerSaid] }
 
-@Generable struct Answer { var proposals: [Said] }
-
+// Short, and worded as the document reader's are: with longer instructions, or ones that say the text is what a person wrote about
+// their health, the model refuses most sections outright ("The model refused to answer", at once). Measured on short answers in
+// Spanish for every section.
 let answerInstructions = """
-You read what a person wrote about their own health in answer to a question, in Spanish or English, and list what it states, \
-for that person's record. Take only what the text states: never add, guess or complete anything.
-Give a date only as the person gave it: YYYY for a year, YYYY-MM for a month and a year, YYYY-MM-DD for a full date. \
-Never invent a day or a month, and leave a date out when the text gives none.
-Make one proposal for each thing said:
-a medicine they take or took (medication): name, dose, howOften, start, stop, still (yes or no), whyStopped, by (who prescribed it);
-a disease or diagnosis (condition): name, status (active, being looked into or past), since, basis (diagnosed or suspected), \
-treatedWith;
-a surgery or procedure (procedure): name, date, place, by, why;
-a symptom (symptom): area (the part of their life or body, such as sleep, mood, digestion) and item (one thing they notice), \
-howLong, betterWorse (what makes it better or worse); one proposal for each item;
-what a medicine did (effect): treatment (the medicine), area, effect (better, worse, mixed, none or unclear), note;
-a person who treats them (careTeam): name, role, place;
-a fact about them (fact): key and value, where key is exactly one of name, birth_date, sex, height_cm, blood_type, drug_allergies, \
-other_allergies, tobacco, alcohol, location, family_history;
-what they want (goal), a question for their doctors (question), a test they would like (testWanted), an idea of their own (idea), \
-something nobody knows yet (unknown): the words in text;
-anything else that happened, such as a fall, a hospital stay or a move (event): title, date, category (illness, injury, visit, \
-procedure or other).
-A medication's changed is the date of a change the person says happened ("lo subieron a 20 en marzo de 2025" has dose 20 and \
-changed 2025-03); leave it out otherwise.
-Every proposal has a quote: a short run of the text's own words that shows it, copied exactly as written, with its accents, \
-abbreviations, typos and spacing; never corrected, never put in quotation marks, and never words joined from different places.
-Keep the names and words in the person's language. Leave out any field the text doesn't give.
+You read a part of a person's own medical document, written in Spanish or English, and list what it states, for that person's record.
+Take only what the text states: never add, guess or complete anything. Give a date only as written: YYYY, YYYY-MM or YYYY-MM-DD.
+Every proposal has a quote: a short run of the text's own words that shows it, copied exactly as written.
+Keep the names and words in the language of the text.
+
 """
 
-func said(_ p: Said) -> [String: Any] {
-    var d: [String: Any] = ["kind": p.kind, "quote": bare(p.quote)]
-    let fields: [(String, String?)] = [("key", p.key), ("value", p.value), ("name", p.name), ("status", p.status), ("since", p.since),
-        ("basis", p.basis), ("treatedWith", p.treatedWith), ("dose", p.dose), ("howOften", p.howOften), ("start", p.start), ("stop", p.stop),
-        ("still", p.still), ("whyStopped", p.whyStopped), ("by", p.by), ("changed", p.changed), ("date", p.date), ("place", p.place),
-        ("why", p.why), ("area", p.area), ("item", p.item), ("howLong", p.howLong), ("betterWorse", p.betterWorse),
-        ("treatment", p.treatment), ("effect", p.effect), ("note", p.note), ("role", p.role), ("text", p.text), ("title", p.title),
-        ("category", p.category)]
+// what each section lists; the section's id is answers.py's
+let sectionRules: [String: String] = [
+    "about": "List each fact about the person (kind fact): key is exactly one of name, birth_date, sex, height_cm, blood_type, drug_allergies, other_allergies, tobacco, alcohol, location, family_history, and value is what the text says for it. List nothing else, except something that happened to them, such as a move or a hospital stay (kind event): its title and its date.",
+    "conditions": "List each disease or diagnosis the person has, had or suspects (kind condition): its name; status, one of active, being looked into, past; since, when it began or was diagnosed; basis, diagnosed when a doctor diagnosed it and suspected when it is the person's own suspicion; treatedWith, the treatment. One proposal for each condition. List no medicines, symptoms or surgeries.",
+    "medicines": "List each medicine the person takes or took (kind medication): name, the medicine alone; dose, as written (850, 50 mg); howOften; start, when they began; stop, when they stopped; still, yes when they take it now and no when they stopped; whyStopped; by, who prescribed it. changed is the date of a change of dose the person says happened (\"lo subieron a 20 en marzo de 2025\" has dose 20 and changed 2025-03). One proposal for each medicine. List no diseases or symptoms.",
+    "procedures": "List each surgery or procedure the person had (kind procedure): name; date; place, where it was done; by, who did it; why. One proposal for each. List no medicines or diseases.",
+    "symptoms": "List each thing the person notices or that bothers them (kind symptom): area, the part of their life or body in one or two words (such as sueño, energía, digestión, ánimo, dolor); item, the one thing they notice; howLong, since when or for how long; betterWorse, what makes it better or worse. One proposal for each thing noticed. List no diseases or medicines.",
+    "effects": "List what each medicine did for the person (kind effect): treatment, the medicine; area, the part of their life or body it changed in one or two words (such as sueño, energía, ánimo); effect, one of better, worse, mixed, none, unclear; note, what they say about it. One proposal for each medicine and area. List nothing else.",
+    "care_team": "List each person or place that looks after the person's health (kind careTeam): name; role, what they are or do; place, where they work. One proposal for each. List nothing else.",
+]
+// goals is not here: what a person wants from their doctors is read by rules (readers.py), since the model refuses it
+let sectionOrder = ["about", "conditions", "medicines", "procedures", "symptoms", "effects", "care_team"]
+
+struct NoSuchSection: LocalizedError {
+    var id: String
+    var errorDescription: String? { "The reader doesn't know the section '\(id)'." }
+}
+
+func row(_ kind: String, _ quote: String, _ fields: [(String, String?)]) -> [String: Any] {
+    var d: [String: Any] = ["kind": kind, "quote": bare(quote)]
     for (k, v) in fields {
         guard let v = v?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, v.lowercased() != "null" else { continue }
         d[k] = v
@@ -109,10 +139,30 @@ func said(_ p: Said) -> [String: Any] {
     return d
 }
 
-/// A kind as the reader names it: care_team is careTeam.
-func camel(_ s: String) -> String {
-    let parts = s.split(separator: "_")
-    return parts.enumerated().map { $0.offset == 0 ? String($0.element) : $0.element.prefix(1).uppercased() + $0.element.dropFirst() }.joined()
+/// One answer from the model in the type given, within the time a part gets: tried once more in a new session when it stalls.
+func ask<T: Generable & Sendable>(_ model: SystemLanguageModel, _ instructions: String, _ prompt: String, _ type: T.Type) async throws -> T {
+    for _ in 1...2 {
+        let session = LanguageModelSession(model: model, instructions: instructions)
+        do { return try await withDeadline(perTry) { try await session.respond(to: prompt, generating: type).content } }
+        catch is TookTooLong { continue }
+    }
+    throw TookTooLong()
+}
+
+/// What one part of an answer says for one section, as proposals under the reader's own names.
+func told(_ model: SystemLanguageModel, _ id: String, _ prompt: String) async throws -> [[String: Any]] {
+    guard let rules = sectionRules[id] else { throw NoSuchSection(id: id) }
+    let ins = answerInstructions + rules
+    switch id {
+    case "about": return try await ask(model, ins, prompt, Facts.self).proposals.map { row($0.kind, $0.quote, [("key", $0.key), ("value", $0.value), ("title", $0.title), ("date", $0.date)]) }
+    case "conditions": return try await ask(model, ins, prompt, Conditions.self).proposals.map { row($0.kind, $0.quote, [("name", $0.name), ("status", $0.status), ("since", $0.since), ("basis", $0.basis), ("treatedWith", $0.treatedWith), ("title", $0.title), ("date", $0.date)]) }
+    case "medicines": return try await ask(model, ins, prompt, Medications.self).proposals.map { row($0.kind, $0.quote, [("name", $0.name), ("dose", $0.dose), ("howOften", $0.howOften), ("start", $0.start), ("stop", $0.stop), ("still", $0.still), ("whyStopped", $0.whyStopped), ("by", $0.by), ("changed", $0.changed), ("title", $0.title), ("date", $0.date)]) }
+    case "procedures": return try await ask(model, ins, prompt, Procedures.self).proposals.map { row($0.kind, $0.quote, [("name", $0.name), ("date", $0.date), ("place", $0.place), ("by", $0.by), ("why", $0.why), ("title", $0.title)]) }
+    case "symptoms": return try await ask(model, ins, prompt, Symptoms.self).proposals.map { row($0.kind, $0.quote, [("area", $0.area), ("item", $0.item), ("howLong", $0.howLong), ("betterWorse", $0.betterWorse), ("title", $0.title), ("date", $0.date)]) }
+    case "effects": return try await ask(model, ins, prompt, Effects.self).proposals.map { row($0.kind, $0.quote, [("treatment", $0.treatment), ("area", $0.area), ("effect", $0.effect), ("note", $0.note), ("title", $0.title), ("date", $0.date)]) }
+    case "care_team": return try await ask(model, ins, prompt, Carers.self).proposals.map { row($0.kind, $0.quote, [("name", $0.name), ("role", $0.role), ("place", $0.place), ("title", $0.title), ("date", $0.date)]) }
+    default: throw NoSuchSection(id: id)
+    }
 }
 
 func out(_ value: Any) {
@@ -196,23 +246,27 @@ func withDeadline<T: Sendable>(_ seconds: Double, _ work: @escaping @Sendable ()
             FileHandle.standardError.write("reader: expected {\"chunks\": [...]} on stdin\n".data(using: .utf8)!); exit(2)
         }
         var chunks: [[String: Any]] = []
-        // a person's answer: its section, the question asked and the kinds it mostly holds go before each part
-        var asked: String? = nil
+        // a person's answer: the section says which fields it is read with. The question they were asked is not put to the model: with
+        // "What health conditions have you been diagnosed with?" before the text it took the question as its own to answer, and
+        // refused, every time. The text goes in as a document's does
+        var asked: (ids: [String], lead: String)? = nil
         if let a = obj["answer"] as? [String: Any] {
-            let kinds = (a["kinds"] as? [String] ?? []).map(camel).joined(separator: ", ")
-            asked = "Section: \(a["section"] as? String ?? "")\nQuestion: \(a["question"] as? String ?? "")\nExpect mostly: \(kinds)\nAnswer:\n"
+            let id = a["id"] as? String ?? ""
+            asked = (id == "paste" ? sectionOrder : [id], "Text:\n")
         }
         for part in parts {
             do {
                 if let asked {
-                    var answer: Answer? = nil
-                    for _ in 1...2 where answer == nil {
-                        let session = LanguageModelSession(model: model, instructions: answerInstructions)
-                        do { answer = try await withDeadline(perTry) { try await session.respond(to: asked + part, generating: Answer.self).content } }
-                        catch is TookTooLong { continue }
+                    var proposals: [[String: Any]] = [], missed: [String] = [], why: Error? = nil
+                    for id in asked.ids {
+                        do {
+                            // of a pasted text, things that happened are taken once, from the first reading, not once for every section
+                            proposals += try await told(model, id, asked.lead + part).filter { asked.ids.count == 1 || id == asked.ids[0] || ($0["kind"] as? String) != "event" }
+                        }
+                        catch { missed.append(id); why = error }
                     }
-                    guard let r = answer else { throw TookTooLong() }
-                    chunks.append(["ok": true, "proposals": r.proposals.map(said)])
+                    if let why, missed.count == asked.ids.count { throw why }     // nothing of this part was read
+                    chunks.append(["ok": true, "proposals": proposals, "missed": missed])
                     continue
                 }
                 var answer: Reading? = nil

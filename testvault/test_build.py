@@ -712,11 +712,35 @@ class Answers(unittest.TestCase):
         self.assertIsNone(self.line(kind='medication', dose='850', quote='metformina 850'))   # nothing to call it
         # a symptom may name only its area: the flow then asks what is noticed there
         self.assertEqual(self.line(kind='symptom', area='día', quote='al día')['fields']['item'], None)
+    def test_a_name_the_text_does_not_write_is_put_right_or_left_out(self):
+        """Apple's model now and then writes a name the person didn't: "hipertiroidismo" for "hipotiroidismo" (seen in half the readings)"""
+        t = 'Tengo hipotiroidismo desde 2021. Me operaron del apéndice en 2009. La levotiroxina me quitó el cansancio. Tomo omeprazol.'
+        L = lambda **raw: self.A.line(raw, t, '2026-11-26')
+        name = lambda **raw: (L(**raw) or {'fields': {}})['fields'].get('name')
+        hypo = self.A.names.display('condition', self.A.names.condition_key('hipotiroidismo'), 'hipotiroidismo')
+        self.assertEqual(name(kind='condition', name='hipertiroidismo', quote='Tengo hipotiroidismo desde 2021'), hypo)        # a letter or two off: the text's own word
+        self.assertEqual(name(kind='procedure', name='operación del apéndice', quote='Me operaron del apéndice en 2009'), 'Operaron del apéndice')
+        self.assertIsNone(L(kind='condition', name='diabetes', quote='Tengo hipotiroidismo desde 2021'))                           # nowhere in what she wrote
+        self.assertIsNone(L(kind='condition', name='nivel de hierro bajo', quote='Tomo omeprazol'))
+        self.assertEqual(name(kind='medication', name='Omeprazole', quote='Tomo omeprazol'), 'Omeprazole')                         # another of its catalogue names is written
+        x = L(kind='effect', treatment='la levotiroxina', area='cansancio', effect='mejor', quote='La levotiroxina me quitó el cansancio')
+        self.assertEqual((x['fields']['treatment'], x['fields']['effect'], self.A.key('effect', x['fields'])), ('Levothyroxine', 'better', 'levothyroxine|cansancio'))
+        self.assertIsNone(L(kind='care_team', name='Dr. House', role='médico', quote='Tomo omeprazol'))
+        # what the reader puts in a field the text gives nothing for ("no especificado") is not kept; an area is its own word for a part of life
+        p = L(kind='procedure', name='apéndice', place='no especificado', by='No especificado', why='desde 2021', quote='Me operaron del apéndice en 2009')
+        self.assertEqual((p['fields']['where'], p['fields']['by'], p['fields']['why']), (None, None, 'desde 2021'))
+        y = L(kind='symptom', area='energía', item='cansancio', howLong='siempre', quote='me quitó el cansancio')
+        self.assertEqual((y['fields']['area'], y['fields']['item'], y['fields']['how_long']), ('Energía', 'cansancio', None))
+        # a choice in the reader's own words
+        c = self.A.choice
+        self.assertEqual([c('condition', 'basis', v) for v in ('un doctor diagnosticó', 'a doctor diagnosed it', 'es la sospecha propia', 'tuve')], ['diagnosed', 'diagnosed', 'suspected', None])
+        self.assertEqual([c('condition', 'status', v) for v in ('activa', 'en el pasado', 'en estudio', 'x')], ['active', 'past', 'being looked into', None])
+        self.assertEqual([c('medication', 'still', v) for v in ('sí', 'Yes.', 'no', 'ya no', 'a veces')], ['yes', 'yes', 'no', 'no', None])
     def test_a_date_counted_back_is_read_from_the_quote(self):
-        t = 'Empecé hace dos años con levotiroxina. Me operaron del apéndice en marzo de 2009.'
+        t = 'Empecé hace dos años con levotiroxina. Me hicieron una apendicectomía en marzo de 2009.'
         x = self.A.line(dict(kind='medication', name='levotiroxina', start='2024-11', quote='Empecé hace dos años con levotiroxina'), t, '2026-11-26')
         self.assertEqual((x['fields']['start'], x['approx']), ('2024-01-01', ['start']))   # the month was the reader's own
-        y = self.A.line(dict(kind='procedure', name='apendicectomía', date='2009-03', quote='Me operaron del apéndice en marzo de 2009'), t, '2026-11-26')
+        y = self.A.line(dict(kind='procedure', name='apendicectomía', date='2009-03', quote='Me hicieron una apendicectomía en marzo de 2009'), t, '2026-11-26')
         self.assertEqual((y['fields']['date'], y['approx']), ('2009-03', []))               # a procedure's date stays as given
     def test_same_medicine_in_other_words_is_one_entry(self):
         k = self.A.key
@@ -798,6 +822,25 @@ class Reader(unittest.TestCase):
             os.environ['VAULT_READER'] = f'fixed:{p}'
             try: self.assertEqual(load('pipeline/read/readers.py').read(['a'], answer=dict(section='Conditions', question='q', kinds=['condition']))['chunks'][0]['proposals'], [])
             finally: del os.environ['VAULT_READER']
+    def test_goals_are_read_by_rules_not_by_the_model(self):
+        """Apple's model refuses wishes and questions, or its guardrails stop it ("quiero bajar de peso"): a goals answer is read here,
+        a sentence at a time"""
+        r = load('pipeline/read/readers.py')
+        text = ('Quiero dormir mejor y saber si tengo apnea del sueño. ¿Debería hacerme una polisomnografía? Me gustaría que me midieran la ferritina otra vez.\n'
+                'Nadie me ha explicado por qué sigo cansada. Creo que es la tiroides. Bajar de peso antes de fin de año')
+        got = r.read([text], answer=dict(id='goals', section='Goals', question='q', kinds=[]))    # no model is asked: no VAULT_READER needed
+        self.assertEqual((got['available'], len(got['chunks']), got['chunks'][0]['ok']), (True, 1, True))
+        self.assertEqual([(p['kind'], p['text'], p['quote']) for p in got['chunks'][0]['proposals']], [
+            ('goal', 'Quiero dormir mejor y saber si tengo apnea del sueño', 'Quiero dormir mejor y saber si tengo apnea del sueño'),
+            ('question', '¿Debería hacerme una polisomnografía?', '¿Debería hacerme una polisomnografía?'),
+            ('testWanted', 'Me gustaría que me midieran la ferritina otra vez', 'Me gustaría que me midieran la ferritina otra vez'),
+            ('unknown', 'Nadie me ha explicado por qué sigo cansada', 'Nadie me ha explicado por qué sigo cansada'),
+            ('idea', 'Creo que es la tiroides', 'Creo que es la tiroides'),
+            ('goal', 'Bajar de peso antes de fin de año', 'Bajar de peso antes de fin de año')])
+        # in a pasted text only a sentence that says it is a wish or a question is one: the rest is for the other sections
+        self.assertEqual([(p['kind'], p['text']) for p in r.wishes('Tomo metformina 850. Vivo en Bogotá. Quiero bajar de peso. Should I get a sleep study?', marked=True)],
+                         [('goal', 'Quiero bajar de peso'), ('question', 'Should I get a sleep study?')])
+        self.assertEqual(r.wishes('  \n ok', marked=False), [])   # nothing worth a line
     def test_the_swift_reader_still_builds(self):
         r = load('pipeline/read/readers.py')
         if shutil.which('swiftc') is None: self.skipTest('no swiftc')
@@ -2233,12 +2276,13 @@ class Tell(unittest.TestCase):
         except ValueError: self.fail(f'stdout is not one JSON object (exit {r.returncode}): {r.stdout[-500:]!r}\n{r.stderr[-2000:]}')
 
     def read(self, t, person, code, section, text, *chunks, more=()):
-        """--read of the text, the fixed reader answering one part for each list of proposals given (None: a part it couldn't read)"""
+        """--read of the text, the fixed reader answering one part for each list of proposals given (None: a part it couldn't read; a
+        dict: the part as the reader gives it)"""
         self.n = getattr(self, 'n', 0) + 1
         tp, rp = os.path.join(t, f'answer-{self.n}.txt'), os.path.join(t, f'reading-{self.n}.json')
         with open(tp, 'w', encoding='utf-8') as f: f.write(text)
         with open(rp, 'w', encoding='utf-8') as f:
-            json.dump(dict(available=True, reason=None, chunks=[dict(ok=True, proposals=c) if c is not None else dict(ok=False, error='stalled') for c in chunks]), f, ensure_ascii=False)
+            json.dump(dict(available=True, reason=None, chunks=[c if isinstance(c, dict) else dict(ok=True, proposals=c) if c is not None else dict(ok=False, error='stalled') for c in chunks]), f, ensure_ascii=False)
         return self.tell(person, code, '--read', '--section', section, '--text', tp, *more, reading=rp)
 
     def add(self, t, person, code, review, choices=None):
@@ -2273,7 +2317,7 @@ class Tell(unittest.TestCase):
                 P('medication', 'losartán 50 mg', name='losartán', dose='50 mg')])   # not in what she wrote
             self.assertEqual(rc, 0, r)
             self.assertEqual((r['section'], r['question'], r['said'], r['chars'], r['text'], r['dropped'], r['unread']),
-                             ('medicines', 'What medicines do you take now, and which have you taken before?', today, len(self.MEDS), self.MEDS, 1, dict(parts=0, of=1)))
+                             ('medicines', 'What medicines do you take now, and which have you taken before?', today, len(self.MEDS), self.MEDS, 1, dict(parts=0, of=1, sections=[])))
             self.assertEqual([(p['n'], p['kind'], p['section'], p['fields']['name'], p['fields']['dose'], p['fields']['start'], p['fields']['stop'], p['approx'], p['compare'], p['on_file']) for p in r['proposals']],
                              [(0, 'medication', 'medicines', 'Metformin', '850', '2022-01-01', None, ['start'], 'new', None),
                               (1, 'medication', 'medicines', 'Escitalopram', '10', '2025-01-01', None, ['start'], 'new', None)])
@@ -2362,6 +2406,8 @@ class Tell(unittest.TestCase):
             self.assertEqual(({x['state'] for x in s['sections'] if x['id'] != 'effects'}, s['seq'], [x['entries'] for x in s['sections']]), ({'not started'}, 0, [[]] * 8))
             # what can't be read at all is said, not shown as an answer with nothing in it; a text too long is refused
             self.assertEqual(self.read(t, person, code, 'medicines', self.MEDS, None), (1, dict(error='Your answer could not be read: stalled.')))
+            rc, no = self.read(t, person, code, 'medicines', self.MEDS, dict(ok=False, error='The model refused to answer.'))
+            self.assertEqual((rc, no['error'][:44]), (1, "Apple's model would not read this answer; it"))
             self.assertEqual(self.read(t, person, code, 'medicines', 'x' * 60001, []), (1, dict(error='That is too long to read at once: paste it in parts of up to 60,000 characters.')))
             self.assertEqual(self.read(t, person, code, 'horoscope', 'x', [])[0], 1)
 
@@ -2371,12 +2417,13 @@ class Tell(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             vault, person, code = self.person(t)
             self.assertGreater(len(text), 7000)
-            rc, r = self.read(t, person, code, 'paste', text, [self.P('medication', 'Tomo metformina', name='metformina')],
+            rc, r = self.read(t, person, code, 'paste', text, dict(ok=True, proposals=[self.P('medication', 'Tomo metformina', name='metformina')], missed=['symptoms']),
                               [self.P('medication', 'metformina 850 mg', name='metformina', dose='850 mg'), self.P('event', 'Me caí en 2023', title='Caída', date='2023')], None)
             self.assertEqual(rc, 0, r)
             self.assertEqual([(p['kind'], p['section'], p['fields'].get('name'), p['fields'].get('dose'), p['quote']) for p in r['proposals']],
                              [('event', 'about', None, None, 'Me caí en 2023'), ('medication', 'medicines', 'Metformin', '850 mg', 'Tomo metformina')])
-            self.assertEqual((r['section'], r['dropped'], r['unread']), ('paste', 0, dict(parts=1, of=3)))
+            # one part wasn't read at all, and of another the reader couldn't read one section: both are said
+            self.assertEqual((r['section'], r['dropped'], r['unread']), ('paste', 0, dict(parts=1, of=3, sections=['symptoms'])))
             self.assertEqual(self.add(t, person, code, r)[1]['added'], 2)
             rc, s = self.tell(person, code, '--state')
             self.assertEqual({x['id']: x['state'] for x in s['sections'] if x['id'] in ('about', 'medicines', 'conditions')}, dict(about='partly', medicines='partly', conditions='not started'))

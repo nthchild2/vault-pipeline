@@ -21,7 +21,9 @@ doesn't say which area it is of takes that one). The section `paste` reads a lon
 characters; --reading names a file for the reading, used when it is there and saved there otherwise. Each proposal carries the words
 it comes from: one whose words aren't in the text is left out, counted in `dropped` and listed in `not_found`; one read twice is one
 proposal, the later reading filling what the earlier left empty. Each is compared with what the person said before and what the
-vault holds from documents and devices (answers.compare), and the ones that disagree come last. A text over 60,000 characters is
+vault holds from documents and devices (answers.compare), and the ones that disagree come last. `unread` says how many parts
+couldn't be read at all, and for a pasted text which sections couldn't be read from some part. What the person wants from their
+doctors (the goals section) is read by rules, a sentence at a time, since the model refuses it. A text over 60,000 characters is
 refused. Nothing is written.
 
 --add adds a review (--read's answer, saved in R) with the person's choices (C: {"choices": [{"n", "take", "fields", "settle"}]}):
@@ -156,13 +158,15 @@ def read(section_id, text_path, question, entry, saved):
     kinds = list(section['kinds']) + ([] if 'event' in section['kinds'] else ['event'])
     if saved and os.path.exists(saved): reading = answer_file(saved, 'a reading')
     else:
-        reading = R.read(R.chunks(text), answer=dict(section=section['title'], question=question, kinds=kinds))
+        reading = R.read(R.chunks(text), answer=dict(id=section_id, section=section['title'], question=question, kinds=kinds))
         if saved: A.write(saved, json.dumps(reading, ensure_ascii=False))
     chunks = reading.get('chunks')
     if not isinstance(chunks, list): raise SystemExit('Your answer could not be read: the reader gave no parts.')
     ok = [c for c in chunks if isinstance(c, dict) and c.get('ok')]
     if chunks and not ok:
         why = next((str(c.get('error')) for c in chunks if isinstance(c, dict) and c.get('error')), 'no reason given')
+        if 'refused' in why or 'guardrail' in why:   # Apple's model does this with some wording, and says no more
+            raise SystemExit("Apple's model would not read this answer; it does that with some wording. Try saying it another way, or go on to the questions that follow.")
         raise SystemExit(f'Your answer could not be read: {why.rstrip(".")}.')
     lines, not_found, dropped, day = {}, [], 0, today()
     for c in ok:
@@ -189,7 +193,7 @@ def read(section_id, text_path, question, entry, saved):
     proposals = [p for _, p in sorted(enumerate(proposals), key=lambda ip: (ip[1]['compare'] == 'disagrees', order.index(ip[1]['section']) if ip[1]['section'] in order else 0, ip[0]))]
     for n, p in enumerate(proposals): p['n'] = n
     return dict(section=section_id, question=question, said=day, chars=len(text), text=text, proposals=proposals, dropped=dropped, not_found=not_found,
-                unread=dict(parts=len(chunks) - len(ok), of=len(chunks)))
+                unread=dict(parts=len(chunks) - len(ok), of=len(chunks), sections=sorted({m for c in ok for m in c.get('missed') or [] if isinstance(m, str)})))
 
 
 # ---------------------------------------------------------------- adding what was chosen
