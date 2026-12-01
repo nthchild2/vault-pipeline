@@ -123,9 +123,12 @@ class Replay:
             nm = names.display('medication', key, f['name'])
             for i, (dose, start, end) in enumerate(courses):
                 first, final = i == 0 and not others, i == len(courses) - 1
-                undated = not start or (final and gone)
+                # taken now, and since when is not known: a course that is running, with no start (not one "with dates unknown", which
+                # Profile and Visit prep leave out of what she takes). Only when she said she still takes it
+                running = final and not start and not end and f['still'] == 'yes'
+                undated = (not start and not running) or (final and gone)
                 self._write(slot, 'treatments', (f'{nm} {dose}' if dose else nm, names.grp(key), 'undated' if undated else 'span', start, end,
-                            1 if first and not start and unknown('start') else 0, 1 if start and ('start' in about if i == 0 and starts[0] == start else 'changed' in about) else 0,
+                            1 if running or (first and not start and unknown('start')) else 0, 1 if start and ('start' in about if i == 0 and starts[0] == start else 'changed' in about) else 0,
                             1 if final and end and 'stop' in about else 0, 'reported', note if final else (f'Prescribed by {f["by"]}.' if f['by'] else None), dose, f['how_often'], None))
         for (kind, k), e in list(self.flow.entries.items()):   # what it did is told of the course as it is now named
             if kind == 'effect' and k.split('|')[0] == key: self._effect(k, e)

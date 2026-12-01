@@ -2187,6 +2187,24 @@ class Reported(unittest.TestCase):
                                A(3, 'correct', 'medication', 'metformin', withdraw=True))
             self.assertEqual(q("SELECT count(*) FROM treatments WHERE name LIKE 'Metformin%'") + q("SELECT count(*) FROM treatment_effects WHERE treatment LIKE 'Metformin%'"), [(0,), (0,)])
 
+    def test_a_medicine_still_taken_whose_start_nobody_knows_is_a_course_running(self):
+        """the final review, I2: she takes it now and doesn't know since when: a course with no start, not one with "dates unknown" """
+        S, A = Reported.said, Reported.about
+        with tempfile.TemporaryDirectory() as t:
+            q, *_ = self.built(t, S(1, 'medicines', ('medication', 'new', dict(name='Losartan', dose='50 mg', still='yes')), ('medication', 'new', dict(name='Enalapril')),
+                                    ('medication', 'new', dict(name='Metformin', still='no'))),
+                               A(2, 'close', 'medication', 'losartan', field='start', how='unknown'))
+            self.assertEqual(q("SELECT name, kind, start, \"end\", start_unknown, basis FROM treatments WHERE name LIKE 'Losartan%' OR name IN ('Enalapril', 'Metformin') ORDER BY name"),
+                             [('Enalapril', 'undated', None, None, 0, 'reported'),          # whether she still takes it was never said
+                              ('Losartan 50 mg', 'span', None, None, 1, 'reported'),
+                              ('Metformin', 'undated', None, None, 0, 'reported')])         # no longer taken
+        # a document that names it later is compared with that course, and says so without a date
+        C = load('pipeline/read/compare.py')
+        class On:
+            def courses(self, key): return [dict(name='Losartan 50 mg', start=None, end=None, dose='50 mg', how_often=None)]
+        x = C.compare(dict(kind='medication', fields=dict(name='Losartán', dose='50 mg'), quote='q'), '2026-11-20', On())
+        self.assertEqual((x['compare'], x['says']), ('matches', 'Losartan: already on file, start not known'))
+
     def test_entries_replay_in_seq_order_and_old_files_still_build(self):
         S, A, C = Reported.said, Reported.about, load('pipeline/read/confirmed.py')
         mixed = dict(documents=[dict(file='a'), dict(file='b', seq=2)], answers=[dict(kind='done', seq=3), dict(kind='done', seq=1)])

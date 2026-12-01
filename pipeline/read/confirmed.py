@@ -167,7 +167,7 @@ def _medication(D, p):
         on = [c for c in courses if (c[2] or '') <= start and (not c[3] or c[3] >= start)]
         if on:
             c = on[-1]
-            return D.clash('medication', nm, f'{c[1]} from {c[2]}' + (f' until {c[3]}' if c[3] else ''), f'{full} from {start}')
+            return D.clash('medication', nm, c[1] + (f' from {c[2]}' if c[2] else ', start not known') + (f' until {c[3]}' if c[3] else ''), f'{full} from {start}')
         return course(until_next())
 
     row = next((c for c in courses if c[1] == snap.get('name') and c[2] == _day(snap.get('start'))), None)

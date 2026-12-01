@@ -119,7 +119,7 @@ def _medication(f, D, on):
             # often is written only where the course has none
             said = ', '.join(x for x in (new_dose, None if c['how_often'] else f.get('how_often')) if x)
             return 'upgrades', snap(c), f"{nm}: dose {said} (on file as '{c['name']}', with no dose recorded)"
-        return 'matches', snap(c), f'{nm}: already on file from {c["start"]}'
+        return 'matches', snap(c), f'{nm}: already on file' + (f' from {c["start"]}' if c['start'] else ', start not known')
     # a course on file that isn't running at the document's start is never changed: the document's is a course of its own
     if after: return 'disagrees', snap(after[0]), f'{nm}: document dates it from {D}, but the record has it starting {after[0]["start"]}; as the document says, a course that {course(before_next)}'
     c = courses[-1]
