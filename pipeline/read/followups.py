@@ -104,7 +104,8 @@ def _areas(layer):
     for a in flow.areas():
         for item in CHECKLIST['symptom']:
             k = item['field']
-            if ('symptom', a['key'], k) in flow.closed: continue
+            # closed for the area, under whichever of its entries it was asked of (that entry may have been removed since)
+            if any(kd == 'symptom' and f == k and key.split('|')[0] == names.norm(a['area']) for kd, key, f in flow.closed): continue
             if (a['items'] if k == 'item' else a[k]): continue
             yield _ask(item, 'symptom', a['key'], a['area'])
 
@@ -153,7 +154,10 @@ def state(layer, seq, built_seq):
         if s['id'] in flow.done or note or (q is None and (answered or (s['id'] == 'about' and begun))): st = 'done'
         elif not begun: st = 'not started'
         else: st = 'partly'
-        out.append(dict(id=s['id'], title=s['title'], state=st, opening=s['opening'], answered=answered, next=q, note=note, entries=[
+        # what the person wrote here, in their words, in the order they wrote it; a pasted text is listed where it is pasted, About you
+        wrote = [dict(seq=a['seq'], question=a['question'], text=a['text'], said=a['said'], added=a['added']) for a in flow.told
+                 if a['text'] and (a['section'] == s['id'] or (a['section'] == 'paste' and s['id'] == 'about'))]
+        out.append(dict(id=s['id'], title=s['title'], state=st, opening=s['opening'], answered=answered, next=q, note=note, answers=wrote, entries=[
             dict(kind=e['kind'], key=e['key'], fields=dict(e['fields']), approx=sorted(e['approx']), unknown=sorted(f for (k, key, f) in flow.unknown if (k, key) == (e['kind'], e['key'])),
                  said=e['said'], says=answers.describe(e['kind'], e['fields'], e['approx'])) for e in mine]))
     device = [dict(key=k, label=answers.FACT_LABELS[k], value=layer.device[k], source='Apple Health') for k in ('birth_date', 'sex', 'height_cm', 'blood_type')

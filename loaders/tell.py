@@ -19,7 +19,8 @@ follow-up that is read, such as what is noticed in a symptom area; --entry then 
 doesn't say which area it is of takes that one). The section `paste` reads a long text of any kind. The reader
 (pipeline/read/readers.py: Apple's on-device model, or the file VAULT_READER=fixed:<path> names) reads it in parts of at most 3,000
 characters; --reading names a file for the reading, used when it is there and saved there otherwise. Each proposal carries the words
-it comes from: one whose words aren't in the text is left out, counted in `dropped` and listed in `not_found`; one read twice is one
+it comes from: one whose words aren't in the text is left out, counted in `dropped` and listed in `not_found` (`left_out` lists
+every proposal left out, as it was read: those, and one that names what the text doesn't write); one read twice is one
 proposal, the later reading filling what the earlier left empty. Each is compared with what the person said before and what the
 vault holds from documents and devices (answers.compare), and the ones that disagree come last. `unread` says how many parts
 couldn't be read at all, and for a pasted text which sections couldn't be read from some part. What the person wants from their
@@ -107,11 +108,11 @@ def built_seq():
 
 def append(*entries):
     """The entries added to the answers, each with the next seq, and the file written whole. Gives the last seq."""
-    os.makedirs(REC, exist_ok=True)
-    data = C.load(REC); data['answers'] = list(data.get('answers') or [])
-    for e in entries:
-        e['seq'] = C.next_seq(data); data['answers'].append(e)
-    C.save(REC, data)
+    with C.locked(REC):   # one writer at a time: a second copy of the app, or a document being added, writes the same file
+        data = C.load(REC); data['answers'] = list(data.get('answers') or [])
+        for e in entries:
+            e['seq'] = C.next_seq(data); data['answers'].append(e)
+        C.save(REC, data)
     return entries[-1]['seq']
 
 
@@ -168,7 +169,7 @@ def read(section_id, text_path, question, entry, saved):
         if 'refused' in why or 'guardrail' in why:   # Apple's model does this with some wording, and says no more
             raise SystemExit("Apple's model would not read this answer; it does that with some wording. Try saying it another way, or go on to the questions that follow.")
         raise SystemExit(f'Your answer could not be read: {why.rstrip(".")}.')
-    lines, not_found, dropped, day = {}, [], 0, today()
+    lines, not_found, left_out, dropped, day = {}, [], [], 0, today()
     for c in ok:
         for raw in c.get('proposals') or []:
             if not isinstance(raw, dict): dropped += 1; continue
@@ -178,8 +179,12 @@ def read(section_id, text_path, question, entry, saved):
                 if not plain(raw.get(ANS.READER_FIELDS.get(first, first))): raw[first] = about['fields'][first]
             x = ANS.line(raw, text, day)
             if x is None:
+                # left out, and kept as it was read: its words aren't in the text, or it doesn't stand (a name she didn't write, a
+                # fact the flow doesn't keep)
                 dropped += 1
-                if not Q.found(str(raw.get('quote') or ''), text): not_found.append({**raw, 'found': False})
+                found = Q.found(str(raw.get('quote') or ''), text)
+                left_out.append({**raw, 'found': found})
+                if not found: not_found.append({**raw, 'found': False})
                 continue
             k = (x['kind'], ANS.key(x['kind'], x['fields']))
             if k not in lines: lines[k] = x; continue
@@ -196,7 +201,7 @@ def read(section_id, text_path, question, entry, saved):
     proposals = [{**ANS.compare(x, L), 'section': ANS.section_of(x['kind'], section_id)} for x in lines.values()]
     proposals = [p for _, p in sorted(enumerate(proposals), key=lambda ip: (ip[1]['compare'] == 'disagrees', order.index(ip[1]['section']) if ip[1]['section'] in order else 0, ip[0]))]
     for n, p in enumerate(proposals): p['n'] = n
-    return dict(section=section_id, question=question, said=day, chars=len(text), text=text, proposals=proposals, dropped=dropped, not_found=not_found,
+    return dict(section=section_id, question=question, said=day, chars=len(text), text=text, proposals=proposals, dropped=dropped, not_found=not_found, left_out=left_out,
                 unread=dict(parts=len(chunks) - len(ok), of=len(chunks), sections=sorted({m for c in ok for m in c.get('missed') or [] if isinstance(m, str)})))
 
 
@@ -208,6 +213,7 @@ def cleaned(kind, edits, fields, approx, what):
     out, approx = {}, set(approx)
     for k, v in edits.items():
         if k not in ANS.KINDS[kind]: raise SystemExit(f"{what}: one of its changes is to something a {kind.replace('_', ' ')} doesn't have.")
+        if kind == 'fact' and k == 'key' and plain(v) not in ANS.FACT_KEYS: raise SystemExit(f"{what}: that isn't a fact About you keeps.")
         if isinstance(v, (dict, list)): raise SystemExit(f"{what}: {k.replace('_', ' ')} can't be read.")
         v = plain(v)
         approx.discard(k)
@@ -233,8 +239,11 @@ def cleaned(kind, edits, fields, approx, what):
 
 
 def in_order(kind, fields, what):
-    if kind == 'medication' and fields.get('start') and fields.get('stop') and fields['stop'] < fields['start']:
-        raise SystemExit(f'{what}: the stop date is before the start.')
+    if kind != 'medication': return
+    start, stop, changed = fields.get('start'), fields.get('stop'), fields.get('changed')
+    if start and stop and stop < start: raise SystemExit(f'{what}: the stop date is before the start.')
+    if start and changed and changed < start: raise SystemExit(f'{what}: the change of dose is dated before the start.')
+    if stop and changed and changed > stop: raise SystemExit(f'{what}: the change of dose is dated after the stop.')
 
 
 def add(review_path, choices_path):
@@ -267,7 +276,7 @@ def add(review_path, choices_path):
         more = f' ({len(unsettled) - 1} more to settle.)' if len(unsettled) > 1 else ''
         raise ToSettle(f"{unsettled[0]['says']}. Settle it first: use what you said now, or keep what's on file.{more}", unsettled)
     seq = append(dict(kind='answer', section=r['section'], question=r.get('question'), text=r.get('text'), said=today(), proposals=r['proposals'],
-                      dropped=r.get('dropped') or 0, not_found=r.get('not_found') or [], choices=picks))
+                      dropped=r.get('dropped') or 0, not_found=r.get('not_found') or [], left_out=r.get('left_out') or [], choices=picks))
     return dict(added=sum(1 for c in picks if c['take']), seq=seq)
 
 
@@ -291,7 +300,7 @@ def grid(L, q, value):
     rows = {N.norm(a): a for a in q['rows']}
     given = {N.norm(k): v for k, v in obj.items() if k != 'note'}
     if any(k not in rows for k in given): raise SystemExit(NOT_OPEN)
-    props, closes = [], []
+    props, closes, words = [], [], []
     for k, area in rows.items():
         v = given.get(k)
         effect, own = (plain(v.get('effect')), plain(v.get('note'))) if isinstance(v, dict) else (plain(v), None)
@@ -301,7 +310,10 @@ def grid(L, q, value):
         if c is None: raise SystemExit(f"Choose one of: {', '.join(q['choices'])}.")
         x = ANS.compare(dict(kind='effect', fields=dict(treatment=med['name'], area=area, effect=c, note=own or note), approx=[], quote=effect), L)
         props.append({**x, 'n': len(props), 'section': 'effects'})
-    seq = append(dict(kind='answer', section='effects', question=q['question'], text=value, said=day, proposals=props, dropped=0, not_found=[],
+        words.append(f'{area}: {c}' + (f' ({own})' if own else ''))
+    # the answer as words, as every other answer is kept: "Sueño: better; Energía: none. duermo de corrido"
+    said_as = '; '.join(words) + (f'. {note}' if note and words else '')
+    seq = append(dict(kind='answer', section='effects', question=q['question'], text=said_as or None, said=day, proposals=props, dropped=0, not_found=[],
                       choices=[dict(n=p['n'], take=True) for p in props]), *closes)
     return dict(filled='effect', seq=seq, added=len(props))
 
@@ -323,8 +335,9 @@ def fill(entry, field, value):
         if kind == 'medication':
             if len(v) < 10: about = True
             v = SAID.last_day(v) if field == 'stop' else SAID.first_day(v)
-            start = (L.on_file(kind, key) or {'fields': {}})['fields'].get('start')
-            if field == 'stop' and start and v < start: raise SystemExit(f'That is before it was started ({start}).')
+            have = (L.on_file(kind, key) or {'fields': {}})['fields']
+            if field == 'stop' and have.get('start') and v < have['start']: raise SystemExit(f'That is before it was started ({have["start"]}).')
+            if field == 'start' and have.get('stop') and v > have['stop']: raise SystemExit(f'That is after it was stopped ({have["stop"]}).')
     elif q['type'] == 'number':
         v = ANS.fact_value('height_cm', text, text, today())
         if v is None: raise SystemExit("That isn't a height we can read: give it in centimetres.")
@@ -382,67 +395,79 @@ def rebuild():
 
 
 # ---------------------------------------------------------------- the command line
-def option(args, flag):
-    """The value given after flag, taken out of args, or None."""
-    if flag not in args: return None
-    i = args.index(flag)
-    if i + 1 >= len(args): raise SystemExit(f'{flag} needs a value.')
-    v = args[i + 1]; del args[i:i + 2]
-    return v
+VALUED = ('--section', '--text', '--question', '--entry', '--reading', '--review', '--choices', '--field', '--value', '--how', '--fields')
+
+
+def parse(argv):
+    """(the value given after each flag that takes one, the other words). A value is whatever follows its flag, also when it looks
+    like one of the command's own words: a person may answer "--json"."""
+    given, rest, i = {}, [], 0
+    while i < len(argv):
+        if argv[i] in VALUED:
+            if i + 1 >= len(argv): raise SystemExit(f'{argv[i]} needs a value.')
+            given[argv[i]] = argv[i + 1]; i += 2
+        else: rest.append(argv[i]); i += 1
+    return given, rest
+
+
+def as_json():
+    try: return '--json' in parse(sys.argv[1:])[1]
+    except SystemExit: return '--json' in sys.argv
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != '--json']
-    acts = [a for a in ACTIONS if a in args]
-    if len(acts) != 1: raise SystemExit(__doc__)
-    act = acts[0]; args.remove(act)
-    need = lambda *flags: [option(args, f) for f in flags]
-    if act == '--state': out = state()
+    given, rest = parse(sys.argv[1:])
+    acts = [a for a in rest if a in ACTIONS]
+    withdraw = '--withdraw' in rest
+    if len(acts) != 1 or any(a not in ACTIONS and a not in ('--json', '--withdraw') for a in rest): raise SystemExit(__doc__)
+    act = acts[0]
+    def need(*flags, optional=()):
+        if any(f not in flags + tuple(optional) for f in given): raise SystemExit(__doc__)
+        return [given.get(f) for f in flags + tuple(optional)]
+    if act != '--correct' and withdraw: raise SystemExit(__doc__)
+    if act == '--state': need(); out = state()
     elif act == '--read':
-        section, text, question, entry, saved = need('--section', '--text', '--question', '--entry', '--reading')
-        if not section or not text or args: raise SystemExit(__doc__)
+        section, text, question, entry, saved = need('--section', '--text', optional=('--question', '--entry', '--reading'))
+        if not section or not text: raise SystemExit(__doc__)
         out = read(section, text, plain(question), entry, saved)
     elif act == '--add':
         review, choices = need('--review', '--choices')
-        if not review or not choices or args: raise SystemExit(__doc__)
+        if not review or not choices: raise SystemExit(__doc__)
         out = add(review, choices)
     elif act == '--fill':
         entry, field, value = need('--entry', '--field', '--value')
-        if not entry or not field or value is None or args: raise SystemExit(__doc__)
+        if not entry or not field or value is None: raise SystemExit(__doc__)
         out = fill(entry, field, value)
     elif act == '--close':
         entry, field, how = need('--entry', '--field', '--how')
-        if not entry or not field or not how or args: raise SystemExit(__doc__)
+        if not entry or not field or not how: raise SystemExit(__doc__)
         out = close(entry, field, how)
     elif act == '--done':
         section, = need('--section')
-        if not section or args: raise SystemExit(__doc__)
+        if not section: raise SystemExit(__doc__)
         out = done(section)
     elif act == '--correct':
-        withdraw = '--withdraw' in args
-        if withdraw: args.remove('--withdraw')
-        entry, fields = need('--entry', '--fields')
-        if not entry or (fields is None) == (not withdraw) or args: raise SystemExit(__doc__)
+        entry, fields = need('--entry', optional=('--fields',))
+        if not entry or (fields is None) == (not withdraw): raise SystemExit(__doc__)
         out = correct(entry, fields, withdraw)
     else:
-        if args: raise SystemExit(__doc__)
-        out = rebuild()
-    print(json.dumps(out, ensure_ascii=False, indent=None if '--json' in sys.argv else 1))
+        need(); out = rebuild()
+    print(json.dumps(out, ensure_ascii=False, indent=None if as_json() else 1))
 
 
 if __name__ == '__main__':
     # the app stops a read that takes too long, and the answer says so. Every other form either writes one file whole or runs a rebuild
     # that the next one repeats, so a stop leaves nothing half done
-    def stop(*a): raise Stopped('Stopped before your answer was read.' if '--read' in sys.argv else 'Stopped.')
+    def stop(*a): raise Stopped('Stopped before your answer was read.' if '--read' in parse(sys.argv[1:])[1] else 'Stopped.')
     signal.signal(signal.SIGTERM, stop)
     try: main()
     except SystemExit as e:
-        if '--json' not in sys.argv or e.code is None or isinstance(e.code, int): raise
+        if not as_json() or e.code is None or isinstance(e.code, int): raise
         err = dict(error=str(e.code))
         if isinstance(e, NeedsDate): err.update(needs='date')
         if isinstance(e, ToSettle): err.update(settle=e.proposals)
         print(json.dumps(err, ensure_ascii=False)); sys.exit(1)
     except Exception as e:
-        if '--json' not in sys.argv: raise
+        if not as_json(): raise
         import traceback; traceback.print_exc()
         print(json.dumps(dict(error=f'{type(e).__name__}: {e}'), ensure_ascii=False)); sys.exit(1)

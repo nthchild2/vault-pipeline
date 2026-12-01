@@ -13,13 +13,14 @@ answers entry is written by reported.py. Each change a document's entry takes is
   next_seq(data), last_seq(data)   the seq for a new entry, and the highest there is (0 for none)
   entries(data)               ('document' | 'answer', entry) for every entry, in the order they were added
   save(rec_dir, data)         written whole or not at all
+  locked(rec_dir)             with it held, load, change and save: one writer at a time, whichever command or copy of the app it is
   taken(entry)                the proposals taken, with edited fields over the read ones and settle attached
   apply_record(con, data)     treatments, conditions, surgeries, orders, an event per document, the documents list (build stage record)
   device_facts(con)           the Apple Health profile's facts, for those nobody stated (build stage record, last)
   apply_vitals(con, data)     vital_signs (build stage kept)
   apply_docfacts(con, data)   doc_meta and doc_facts (build stage docfacts)
 """
-import os, json, tempfile, unicodedata, importlib.util, collections
+import os, json, fcntl, tempfile, contextlib, unicodedata, importlib.util, collections
 from datetime import date, timedelta
 
 _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'names.py')
@@ -75,6 +76,19 @@ def save(rec_dir, data):
     except BaseException:
         if os.path.exists(t): os.remove(t)
         raise
+
+
+@contextlib.contextmanager
+def locked(rec_dir):
+    """Held around load, change and save, so that two writers (two copies of the app, or the app and a command run by hand) can't each
+    load the file, add their entry and write over the other's. The lock is on the record folder itself: no file is left behind."""
+    os.makedirs(rec_dir, exist_ok=True)
+    fd = os.open(rec_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)   # which lets the lock go
 
 
 def taken(entry):

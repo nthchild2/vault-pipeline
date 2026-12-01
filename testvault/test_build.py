@@ -679,6 +679,14 @@ class Said(unittest.TestCase):
         self.assertEqual(d('2019 más o menos'), ('2019', True))
         self.assertEqual(d('Tomo 2000 UI de vitamina D desde 2021'), ('2021', False))   # a dose is not a year
         self.assertEqual(d('lo dejé en 2020 y volví en 2023'), ('2020', False))          # only the first date
+    def test_dates_among_other_numbers_and_counted_in_months(self):
+        """the final review's minors: a dose before the date, a date the words deny, a date not yet come, months ago, and "un par de" for two"""
+        d = lambda s: self.S.date(s, '2026-11-26')
+        self.assertEqual(d('vitamina D 2000 desde 2021'), ('2021', False))
+        self.assertEqual(d('no fue en 2019, fue en 2020'), ('2020', False))
+        self.assertEqual((d('en 2031'), d('2026-12'), d('15/12/2026'), d('2026-11')), (None, None, None, ('2026-11', False)))
+        self.assertEqual((d('hace 3 meses'), d('three months ago'), d('hace un mes')), (('2026-08', True), ('2026-08', True), ('2026-10', True)))
+        self.assertEqual((d('hace un par de años'), d('a couple of years ago')), (('2024', True), ('2024', True)))
     def test_what_is_not_a_date(self):
         for s in ('en febrero', 'cuando me casé', '', 'dos veces al día', '1000 mg'):
             self.assertIsNone(self.S.date(s, '2026-11-26'), s)
@@ -2171,6 +2179,14 @@ class Reported(unittest.TestCase):
             self.assertEqual(q("SELECT name, start, \"end\", dose FROM treatments WHERE name LIKE 'Metformin%' ORDER BY start"),
                              [('Metformin', '2022-01-01', '2025-02-28', None), ('Metformin 1000', '2025-03-01', None, '1000')])
 
+    def test_a_medicine_taken_back_takes_what_it_did_with_it(self):
+        """the final review's minors: no effect is left on file for a medicine the person removed"""
+        S, A = Reported.said, Reported.about
+        with tempfile.TemporaryDirectory() as t:
+            q, *_ = self.built(t, S(1, 'medicines', self.METFORMIN), S(2, 'effects', ('effect', 'new', dict(treatment='Metformin', area='Energy', effect='worse'))),
+                               A(3, 'correct', 'medication', 'metformin', withdraw=True))
+            self.assertEqual(q("SELECT count(*) FROM treatments WHERE name LIKE 'Metformin%'") + q("SELECT count(*) FROM treatment_effects WHERE treatment LIKE 'Metformin%'"), [(0,), (0,)])
+
     def test_entries_replay_in_seq_order_and_old_files_still_build(self):
         S, A, C = Reported.said, Reported.about, load('pipeline/read/confirmed.py')
         mixed = dict(documents=[dict(file='a'), dict(file='b', seq=2)], answers=[dict(kind='done', seq=3), dict(kind='done', seq=1)])
@@ -2296,6 +2312,13 @@ class Followups(unittest.TestCase):
         s = self.F.state(self.layer(*base[:2]), 2, 2)['sections'][5]
         self.assertEqual((s['id'], s['next'], s['note'], s['state']), ('effects', None, 'This section uses your medicines and your symptoms: add those first.', 'done'))
 
+    def test_an_area_question_closed_stays_closed_when_its_entry_goes(self):
+        """the final review's minors: "how long" skipped for an area is not asked again when the entry it was closed under is removed"""
+        said = [self.area(1, ('Sleep', 'Ronco'), ('Sleep', 'Insomnio')), self.close(2, dict(kind='symptom', key='sleep|ronco'), 'how_long', 'skip')]
+        self.assertEqual(self.next('symptoms', *said)['field'], 'better_worse')
+        gone = dict(seq=3, kind='correct', entry=dict(kind='symptom', key='sleep|ronco'), withdraw=True, said='2026-11-26')
+        q = self.next('symptoms', *said, gone)
+        self.assertEqual((q['field'], q['entry']['key']), ('better_worse', 'sleep|insomnio'))
     def test_section_states(self):
         states = lambda *said: {s['id']: s['state'] for s in self.F.state(self.layer(*said), 0, 0)['sections']}
         nothing = states()
@@ -2472,6 +2495,47 @@ class Tell(unittest.TestCase):
             self.assertEqual(db.execute('SELECT name, start, "end" FROM treatments ORDER BY start').fetchall(), [('Metformin 850', '2022-01-01', '2025-02-28'), ('Metformin 1000', '2025-03-01', None)])
             db.close()
 
+    def test_the_minors_of_the_final_review(self):
+        today, P, tell = time.strftime('%Y-%m-%d'), self.P, self.tell
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t)
+            text = 'Vivo en Bogotá. Tomé enalapril hasta 2024. Tomo metformina 850.'
+            rc, r = self.read(t, person, code, 'paste', text, [P('fact', 'Vivo en Bogotá', key='location', value='Bogotá'), P('medication', 'Tomé enalapril hasta 2024', name='enalapril', stop='2024'),
+                                                              P('medication', 'Tomo metformina 850', name='metformina', dose='850'),
+                                                              P('medication', 'Tomo metformina 850', name='glibenclamida'), P('medication', 'losartán 50 mg', name='losartán')])
+            # everything read is kept with the answer, also what was left out and why: a name she didn't write, words that aren't hers
+            self.assertEqual((rc, r['dropped'], [(x['name'], x['found']) for x in r['left_out']], [x['name'] for x in r['not_found']]), (0, 2, [('glibenclamida', True), ('losartán', False)], ['losartán']))
+            n = {p['fields'].get('name') or p['fields'].get('key'): p['n'] for p in r['proposals']}
+            take = lambda **edits: [dict(n=p['n'], take=True, **({'fields': edits[k]} if (k := p['fields'].get('name') or p['fields'].get('key')) in edits else {})) for p in r['proposals']]
+            # a fact is one of the flow's own, whatever a choice says; a change of dose can't be before the start
+            self.assertEqual(self.add(t, person, code, r, take(location=dict(key='apple_health.BloodType')))[0], 1)
+            self.assertEqual(self.add(t, person, code, r, take(Metformin=dict(start='2022', changed='2020')))[0], 1)
+            rc, a = self.add(t, person, code, r, take()); self.assertEqual((rc, a['added']), (0, 3), a)
+            e = json.loads(self.confirmed(person))['answers'][0]
+            self.assertEqual([x['name'] for x in e['left_out']], ['glibenclamida', 'losartán'])
+            st = self.section(person, code, 'about')[0]
+            self.assertEqual(st['answers'], [dict(seq=1, question='Tell us about your health, in your own words.', text=text, said=today, added=3)])   # her words stay listed, where she pasted them
+            # a start after the stop already on file is refused, as a stop before the start is
+            ena = json.dumps(dict(kind='medication', key='enalapril'))
+            self.assertEqual(tell(person, code, '--fill', '--entry', ena, '--field', 'start', '--value', '2025')[1]['error'][:26], 'That is after it was stopp')
+            self.assertEqual(tell(person, code, '--fill', '--entry', ena, '--field', 'start', '--value', '2020')[0], 0)
+            # words that look like one of the command's own are still her words
+            self.assertEqual(tell(person, code, '--fill', '--entry', self.MET, '--field', 'how_often', '--value', '--json'), (0, dict(filled='how_often', seq=3)))
+            self.assertEqual(tell(person, code, '--fill', '--entry', self.MET, '--field', 'by', '--value', '--done')[0], 0)
+            med = self.section(person, code, 'medicines')[0]
+            self.assertEqual([(x['fields']['how_often'], x['fields']['by']) for x in med['entries'] if x['key'] == 'metformin'], [('--json', '--done')])
+
+    def test_writes_at_once_from_two_copies_of_the_app_all_land(self):
+        """the final review's minors: the helper runs one write at a time, but a second copy of the app is another helper"""
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t, empty=True)
+            ids = ['about', 'conditions', 'medicines', 'procedures', 'symptoms', 'effects', 'care_team', 'goals'] * 3
+            env = dict(os.environ, VAULT_HOME=person)
+            ps = [subprocess.Popen([sys.executable, '-I', os.path.join(code, 'loaders', 'tell.py'), '--done', '--section', sid, '--json'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) for sid in ids]
+            self.assertEqual([p.wait() for p in ps], [0] * len(ids))
+            for p in ps: p.stdout.close(); p.stderr.close()
+            self.assertEqual(sorted(a['seq'] for a in json.loads(self.confirmed(person))['answers']), list(range(1, len(ids) + 1)))
+
     def test_a_read_answer_not_added_changes_nothing(self):
         with tempfile.TemporaryDirectory() as t:
             vault, person, code = self.person(t)
@@ -2569,6 +2633,7 @@ class Tell(unittest.TestCase):
             self.assertEqual((e['says'], e['approx']), ('Metformin 1000 mg, since about 2021', ['start']))
             self.assertEqual((fix('--fields', json.dumps(dict(name='Metoprolol')))[0], fix('--fields', json.dumps(dict(start='nunca')))[0], fix('--fields', '{}')[0]), (1, 1, 1))
             self.assertEqual(tell(person, code, '--correct', '--entry', json.dumps(dict(kind='medication', key='aspirin')), '--withdraw')[0], 1)
+            self.assertEqual(json.loads(self.confirmed(person))['answers'][5]['text'], 'Sueño: better. duermo de corrido')   # a grid's answer, as words
             self.assertEqual(fix('--withdraw'), (0, dict(corrected='metformin', seq=9)))
             self.assertEqual(self.section(person, code, 'medicines')[0]['entries'], [])
             self.assertEqual([a['kind'] for a in json.loads(self.confirmed(person))['answers']], ['answer', 'answer', 'close', 'fill', 'answer', 'answer', 'close', 'correct', 'correct'])

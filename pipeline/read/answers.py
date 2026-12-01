@@ -289,6 +289,7 @@ class Flow:
         self.unknown = set()    # the closed ones that were "I don't know"
         self.done = set()       # sections the person said hold nothing more
         self.answered = set()   # sections whose opening question has an added answer
+        self.told = []          # each answer as the person wrote it: {seq, section, question, text, said, added}
 
     def find(self, kind, key):
         """The key under which this entry is in the flow, or None. An event said once without a date and once with one is one event,
@@ -327,6 +328,8 @@ def _set(e, k, v, about):
 def _answer(F, e):
     if e.get('section') != 'paste': F.answered.add(e.get('section'))
     props, touched = {p['n']: p for p in e.get('proposals') or []}, []
+    F.told.append(dict(seq=e.get('seq'), section=e.get('section'), question=e.get('question'), text=e.get('text'), said=e.get('said'),
+                       added=sum(1 for c in e.get('choices') or [] if c.get('take'))))
     for c in e.get('choices') or []:
         p = props.get(c.get('n'))
         if not p or not c.get('take'): continue

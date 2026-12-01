@@ -8,8 +8,10 @@
   said.first_day(value)    the first day of a year or a month ('2022' -> '2022-01-01'); a full day is itself
   said.last_day(value)     the last day of a year or a month ('2024-02' -> '2024-02-29'); a full day is itself
 
-`today` is YYYY-MM-DD and is only used for dates counted back from it ("hace dos años", "last year"), which are always approximate.
-Numbers are day first (12/03/2009 is 12 March), as quotes.py reads them.
+`today` is YYYY-MM-DD: dates counted back from it ("hace dos años", "hace 3 meses", "last year") are always approximate, and a date
+after it is not one a person can have lived yet, so it is not read. Numbers are day first (12/03/2009 is 12 March), as quotes.py
+reads them. Of several dates the first is taken, but not one the words deny ("no fue en 2019, fue en 2020") when another is there,
+and not a bare number that only looks like a year ("vitamina D 2000 desde 2021") when a date with its own words is.
 """
 import os, re, calendar, importlib.util
 from datetime import date as _date
@@ -50,6 +52,14 @@ _BACK = [
 ]
 
 
+# counted back in months, and "a couple"
+_MONTHS = [re.compile(r'(?<![a-z])hace\s+' + _N + r'\s+mes(?:es)?(?![a-z])'), re.compile(r'(?<![a-z0-9])' + _N + r'\s+months?\s+ago(?![a-z])')]
+_BACK += [(re.compile(r'(?<![a-z])hace\s+un\s+par\s+de\s+anos(?![a-z])'), lambda m: 2), (re.compile(r'(?<![a-z])couple\s+of\s+years\s+ago(?![a-z])'), lambda m: 2)]
+# the words a year stands after when it is said as a date; a number after any other word may be a dose
+_ANCHOR = set('en desde de del hasta in since from until till about around circa roughly como aprox aproximadamente mid mediados ano year menos el'.split())
+_DENIED = re.compile(r'(?<![a-z])(?:no|not)\s+(?:fue\s+|era\s+|was\s+)?(?:en|in)\s+$')
+
+
 def _count(t):
     return int(t) if t.isdigit() else _COUNT[t]
 
@@ -72,21 +82,32 @@ def _value(y, mo, d):
 def date(text, today):
     """The first date in the text as (value, approximate), or None. The value is YYYY, YYYY-MM or YYYY-MM-DD, as far as it was said."""
     s = quotes.unaccented(text)
-    best = None   # (start, -length, value, approximate): the earliest, and at one place the longest
-    for rx, parts in _FORMS:
+    found, spans = [], []   # (start, -length, value, approximate, said as a date, denied), and every place a form matched
+    for i, (rx, parts) in enumerate(_FORMS):
+        bare = i == len(_FORMS) - 1
         for m in rx.finditer(s):
+            spans.append((m.start(), m.end()))
             v = _value(*parts(m))
-            if v is None: continue
-            about = bool(_BEFORE.search(s[:m.start()]) or _AFTER.match(s, m.end()))
-            c = (m.start(), -(m.end() - m.start()), v, about)
-            if best is None or c[:2] < best[:2]: best = c
-            break   # this form's first is enough: a later one can't be earlier
+            if v is None or v > today[:len(v)]: continue      # not a date, or one that hasn't come
+            before = s[:m.start()]
+            word = re.search(r'([a-z0-9~]+)[^a-z0-9~]*$', before)
+            found.append((m.start(), -(m.end() - m.start()), v, bool(_BEFORE.search(before) or _AFTER.match(s, m.end())),
+                          not bare or word is None or word[1] in _ANCHOR, bool(_DENIED.search(before))))
+    # a part of a longer date is not a date of its own (the 2026 of a 15/12/2026 that was not read)
+    found = [c for c in found if not any(a <= c[0] and c[0] - c[1] <= b and b - a > -c[1] for a, b in spans)]
     for rx, back in _BACK:
         m = rx.search(s)
+        if m: found.append((m.start(), -(m.end() - m.start()), f'{int(today[:4]) - back(m):04d}', True, True, False))
+    for rx in _MONTHS:
+        m = rx.search(s)
         if m:
-            c = (m.start(), -(m.end() - m.start()), f'{int(today[:4]) - back(m):04d}', True)
-            if best is None or c[:2] < best[:2]: best = c
-    return (best[2], best[3]) if best else None
+            n = int(today[:4]) * 12 + int(today[5:7]) - 1 - _count(m[1])
+            found.append((m.start(), -(m.end() - m.start()), f'{n // 12:04d}-{n % 12 + 1:02d}', True, True, False))
+    if not found: return None
+    pool = [c for c in found if not c[5]] or found
+    pool = [c for c in pool if c[4]] or pool
+    best = min(pool, key=lambda c: c[:2])   # the earliest, and at one place the longest
+    return best[2], best[3]
 
 
 _DONT_KNOW = {quotes.unaccented(x) for x in (

@@ -206,6 +206,8 @@ class Replay:
         self._mine(slot, 'treatment_effects')
         if x is None or not x['fields']['effect']: return
         f, med, area_key = x['fields'], key.split('|')[0], key.split('|')[1]
+        # what a medicine did is told of a medicine that is there: one the person took back takes it along
+        if ('medication', med) not in self.flow.entries and self._course_name(med) is None: return
         treatment = self._course_name(med) or f['treatment']
         rows = con.execute('SELECT treatment, treatment_order, area, area_order FROM treatment_effects').fetchall()
         if any(names.med_key(r[0]) == med and names.norm(r[2]) == area_key for r in rows): return     # the record already says what it did there
