@@ -106,20 +106,28 @@ _TEST = re.compile(r'\b(examen|examenes|prueba|pruebas|analisis|estudio|estudios
                    r'ultrasonido|radiografia|biopsia|holter|endoscopia|colonoscopia|test|tests|scan|mri|x-ray|blood test|sleep study|measured|checked)\b')
 
 
+_OTHER = re.compile(r'^\s*(chatgpt|gpt|assistant|asistente|ai|ia|claude|gemini|copilot|bot)\s*:', re.I)   # a line another voice said
+_OWN = re.compile(r'^\s*(yo|me|user|usuario|you|tu|tú)\s*:\s*', re.I)
+
+
 def wishes(text, marked):
     """What the text says the person wants, as the reader's proposals, one for each sentence: a question (it is written as one), a test
-    wanted (it names a test or a study), something nobody knows yet, an idea of their own, or a goal. With `marked`, for a text that
-    is about more than this, only a sentence that says so in its own words is taken; otherwise every sentence is, as a goal when it
-    says nothing else."""
+    wanted (it names a test or a study), something nobody knows yet, an idea of their own, or a goal. Without `marked` every
+    sentence is taken, as a goal when it says nothing else. With `marked`, for a pasted text that is about more than this and may
+    be a conversation, only a sentence that says in its own words that the person wants something or that nobody knows it is
+    taken: never a question or a guess, which are as often the other side's, nor a line that another voice said ("ChatGPT: ...")."""
     out = []
-    for raw in re.split(r'(?<=[.!?…])\s+|\n+', text or ''):
-        s = raw.strip().rstrip('.!… ').strip()
-        if len(re.sub(r'\W', '', s)) < 4: continue
-        u = ''.join(c for c in unicodedata.normalize('NFD', s.lower()) if unicodedata.category(c) != 'Mn')
-        wish = bool(_WISH.search(u))
-        kind = ('question' if _QUESTION.search(s) else 'unknown' if _UNKNOWN.search(u) else 'idea' if _IDEA.search(u)
-                else 'testWanted' if _TEST.search(u) and (wish or not marked) else 'goal' if wish or not marked else None)
-        if kind: out.append({'kind': kind, 'text': s, 'quote': s})
+    for line in (text or '').split('\n'):
+        if marked and _OTHER.match(line): continue
+        if marked: line = _OWN.sub('', line)
+        for raw in re.split(r'(?<=[.!?…])\s+', line):
+            s = raw.strip().rstrip('.!… ').strip()
+            if len(re.sub(r'\W', '', s)) < 4: continue
+            u = ''.join(c for c in unicodedata.normalize('NFD', s.lower()) if unicodedata.category(c) != 'Mn')
+            wish = bool(_WISH.search(u))
+            if marked: kind = 'unknown' if _UNKNOWN.search(u) else 'testWanted' if wish and _TEST.search(u) else 'goal' if wish else None
+            else: kind = 'question' if _QUESTION.search(s) else 'unknown' if _UNKNOWN.search(u) else 'idea' if _IDEA.search(u) else 'testWanted' if _TEST.search(u) else 'goal'
+            if kind: out.append({'kind': kind, 'text': s, 'quote': s})
     return out
 
 

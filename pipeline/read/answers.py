@@ -162,8 +162,9 @@ _STEMS = {
     ('condition', 'basis'): (('suspected', ('sospech', 'suspect', 'suspic')), ('diagnosed', ('diagnos', 'doctor', 'medic'))),
     ('medication', 'still'): (('no', ('ya no', 'no longer', 'stopped')),),
     ('effect', 'effect'): (('better', ('mejor', 'better', 'improv')), ('worse', ('peor', 'worse', 'empeor')), ('mixed', ('mixt', 'mixed')),
-                           ('none', ('ningun', 'nada', 'no change', 'sin cambio')), ('unclear', ('no claro', 'incierto', 'not sure'))),
+                           ('none', ('ningun', 'nada')), ('unclear', ('incierto',))),
 }
+_NOT = re.compile(r'\b(no|not|sin|never|nunca|without)\b')
 
 
 def choice(kind, field, value):
@@ -171,7 +172,9 @@ def choice(kind, field, value):
     v = quotes.unaccented(str(value or '')).strip(' .!¡')
     exact = _CHOICE[(kind, field)].get(v)
     if exact or not v: return exact
-    return next((c for c, stems in _STEMS.get((kind, field), ()) if any(s in v for s in stems)), None)
+    # a part of a word says the value only at a word's start ("inactiva" is not active) and never in words that deny it ("no mejoró")
+    if (kind, field) != ('medication', 'still') and _NOT.search(v): return None
+    return next((c for c, stems in _STEMS.get((kind, field), ()) if any(re.search(r'\b' + re.escape(st), v) for st in stems)), None)
 
 
 _ARTICLE = re.compile(r'^(?:la|el|los|las|un|una|the|an?)\s+', re.I)
@@ -204,7 +207,8 @@ def written(kind, name, quote, text):
     out = []
     for w in name.split():
         nw = names.norm(w)
-        if len(nw) < 4 or f' {nw} ' in t: out.append(w); continue
+        if f' {nw} ' in t or (len(nw) < 4 and not any(ch.isdigit() for ch in nw)): out.append(w); continue
+        if any(ch.isdigit() for ch in nw): return None      # a number in a name is part of what it is: "tipo 2" is not "tipo 1"
         d, near = min(((_distance(nw, names.norm(o)), o) for o in said_words), default=(9, None))
         if d > 2 or d / len(nw) > 0.34: return None
         out.append(near)
@@ -233,13 +237,20 @@ def line(raw, text, today):
     if kind == 'fact':
         f['key'] = quotes.unaccented(f['key'] or '').replace(' ', '_') or None
         if f['key'] not in FACT_KEYS: return None
+        said_as = f['value']
         f['value'] = _fact(f['key'], f['value'], quote, today)
         if f['value'] is None: return None
+        # words about the person have to be in the proposal's own quote ("Penicilina" is not in "no tengo alergias")
+        if f['value'] == (said_as or '').strip() and not quotes.found(f['value'], quote): return None
     words, used = said.date(quote, today), set()
     for k in DATES.get(kind, ()):
         m = re.match(r'\d{4}(?:-\d{2}(?:-\d{2})?)?', f[k] or '')
-        if m and quotes.date_in(m.group(), quote): v, about = m.group(), bool(words and words[1] and words[0][:4] == m.group()[:4])
-        elif f[k] and words and words[0] not in used: v, about = words     # the reader gave a date the quote says in other words
+        given = m.group() if m else None
+        # as much of the reader's date as the quote writes: its day, its month or only its year (a month the reader added is dropped)
+        there = next((given[:n] for n in (10, 7, 4) if given and len(given) >= n and quotes.date_in(given[:n], quote) and (n == len(given) or given[:n] not in used)), None)
+        if there: v, about = there, bool(words and words[1] and words[0][:4] == there[:4])
+        # or the date the quote says in words ("hace dos años"), when it is of the year the reader gave: never another date of the quote
+        elif given and words and words[0] not in used and words[0][:4] == given[:4]: v, about = words
         else: f[k] = None; continue
         used.add(v)
         if kind == 'medication':
@@ -252,10 +263,11 @@ def line(raw, text, today):
         if not ns or not all(quotes.number_in(n, quote) for n in ns): f['dose'] = None
     for (kd, k) in _CHOICE:
         if kd == kind and f[k]: f[k] = choice(kind, k, f[k]) or ('other' if k == 'category' else None)
-    # words in a field have to be the person's: the reader fills a field the text gives nothing for with "no especificado". Not so what
+    # words in a field have to be in the proposal's own quote: the reader fills a field the text gives nothing for with "no especificado",
+    # or with what the text says of something else. Not so what
     # is checked in its own way (what the entry is, a date, a dose, a choice, a fact's value) or an area, the reader's word for a part of life
     for k in KINDS[kind]:
-        if f[k] and k not in IDENTITY[kind] and k not in DATES.get(kind, ()) and (kind, k) not in _CHOICE and k not in ('dose', 'value') and not quotes.found(f[k], text):
+        if f[k] and k not in IDENTITY[kind] and k not in DATES.get(kind, ()) and (kind, k) not in _CHOICE and k not in ('dose', 'value') and not quotes.found(f[k], quote):
             f[k] = None
     # what it is called has to be the person's own word for it
     if kind in ('medication', 'condition', 'procedure', 'care_team'): f['name'] = written(kind, f['name'], quote, text)
@@ -330,12 +342,17 @@ def _answer(F, e):
         if at is None:
             x = F.entries[(kind, k)] = _entry(kind, k, p.get('section') or section_of(kind, e.get('section')), e.get('said'), p.get('quote'))
             for fk, v in f.items(): _set(x, fk, v, fk in about and v is not None)
-            if verdict == 'changes' and f.get('changed'): x['changes'].append(dict(date=f['changed'], dose=f.get('dose'), was=None))
+            # a change of dose told the first time the medicine is named: what was taken before it is not known
+            if kind == 'medication' and f.get('changed') and f.get('dose'): x['changes'].append(dict(date=f['changed'], dose=f.get('dose'), was=None))
             continue
         x = F.entries[(kind, at)]
+        # a change of dose told with the medicine, in the same answer or as its own line: "850 desde 2022; la subieron a 1000 en marzo de 2025"
+        if kind == 'medication' and verdict in ('new', 'upgrades') and f.get('changed') and f.get('dose') and x['fields'].get('dose') \
+           and _agrees('medication', 'dose', f['dose'], x['fields']['dose']) != 'same': verdict = 'changes'
         if verdict == 'changes':
             x['changes'].append(dict(date=f.get('changed'), dose=f.get('dose'), was=x['fields'].get('dose')))
-            _set(x, 'dose', f.get('dose'), False)
+            latest = max((c for c in x['changes'] if c.get('date')), key=lambda c: c['date'], default=None)   # told in any order: the latest is the dose now
+            _set(x, 'dose', (latest or x['changes'][-1]).get('dose'), False)
         for fk, v in f.items():
             if v is None or fk in IDENTITY[kind] or fk == 'changed': continue
             if x['fields'][fk] is None or verdict == 'disagrees': _set(x, fk, v, fk in about)   # disagrees, settled as said: the answer's value
@@ -482,7 +499,7 @@ def _details(kind, f, approx=()):
     g = lambda k: (f.get(k) or '').strip()
     day = lambda k, last=False: _day(g(k), k in approx, last)
     if kind == 'medication':
-        return [x for x in (g('how_often'), g('start') and f'since {day("start")}', g('stop') and f'until {day("stop", True)}',
+        return [x for x in (g('how_often'), g('start') and f'since {day("start")}', g('changed') and f'this dose from {day("changed")}', g('stop') and f'until {day("stop", True)}',
                             not g('stop') and g('still') == 'no' and 'stopped', g('why_stopped') and f'stopped: {g("why_stopped")}', g('by') and f'prescribed by {g("by")}') if x]
     if kind == 'condition':
         return [x for x in (g('status'), g('since') and f'since {day("since")}', g('basis') == 'suspected' and 'your own suspicion', g('treated_with') and f'treated with {g("treated_with")}') if x]

@@ -727,8 +727,8 @@ class Answers(unittest.TestCase):
         self.assertEqual((x['fields']['treatment'], x['fields']['effect'], self.A.key('effect', x['fields'])), ('Levothyroxine', 'better', 'levothyroxine|cansancio'))
         self.assertIsNone(L(kind='care_team', name='Dr. House', role='médico', quote='Tomo omeprazol'))
         # what the reader puts in a field the text gives nothing for ("no especificado") is not kept; an area is its own word for a part of life
-        p = L(kind='procedure', name='apéndice', place='no especificado', by='No especificado', why='desde 2021', quote='Me operaron del apéndice en 2009')
-        self.assertEqual((p['fields']['where'], p['fields']['by'], p['fields']['why']), (None, None, 'desde 2021'))
+        p = L(kind='procedure', name='apéndice', place='no especificado', by='No especificado', why='me operaron', quote='Me operaron del apéndice en 2009')
+        self.assertEqual((p['fields']['where'], p['fields']['by'], p['fields']['why']), (None, None, 'me operaron'))
         y = L(kind='symptom', area='energía', item='cansancio', howLong='siempre', quote='me quitó el cansancio')
         self.assertEqual((y['fields']['area'], y['fields']['item'], y['fields']['how_long']), ('Energía', 'cansancio', None))
         # a choice in the reader's own words
@@ -736,6 +736,33 @@ class Answers(unittest.TestCase):
         self.assertEqual([c('condition', 'basis', v) for v in ('un doctor diagnosticó', 'a doctor diagnosed it', 'es la sospecha propia', 'tuve')], ['diagnosed', 'diagnosed', 'suspected', None])
         self.assertEqual([c('condition', 'status', v) for v in ('activa', 'en el pasado', 'en estudio', 'x')], ['active', 'past', 'being looked into', None])
         self.assertEqual([c('medication', 'still', v) for v in ('sí', 'Yes.', 'no', 'ya no', 'a veces')], ['yes', 'yes', 'no', 'no', None])
+    def test_what_the_words_contradict_is_not_taken(self):
+        """final review, I3 and I4: a value the text denies, words from another sentence, and a dose taken for a year"""
+        c = self.A.choice
+        self.assertEqual([c('condition', 'status', v) for v in ('inactiva', 'no activa', 'ya no está activa')], [None, None, None])
+        self.assertEqual([c('condition', 'basis', v) for v in ('no diagnosticado', 'undiagnosed', 'sin diagnóstico')], [None, None, None])
+        self.assertEqual([c('effect', 'effect', v) for v in ('no mejoró', 'sin mejoría', 'not better', 'mejoró mucho')], [None, None, None, 'better'])
+        t = 'Tomo metformina 850 dos veces al día, recetada por la Dra. Ruiz. También losartán 50. No tengo alergias que yo sepa. Tengo diabetes tipo 1. Tomo vitamina D 2000 desde 2021.'
+        L = lambda **raw: self.A.line(raw, t, '2026-11-26')
+        x = L(kind='medication', name='losartán', dose='50', howOften='dos veces al día', by='Dra. Ruiz', quote='También losartán 50')
+        self.assertEqual((x['fields']['dose'], x['fields']['how_often'], x['fields']['by']), ('50', None, None))     # the other medicine's words
+        self.assertIsNone(L(kind='fact', key='drug_allergies', value='Penicilina', quote='No tengo alergias que yo sepa'))
+        self.assertIsNone(L(kind='condition', name='diabetes tipo 2', quote='Tengo diabetes tipo 1'))               # a number in a name is part of it
+        self.assertEqual(L(kind='condition', name='diabetes tipo 1', quote='Tengo diabetes tipo 1')['fields']['name'][-6:], 'tipo 1')
+        d = L(kind='medication', name='vitamina D', dose='2000', start='2021-01', quote='Tomo vitamina D 2000 desde 2021')
+        self.assertEqual((d['fields']['start'], d['approx']), ('2021-01-01', ['start']))                             # the year the quote writes, not the dose
+        e = self.A.line(dict(kind='medication', name='escitalopram', stop='2026-02', quote='escitalopram 10 casi todo 2025 y lo dejé en febrero'), self.T, '2026-11-26')
+        self.assertEqual(e['fields']['stop'], None)                                                                 # never another date of the quote
+    def test_a_change_of_dose_told_with_the_medicine(self):
+        """final review, I3: the change is kept whether it comes in the same answer, in one proposal or two, or newest first"""
+        med = lambda compare, **f: dict(kind='medication', fields=dict(name='Metformin', **f), approx=[], quote='q', compare=compare)
+        E = lambda *answers: self.fold(*answers).entries[('medication', 'metformin')]
+        one = E(self.answer(1, 'medicines', med('new', dose='1000', start='2022-01-01', changed='2025-03-01')))
+        self.assertEqual((one['fields']['dose'], one['changes']), ('1000', [dict(date='2025-03-01', dose='1000', was=None)]))
+        two = E(self.answer(1, 'medicines', med('new', dose='850', start='2022-01-01'), med('new', dose='1000', changed='2025-03-01')))
+        self.assertEqual((two['fields']['dose'], two['changes']), ('1000', [dict(date='2025-03-01', dose='1000', was='850')]))
+        back = E(self.answer(1, 'medicines', med('new', dose='1000', start='2022-01-01', changed='2025-03-01')), self.answer(2, 'medicines', med('changes', dose='850', changed='2023-06-01')))
+        self.assertEqual((back['fields']['dose'], [c['date'] for c in back['changes']]), ('1000', ['2025-03-01', '2023-06-01']))   # the latest change is the dose now
     def test_a_date_counted_back_is_read_from_the_quote(self):
         t = 'Empecé hace dos años con levotiroxina. Me hicieron una apendicectomía en marzo de 2009.'
         x = self.A.line(dict(kind='medication', name='levotiroxina', start='2024-11', quote='Empecé hace dos años con levotiroxina'), t, '2026-11-26')
@@ -838,8 +865,10 @@ class Reader(unittest.TestCase):
             ('idea', 'Creo que es la tiroides', 'Creo que es la tiroides'),
             ('goal', 'Bajar de peso antes de fin de año', 'Bajar de peso antes de fin de año')])
         # in a pasted text only a sentence that says it is a wish or a question is one: the rest is for the other sections
-        self.assertEqual([(p['kind'], p['text']) for p in r.wishes('Tomo metformina 850. Vivo en Bogotá. Quiero bajar de peso. Should I get a sleep study?', marked=True)],
-                         [('goal', 'Quiero bajar de peso'), ('question', 'Should I get a sleep study?')])
+        # (final review, I5: nor a question or a guess, which in a pasted conversation are as often the other side's)
+        chat = 'Tomo metformina 850. Vivo en Bogotá. Quiero bajar de peso. Should I get a sleep study?\nChatGPT: ¿Desde cuándo tomas levotiroxina?\nYo: Creo que desde 2021\nChatGPT: I would like to know more. Maybe ask about your ferritin\nYo: Me gustaría que me midieran la ferritina. Nadie sabe por qué sigo cansada'
+        self.assertEqual([(p['kind'], p['text']) for p in r.wishes(chat, marked=True)],
+                         [('goal', 'Quiero bajar de peso'), ('testWanted', 'Me gustaría que me midieran la ferritina'), ('unknown', 'Nadie sabe por qué sigo cansada')])
         self.assertEqual(r.wishes('  \n ok', marked=False), [])   # nothing worth a line
     def test_the_swift_reader_still_builds(self):
         r = load('pipeline/read/readers.py')
@@ -2109,6 +2138,39 @@ class Reported(unittest.TestCase):
             self.assertEqual(q(row, name), [(name, 'documented', 0, '2015', 'Nota migraña.pdf')])
             self.assertEqual(q('SELECT * FROM confirmed_conflicts'), [])
 
+    def test_what_a_document_did_to_a_row_the_flow_wrote_stays(self):
+        """final review, C2: a later answer about the same medicine never takes back a dose a document gave or a course it ended"""
+        S, A = Reported.said, Reported.about
+        rx = lambda seq, cmp, fields, on: dict(seq=seq, file='Receta nueva.pdf', doc=dict(kind='prescription', date='2026-11-01', title='Receta'), choices=[dict(n=0, take=True)],
+                                               proposals=[ReadDocument.proposal(0, 'medication', cmp, fields, on)])
+        rows = "SELECT name, start, \"end\", dose, how_often, basis, note, source_file FROM treatments WHERE name LIKE 'Metformin%' ORDER BY start"
+        with tempfile.TemporaryDirectory() as t:   # she named it; a prescription gave its dose; then she said who prescribed it
+            q, *_ = self.built(t, S(1, 'medicines', ('medication', 'new', dict(name='Metformin', start='2022-01-01'), ['start'])),
+                               A(3, 'fill', 'medication', 'metformin', field='by', value='Dra. Ruiz'),
+                               documents=[rx(2, 'upgrades', dict(name='Metformina', dose='850 mg', how_often='cada 12 h'), dict(name='Metformin', start='2022-01-01', end=None, dose=None))])
+            self.assertEqual(q(rows), [('Metformin', '2022-01-01', None, '850 mg', 'cada 12 h', 'reported', 'Prescribed by Dra. Ruiz.', 'Receta nueva.pdf')])
+            self.assertEqual(q('SELECT * FROM confirmed_conflicts'), [])
+        with tempfile.TemporaryDirectory() as t:   # she said 850 since 2022; a prescription raised it to 1000; then she skipped a question about it
+            q, *_ = self.built(t, S(1, 'medicines', ('medication', 'new', dict(name='Metformin', dose='850', start='2022-01-01'), ['start'])),
+                               A(3, 'close', 'medication', 'metformin', field='by', how='skip'),
+                               documents=[rx(2, 'changes', dict(name='Metformina', dose='1000 mg'), dict(name='Metformin 850', start='2022-01-01', end=None, dose='850'))])
+            self.assertEqual([r[:6] for r in q(rows)], [('Metformin 850', '2022-01-01', '2026-10-31', '850', None, 'reported'), ('Metformin 1000 mg', '2026-11-01', None, '1000 mg', None, 'doc')])
+            self.assertEqual(q('SELECT * FROM confirmed_conflicts'), [])
+
+    def test_a_suspicion_is_not_a_diagnosis_and_a_fact_taken_back_leaves_the_one_before(self):
+        """final review, I8 and I9"""
+        S, A = Reported.said, Reported.about
+        with tempfile.TemporaryDirectory() as t:
+            q, *_ = self.built(t, S(1, 'conditions', ('condition', 'new', dict(name='Apnea del sueño', since='2023', basis='suspected')), ('condition', 'new', dict(name='Asthma', since='2010'))),
+                               S(2, 'about', ('fact', 'new', dict(key='blood_type', value='B+'))), A(3, 'correct', 'fact', 'blood_type', withdraw=True),
+                               S(4, 'medicines', ('medication', 'new', dict(name='Metformin', dose='1000', start='2022-01-01', changed='2025-03-01'), ['start'])))
+            self.assertEqual(q("SELECT date, title FROM events WHERE category='diagnosis' AND reported=1 AND date IN ('2023', '2010')"), [('2010', 'Diagnosed: Asthma')])
+            # her record's own blood type, as it was before the flow said another and took it back
+            self.assertEqual(q("SELECT value, basis, source FROM profile_facts WHERE key='blood_type'"), [('A+', 'reported', 'Entered in the Apple Health profile')])
+            # a change of dose told with the medicine: what she took before it has no dose on file, and is not given the new one
+            self.assertEqual(q("SELECT name, start, \"end\", dose FROM treatments WHERE name LIKE 'Metformin%' ORDER BY start"),
+                             [('Metformin', '2022-01-01', '2025-02-28', None), ('Metformin 1000', '2025-03-01', None, '1000')])
+
     def test_entries_replay_in_seq_order_and_old_files_still_build(self):
         S, A, C = Reported.said, Reported.about, load('pipeline/read/confirmed.py')
         mixed = dict(documents=[dict(file='a'), dict(file='b', seq=2)], answers=[dict(kind='done', seq=3), dict(kind='done', seq=1)])
@@ -2395,6 +2457,20 @@ class Tell(unittest.TestCase):
             self.assertEqual(says, ['Metformin 1000', 'Enalapril, since about 2024-03'])
             bad = lambda **f: self.add(t, person, code, r, [dict(n=r['proposals'][0]['n'], take=True, fields=f)])
             self.assertEqual((bad(start='ayer no')[0], bad(still='tal vez')[0], bad(colour='red')[0], bad(start='2024', stop='2020')[0]), (1, 1, 1, 1))
+
+    def test_a_change_read_as_a_second_proposal_is_kept_apart(self):
+        """final review, I3: 850 since 2022, raised to 1000 in March 2025, read as two proposals of one medicine"""
+        text = 'Tomo metformina 850 desde 2022. Me subieron la metformina a 1000 en marzo de 2025.'
+        with tempfile.TemporaryDirectory() as t:
+            vault, person, code = self.person(t)
+            rc, r = self.read(t, person, code, 'medicines', text, [self.P('medication', 'metformina 850 desde 2022', name='metformina', dose='850', start='2022'),
+                                                                 self.P('medication', 'metformina a 1000 en marzo de 2025', name='metformina', dose='1000', changed='2025-03')])
+            self.assertEqual((rc, [(p['fields']['dose'], p['fields']['changed']) for p in r['proposals']]), (0, [('850', None), ('1000', '2025-03-01')]))
+            self.assertEqual(self.add(t, person, code, r)[0], 0)
+            self.assertEqual(self.tell(person, code, '--rebuild')[0], 0)
+            db = sqlite3.connect(vault)
+            self.assertEqual(db.execute('SELECT name, start, "end" FROM treatments ORDER BY start').fetchall(), [('Metformin 850', '2022-01-01', '2025-02-28'), ('Metformin 1000', '2025-03-01', None)])
+            db.close()
 
     def test_a_read_answer_not_added_changes_nothing(self):
         with tempfile.TemporaryDirectory() as t:

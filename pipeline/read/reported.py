@@ -10,10 +10,10 @@ made it so.
   reported.derive_events(con, R.flow)  after every entry: a diagnosis and a procedure with a date get a line on the timeline
   reported.device_facts(con)           last: what the Apple Health profile holds, for the facts nobody stated
 
-Which rows are the flow's own is kept here while the build runs: only a row this replay wrote, and that is still reported, is
-written again or deleted. Any other row of the same medicine, condition, procedure or person (a hand-made one, or one a document
-has since documented) is never changed where it says something: an empty field is filled, and a field that says otherwise is left
-and the pair listed in confirmed_conflicts.
+Which rows are the flow's own is kept here while the build runs: only a row this replay wrote, and that is still exactly as it wrote
+it, is written again or deleted. Any other row of the same medicine, condition, procedure or person (a hand-made one, or one a
+document has since touched: given a dose, ended, documented) is never changed where it says something: an empty field is filled,
+and a field that says otherwise is left and the pair listed in confirmed_conflicts, with no file (the person said it).
 """
 import os, json, importlib.util
 from datetime import date, timedelta
@@ -45,7 +45,8 @@ def _same(col, have, new):
 class Replay:
     def __init__(self, con):
         self.con, self.flow = con, answers.Flow()
-        self.wrote = {}        # what this replay wrote: (kind, key), or ('area', the area's name) for symptoms -> [rowid]
+        self.wrote = {}        # what this replay wrote: (kind, key), or ('area', the area's name) for symptoms -> [(rowid, the row as written)]
+        self.before = {}       # a fact's row as the record had it before the flow said another: back when the flow's is taken back
         self.clashes = set()
 
     # ---------------------------------------------------------------- the entries, one at a time
@@ -58,19 +59,20 @@ class Replay:
 
     # ---------------------------------------------------------------- helpers
     def _mine(self, slot, table):
-        """The rows this replay wrote for the slot, taken out of the table to be written again. A row a document has documented since
-        is no longer the flow's own: it stays, and is forgotten here."""
-        for rowid in self.wrote.pop(slot, []):
-            if table in WITH_BASIS and (self.con.execute(f'SELECT basis FROM {table} WHERE rowid=?', (rowid,)).fetchone() or [None])[0] != 'reported': continue
-            self.con.execute(f'DELETE FROM {table} WHERE rowid=?', (rowid,))
+        """The rows this replay wrote for the slot, taken out of the table to be written again. A row that is no longer as it was
+        written (a document gave it a dose, ended it, documented it) is no longer the flow's own: it stays, and is forgotten here."""
+        for rowid, written in self.wrote.pop(slot, []):
+            now = self.con.execute(f'SELECT * FROM {table} WHERE rowid=?', (rowid,)).fetchone()
+            if now is not None and tuple(now) == tuple(written): self.con.execute(f'DELETE FROM {table} WHERE rowid=?', (rowid,))
 
     def _write(self, slot, table, values):
         cur = self.con.execute(f'INSERT INTO {table} VALUES ({",".join("?" * len(values))})', values)
-        self.wrote.setdefault(slot, []).append(cur.lastrowid)
+        self.wrote.setdefault(slot, []).append((cur.lastrowid, tuple(values)))
 
     def _fill(self, table, rowid, kind, topic, cols):
         """A row that isn't the flow's own: each empty column given a value is filled; one that says otherwise is left, and listed."""
         names_ = list(cols)
+        if not names_: return
         have = self.con.execute(f'SELECT {", ".join(chr(34) + c + chr(34) for c in names_)} FROM {table} WHERE rowid=?', (rowid,)).fetchone()
         for c, was in zip(names_, have):
             new = cols[c]
@@ -95,28 +97,36 @@ class Replay:
         self._mine(slot, 'treatments')
         if x is not None:
             f, about, unknown = x['fields'], x['approx'], lambda k: ('medication', key, k) in self.flow.unknown
-            others = sorted((r for r in con.execute("SELECT rowid, name, coalesce(start, ''), \"end\" FROM treatments WHERE kind IN ('span', 'undated')") if names.med_key(r[1]) == key), key=lambda r: r[2])
+            others = sorted((r for r in con.execute("SELECT rowid, name, coalesce(start, ''), \"end\", dose, how_often FROM treatments WHERE kind IN ('span', 'undated')")
+                             if names.med_key(r[1]) == key), key=lambda r: r[2])
+            # the courses the entry makes: one, or with dated changes of dose one before the first change and one from each. The dose
+            # before the first change told is what the entry had then; the changes may have been told in any order
             changes = sorted((c for c in x['changes'] if c.get('date')), key=lambda c: c['date'])
-            # the courses the entry makes: one, or with dated changes of dose one before each change and one from the last
-            doses = [changes[0].get('was') if changes else f['dose']] + [c.get('dose') for c in changes]
+            doses = [x['changes'][0].get('was') if changes else f['dose']] + [c.get('dose') for c in changes]
             if changes: doses[-1] = f['dose'] or doses[-1]      # a correction since the change is what it is now
             starts, ends = [f['start']] + [c['date'] for c in changes], [_day_before(c['date']) for c in changes] + [f['stop']]
             courses = list(zip(doses, starts, ends))
+            if changes and not courses[0][0] and not courses[0][1]: courses = courses[1:]     # nothing is known of the time before the change
+            gone = f['still'] == 'no' and not f['stop']      # no longer taken, and nobody knows since when
+            note = ' '.join(n for n in (f'Prescribed by {f["by"]}.' if f['by'] else None, f'Stopped: {f["why_stopped"]}.' if f['why_stopped'] else None,
+                                        'Dose unknown.' if not f['dose'] and unknown('dose') else None, 'No longer taken; when it stopped is not known.' if gone else None) if n) or None
             if others:
-                # the medicine is on file in a row that isn't the flow's: fill what is empty there; a dated change still ends that course
-                # and starts another, which is the flow's
-                last = others[-1]
-                self._fill('treatments', last[0], 'medication', last[1], {'dose': None if changes else f['dose'], 'how_often': f['how_often'], 'end': ends[0]})
+                # the medicine is on file in a row that isn't the flow's (hand-made, from a document, or one of the flow's a document has
+                # touched since): what is empty in its latest course is filled, and what the flow says is listed against it only when
+                # no course on file says the same. A dated change of dose still starts a course of the flow's own
+                last, at = others[-1], {'dose': 4, 'how_often': 5, 'end': 3}
+                want = {'dose': None if changes else f['dose'], 'how_often': f['how_often'], 'end': ends[0]}
+                self._fill('treatments', last[0], 'medication', last[1], {c: v for c, v in want.items() if v not in (None, '')
+                           and not any(r[at[c]] not in (None, '') and _same(c, r[at[c]], v) for r in others)})
+                if note: con.execute("UPDATE treatments SET note=? WHERE rowid=? AND coalesce(note, '')=''", (note, last[0]))
                 courses = courses[1:]
             nm = names.display('medication', key, f['name'])
             for i, (dose, start, end) in enumerate(courses):
                 first, final = i == 0 and not others, i == len(courses) - 1
-                gone = final and f['still'] == 'no' and not end      # no longer taken, and nobody knows since when
-                note = [f'Prescribed by {f["by"]}.' if f['by'] else None, f'Stopped: {f["why_stopped"]}.' if final and f['why_stopped'] else None,
-                        'Dose unknown.' if not dose and unknown('dose') else None, 'No longer taken; when it stopped is not known.' if gone else None]
-                self._write(slot, 'treatments', (f'{nm} {dose}' if dose else nm, names.grp(key), 'span' if start and not gone else 'undated', start, end,
-                            1 if first and not start and unknown('start') else 0, 1 if start and ('start' in about if i == 0 else 'changed' in about) else 0,
-                            1 if final and end and 'stop' in about else 0, 'reported', ' '.join(n for n in note if n) or None, dose, f['how_often'], None))
+                undated = not start or (final and gone)
+                self._write(slot, 'treatments', (f'{nm} {dose}' if dose else nm, names.grp(key), 'undated' if undated else 'span', start, end,
+                            1 if first and not start and unknown('start') else 0, 1 if start and ('start' in about if i == 0 and starts[0] == start else 'changed' in about) else 0,
+                            1 if final and end and 'stop' in about else 0, 'reported', note if final else (f'Prescribed by {f["by"]}.' if f['by'] else None), dose, f['how_often'], None))
         for (kind, k), e in list(self.flow.entries.items()):   # what it did is told of the course as it is now named
             if kind == 'effect' and k.split('|')[0] == key: self._effect(k, e)
 
@@ -157,15 +167,22 @@ class Replay:
 
     def _fact(self, key, x):
         """What the person says about themselves replaces what they said before and what a device holds; a fact a document states, or one
-        that was worked out, is left, and the pair listed when they differ."""
-        self._mine(('fact', key), 'profile_facts')
+        that was worked out, is left, and the pair listed when they differ. When the flow's fact is taken back, the row it replaced is
+        back as it was."""
+        slot, con = ('fact', key), self.con
+        self._mine(slot, 'profile_facts')
+        if key in self.before and not con.execute('SELECT 1 FROM profile_facts WHERE key=?', (key,)).fetchone():
+            con.execute('INSERT INTO profile_facts VALUES (?,?,?,?,?,?,?,?,?)', self.before[key])
         if x is None or not x['fields']['value']: return
         value = x['fields']['value']
-        row = self.con.execute('SELECT rowid, value, basis FROM profile_facts WHERE key=?', (key,)).fetchone()
+        row = con.execute('SELECT * FROM profile_facts WHERE key=?', (key,)).fetchone()
         if row and row[2] not in (None, 'reported', 'device'):
-            return self._fill('profile_facts', row[0], 'fact', answers.FACT_LABELS.get(key, key), {'value': value})
-        cur = self.con.execute('INSERT OR REPLACE INTO profile_facts VALUES (?,?,?,?,?,?,?,?,?)', (key, value, 'reported', 'You said', None, x['said'], None, None, None))
-        self.wrote[('fact', key)] = [cur.lastrowid]
+            rowid = con.execute('SELECT rowid FROM profile_facts WHERE key=?', (key,)).fetchone()[0]
+            return self._fill('profile_facts', rowid, 'fact', answers.FACT_LABELS.get(key, key), {'value': value})
+        if row: self.before.setdefault(key, tuple(row))
+        written = (key, value, 'reported', 'You said', None, x['said'], None, None, None)
+        cur = con.execute('INSERT OR REPLACE INTO profile_facts VALUES (?,?,?,?,?,?,?,?,?)', written)
+        self.wrote[slot] = [(cur.lastrowid, written)]
 
     # ---------------------------------------------------------------- symptoms, what treatments did, the lists, events
     def _symptoms(self, area_key):
@@ -226,12 +243,13 @@ def device_facts(con):
 
 
 def derive_events(con, flow):
-    """A line on the timeline for each condition the flow dates ("Diagnosed: Asthma", on its since) and each procedure with a date,
+    """A line on the timeline for each condition the flow dates and doesn't call a suspicion ("Diagnosed: Asthma", on its since) and each procedure with a date,
     unless that date already has an event that names it."""
     def add(when, category, title, name):
         if any(quotes.unaccented(name) in quotes.unaccented(r[0] or '') for r in con.execute('SELECT title FROM events WHERE date=?', (when,))): return
         con.execute('INSERT INTO events VALUES (?,?,?,?,?,?)', (when, category, title, None, None, 1))
     for x in flow.of('condition'):
-        if x['fields']['since']: add(x['fields']['since'], 'diagnosis', f'Diagnosed: {x["fields"]["name"]}', x['fields']['name'])
+        # (a condition that is the person's own suspicion was never diagnosed: it has no such line)
+        if x['fields']['since'] and x['fields']['basis'] != 'suspected': add(x['fields']['since'], 'diagnosis', f'Diagnosed: {x["fields"]["name"]}', x['fields']['name'])
     for x in flow.of('procedure'):
         if x['fields']['date']: add(x['fields']['date'], 'procedure', x['fields']['name'], x['fields']['name'])

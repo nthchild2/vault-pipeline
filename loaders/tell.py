@@ -184,6 +184,10 @@ def read(section_id, text_path, question, entry, saved):
             k = (x['kind'], ANS.key(x['kind'], x['fields']))
             if k not in lines: lines[k] = x; continue
             was = lines[k]   # read twice (a long text, read in parts): one proposal, the later reading filling what the earlier left empty
+            # but a change of dose with its date is a line of its own: adding it ends one course and starts another
+            if x['kind'] == 'medication' and x['fields'].get('changed') and x['fields'].get('dose') and was['fields'].get('dose') \
+               and ANS._agrees('medication', 'dose', x['fields']['dose'], was['fields']['dose']) != 'same':
+                lines[(*k, x['fields']['changed'])] = x; continue
             for f, v in x['fields'].items():
                 if was['fields'][f] is None and v is not None:
                     was['fields'][f] = v
