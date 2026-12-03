@@ -783,6 +783,38 @@ class IntakeAppend(unittest.TestCase):
         self.assertEqual({rel: digest(os.path.join(person, rel)) for rel in kept}, kept)
         self.assertEqual([f for f in os.listdir(person) if 'loading' in f], [])
 
+    def before_loads(self, person, wrote=None):
+        """Make her vault look as one built before loads were recorded: no load tables, the card's summary under its plain name, the path
+        of her export in _about, and (when wrote is given) the single zip's manifest beside the record, listing the card's files."""
+        con = sqlite3.connect(os.path.join(person, 'health.sqlite'))
+        con.executescript("DROP TABLE loads; DROP TABLE loaded_files; UPDATE cpap_str SET file='STR.edf'; DELETE FROM _about WHERE key='apple_export_date';"
+                          "INSERT OR REPLACE INTO _about VALUES ('apple_export', '/somewhere/originals/apple-health-2026-11-01.zip');")
+        con.commit(); con.close()
+        if wrote: make.write_json(os.path.join(person, 'record', 'originals-manifest.json'), dict(collections={}, loads=[], entries=[
+            dict(path='cpap/card/' + rel, bytes=n, sha256='0' * 64, modified='2026-09-05T08:00:00', collection='cpap-card') for rel, n in wrote['files'].items()]))
+
+    def test_vault_built_before_loads_is_backfilled(self):
+        for with_manifest in (True, False):
+            person = self.copy(); shutil.rmtree(os.path.join(person, 'originals'))
+            wrote = card.write(os.path.join(self.tmp.name, f'card-again{with_manifest}'), self.N[:5])
+            self.before_loads(person, wrote if with_manifest else None)
+            later = os.path.join(self.tmp.name, f'card-later{with_manifest}'); card.write(later, self.N)
+            r = self.run_intake(person, later, '--json'); self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            db = self.db(person)
+            self.assertEqual(db.execute('SELECT kind, first, last FROM loads ORDER BY id').fetchall(),
+                             [('apple', '2026-04-30', '2026-10-31'), ('cpap', self.N[0], self.N[4]), ('cpap', self.N[5] if with_manifest else self.N[0], self.N[7])], with_manifest)
+            self.assertEqual(db.execute("SELECT value FROM _about WHERE key='apple_export_date'").fetchone(), ('2026-11-01',))
+            fresh = os.path.join(self.tmp.name, 'p', f'fresh{with_manifest}'); os.makedirs(fresh)
+            self.assertEqual(self.run_intake(fresh, later, '--tz', make.HOME_TZ, '--quiet').returncode, 0)
+            a, b = fingerprint(os.path.join(person, 'health.sqlite')), fingerprint(os.path.join(fresh, 'health.sqlite'))
+            # the nights she had are there once. Files read again without a manifest get new session ids, so their detail is compared without them
+            for t in ('cpap_events', 'cpap_str', 'cpap_files') + (('cpap_pld',) if with_manifest else ()): self.assertEqual(a[t], b[t], (t, with_manifest))
+            detail = 'SELECT s.file, p.t, p.MaskPress, p.Leak FROM cpap_pld p JOIN cpap_sessions s ON s.id=p.session_id ORDER BY 1, 2'
+            self.assertEqual(db.execute(detail).fetchall(), self.db(fresh).execute(detail).fetchall())
+            self.assertEqual(db.execute('SELECT count(*), count(DISTINCT file) FROM cpap_sessions').fetchone(), (16, 16))
+            if with_manifest:   # with the sizes known, the nights she had were not read again
+                self.assertEqual(db.execute("SELECT count(*) FROM loaded_files WHERE load_id=(SELECT max(id) FROM loads)").fetchone()[0], 3 * 4)
+
     def test_older_cards_and_summary_copies_given_together(self):
         """Several cards and a folder of earlier summary copies in one go: each card's files come in, oldest first, and the copies fill the days no card holds."""
         t = os.path.join(self.tmp.name, 'together'); os.makedirs(t)

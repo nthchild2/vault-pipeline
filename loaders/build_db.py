@@ -378,6 +378,36 @@ def new_load(kind, name, size, sha):
 def end_load(load, first, last, added):
     if not added: con.execute('DELETE FROM loads WHERE id=?', (load,)); return
     con.execute('UPDATE loads SET first=?, last=?, added=? WHERE id=?', (first, last, added, load))
+def backfill_loads():
+    """A vault built before loads were recorded is given its load table from what it holds: one load for each export in it, dated when the
+    vault was built, and the size of every session file of the CPAP card from the manifest of the zip of originals, when that is beside the
+    record. With the sizes known, the next copy of the card is read only for what is new; without them, a file the vault already holds is
+    read again in place of the one it has."""
+    if con.execute('SELECT 1 FROM loads LIMIT 1').fetchone(): return
+    about = dict(con.execute('SELECT key, value FROM _about')) if is_table('_about') else {}
+    built = about.get('built'); span = lambda t, c: con.execute(f'SELECT min(substr("{c}",1,10)), max(substr("{c}",1,10)), count(*) FROM "{t}"').fetchone()
+    def put(kind, name, first, last, n):
+        return con.execute('INSERT INTO loads (kind, name, loaded, first, last, added) VALUES (?,?,?,?,?,?)', (kind, name, built, first, last, n)).lastrowid
+    if is_table('records') and con.execute('SELECT 1 FROM records LIMIT 1').fetchone():
+        name = os.path.basename(about.get('apple_export') or '') or None; put('apple', name, *span('records', 'start'))
+        day = re.search(r'(\d{4}-\d{2}-\d{2})', name or '')
+        if 'apple_export_date' not in about and day: meta('apple_export_date', day.group(1))
+    if is_table('cpap_sessions') and con.execute('SELECT 1 FROM cpap_sessions LIMIT 1').fetchone():
+        if 'file' in cols_of('cpap_str'):   # the latest copy of the daily summary takes the name every copy has now: STR-<its last day>.edf
+            last = con.execute("SELECT max(date) FROM cpap_str WHERE file='STR.edf'").fetchone()[0]
+            if last: con.execute("UPDATE cpap_str SET file=? WHERE file='STR.edf'", (f'STR-{last}.edf',))
+        load = put('cpap', os.path.basename(about.get('cpap_card') or '') or None, *span('cpap_sessions', 'night'))
+        mp = os.path.join(REC, 'originals-manifest.json')
+        if os.path.exists(mp):
+            files = [(e['path'][len('cpap/card/'):], e['bytes']) for e in json.load(open(mp, encoding='utf-8')).get('entries', [])
+                     if e['path'].startswith('cpap/card/DATALOG/') and e['path'].endswith('.edf') and not e.get('as')]
+            have = {r[0] for r in con.execute('SELECT file FROM cpap_sessions UNION SELECT session_file FROM cpap_events')}
+            con.executemany('INSERT OR IGNORE INTO loaded_files VALUES (?,?,?,?)', [('cpap', rel, b, load) for rel, b in files if os.path.basename(rel) in have])
+    if is_table('fit_samples') and con.execute('SELECT 1 FROM fit_samples LIMIT 1').fetchone():
+        put('fit', os.path.basename(about.get('fit_export') or '') or None, *span('fit_samples', 'start'))
+    log('loads: this vault was built before loads were recorded;', con.execute('SELECT count(*) FROM loads').fetchone()[0], 'written from what it holds,',
+        con.execute('SELECT count(*) FROM loaded_files').fetchone()[0], 'card files with their size')
+
 def given(key):
     """The files given to this build for one kind of export (VAULT_GIVEN_CPAP and the like, set by loaders/intake.py), oldest first."""
     return [p for p in os.environ.get(key, '').split(os.pathsep) if p]
@@ -506,12 +536,14 @@ def add_card(card):
     newest = max((copy_last(r[0]) for r in con.execute('SELECT DISTINCT file FROM cpap_str').fetchall()), default='')   # before this copy
     sid = (con.execute('SELECT max(id) FROM cpap_sessions').fetchone()[0] or 0) + 1; nights = set(); added = 0
     root = os.path.join(card, 'DATALOG')
+    held = {r[0] for r in con.execute('SELECT file FROM cpap_sessions UNION SELECT session_file FROM cpap_events')}   # session files the vault has rows from
     for k, day in enumerate(sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))) if os.path.isdir(root) else []):
         night = f'{day[:4]}-{day[4:6]}-{day[6:]}'
         for p in sorted(glob.glob(os.path.join(root, day, '*.edf'))):
             rel = f'DATALOG/{day}/{os.path.basename(p)}'; b = os.path.getsize(p); had = seen('cpap', rel)
             if had == b: continue
             if had is not None: drop_session_file(os.path.basename(p)); log('cpap', rel, 'has grown from', had, 'to', b, 'bytes: loaded again')
+            elif os.path.basename(p) in held: drop_session_file(os.path.basename(p))   # in the vault from before sizes were kept: read again in its place
             sid = add_session_file(p, night, sid)
             con.execute('INSERT OR REPLACE INTO loaded_files VALUES (?,?,?,?)', ('cpap', rel, b, load)); nights.add(night); added += 1
         if k % 50 == 0: log('cpap', night)
@@ -1540,7 +1572,7 @@ def name_modules():
 GIVEN_CPAP = (given('VAULT_GIVEN_CPAP') + given('VAULT_GIVEN_CPAP_EARLIER') or [None])[0]   # a card, or copies of its summary, given to this build
 NEEDS = {'apple': (given('VAULT_GIVEN_APPLE') or [None])[-1], 'cpap': GIVEN_CPAP, 'fit': (given('VAULT_GIVEN_FIT') or [None])[-1], 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
 meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
-load_tables()   # every vault says what was loaded into it, even when that is nothing
+load_tables(); backfill_loads(); con.commit()   # every vault says what was loaded into it, even when that is nothing
 con.execute("DELETE FROM _about WHERE key IN ('apple_export', 'cpap_card', 'fit_export')")   # paths to exports, from when they were read from the person's folder
 merge_duplicates(); con.commit()   # a vault built before the merge: its tables take the merged shape before any stage writes to them
 for st_ in STAGES:
