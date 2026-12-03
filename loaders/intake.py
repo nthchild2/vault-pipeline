@@ -26,8 +26,10 @@ none of the above is reported and left out.
 import os, sys, json, shutil, zipfile, subprocess, collections, re, datetime as dt
 
 CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# in order: spo2/agg.py matches the export's blood oxygen readings to what ah/all.py and cpap/full.py wrote
-SCRIPTS = ['pipeline/ah/all.py', 'pipeline/ah/ecg.py', 'pipeline/ah/routes.py', 'pipeline/cpap/str.py', 'pipeline/cpap/full.py', 'pipeline/spo2/agg.py', 'pipeline/img/us2jpg.py']
+# in order. The exports go into the vault first; the summaries are worked out from the vault (spo2/agg.py matches the blood oxygen
+# readings to what ah/all.py and cpap/full.py wrote); then the record is built from the summaries and loaded
+STEPS = [('loaders/build_db.py', 'load'), ('pipeline/ah/all.py',), ('pipeline/ah/ecg.py',), ('pipeline/ah/routes.py',), ('pipeline/cpap/str.py',), ('pipeline/cpap/full.py',),
+         ('pipeline/spo2/agg.py',), ('pipeline/img/us2jpg.py',), ('pipeline/build2.py',), ('loaders/build_db.py', 'record')]
 
 
 def members(path):
@@ -221,9 +223,9 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
     env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
     env['VAULT_HOME'] = person
     out = subprocess.DEVNULL if quiet else (sys.stderr if to_stderr else None)
-    for script in SCRIPTS + ['pipeline/build2.py', 'loaders/build_db.py']:
-        if not quiet: print(f'Running {script}', file=sys.stderr if to_stderr else sys.stdout, flush=True)
-        subprocess.run([sys.executable, '-I', os.path.join(CODE, script)], env=env, cwd=person, check=True, stdout=out)
+    for script, *args in STEPS:
+        if not quiet: print(f'Running {script}', *args, file=sys.stderr if to_stderr else sys.stdout, flush=True)
+        subprocess.run([sys.executable, '-I', os.path.join(CODE, script), *args], env=env, cwd=person, check=True, stdout=out)
     return dict(vault=os.path.join(person, 'health.sqlite'), read=read, left_out=left_out, home_time_zone=src['home_time_zone'])
 
 

@@ -16,6 +16,9 @@
 !/catalogue/*.json
 # the test vault: a made-up person, written by code, and its tests
 !/testvault/*.py
+# the summary scripts as they were when they read the original files, kept for the tests to compare with
+!/testvault/reference/*.py
+!/testvault/reference/README.md
 
 # never: the record (profile, treatments, timeline, readings), the vault, previews, and anything Python caches
 /record/

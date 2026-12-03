@@ -41,6 +41,38 @@ def fingerprint(path):
     return out
 
 
+def read_json(path):
+    with open(path, encoding='utf-8') as f: return json.load(f)
+
+
+def reference(script, card=None, apple=None, work=None):
+    """What a summary script gave when it read the original files: the scripts kept in testvault/reference/, run on a card folder or an
+    export zip. work: files other summaries wrote, which this one reads ({'ah/all.json': …})."""
+    with tempfile.TemporaryDirectory() as t:
+        src = dict(originals=t, home_time_zone=make.HOME_TZ)
+        if card: src['cpap'] = card   # a full path: joined to the folder of originals it stays itself
+        if apple: src.update(apple_health='apple_health_export', apple_health_zip=apple)
+        make.write_json(os.path.join(t, 'record', 'sources.json'), src)
+        for rel, value in (work or {}).items(): make.write_json(os.path.join(t, 'pipeline', rel), value)
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
+        subprocess.run([sys.executable, '-I', os.path.join(HERE, 'reference', script), os.path.join(t, 'out.json')], env={**env, 'VAULT_HOME': t}, cwd=t, check=True,
+                       stdout=subprocess.DEVNULL)
+        return read_json(os.path.join(t, 'out.json'))
+
+
+def differences(a, b, at='', tol=1e-6):
+    """Where two summaries differ, as a list of places: same shape, same text, numbers equal to rounding."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = [f'{at}/{k}: only in one' for k in sorted(set(a) ^ set(b))]
+        return out + [d for k in sorted(set(a) & set(b)) for d in differences(a[k], b[k], f'{at}/{k}', tol)]
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b): return [f'{at}: {len(a)} items against {len(b)}']
+        return [d for i, (x, y) in enumerate(zip(a, b)) for d in differences(x, y, f'{at}[{i}]', tol)]
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return [] if abs(a - b) <= tol * max(1.0, abs(a), abs(b)) else [f'{at}: {a} against {b}']
+    return [] if a == b else [f'{at}: {a!r} against {b!r}']
+
+
 class Vaults(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -315,6 +347,41 @@ class Card(unittest.TestCase):
         self.assertEqual(a, b)
         short, _ = card.night_files('2026-09-03', short=True)
         self.assertLess(len(short['20260903_230000_PLD.edf']), len(a['20260903_230000_PLD.edf']))
+
+
+class SummariesFromVault(unittest.TestCase):
+    """The summaries in pipeline/ are worked out from the vault, and equal what the same scripts gave when they read the original files."""
+    NIGHTS = ['2026-09-%02d' % d for d in range(10, 17)]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='vault-test-'); os.environ['QUIET'] = '1'
+        cls.card = os.path.join(cls.tmp.name, 'card'); card.write(cls.card, cls.NIGHTS)
+        cls.person = os.path.dirname(make.make(os.path.join(cls.tmp.name, 'p'), extra=[cls.card]))
+        cls.plain = os.path.dirname(make.make(os.path.join(cls.tmp.name, 'plain'), new=True))   # no CPAP card
+        shutil.rmtree(os.path.join(cls.person, 'originals'))   # from here on, nothing original is on disk
+
+    @classmethod
+    def tearDownClass(cls): cls.tmp.cleanup()
+
+    def summary(self, script, rel, person=None):
+        person = person or self.person
+        make.run(person, script)
+        return read_json(os.path.join(person, 'pipeline', rel))
+
+    def test_str_from_vault(self):
+        want = [{k: v for k, v in day.items() if not k.startswith('Crc')} for day in reference('cpap_str.py', card=self.card)]
+        got = self.summary('pipeline/cpap/str.py', 'cpap/str.json')
+        self.assertEqual(len(got), len(want)); self.assertEqual(differences(got, want), [])
+
+    def test_nights_from_vault(self):
+        want = reference('cpap_full.py', card=self.card)
+        got = self.summary('pipeline/cpap/full.py', 'cpap/nights2.json')
+        self.assertEqual(sorted(got), self.NIGHTS); self.assertEqual(differences(got, want), [])
+
+    def test_no_cpap_writes_empty(self):
+        self.assertEqual(self.summary('pipeline/cpap/str.py', 'cpap/str.json', self.plain), [])
+        self.assertEqual(self.summary('pipeline/cpap/full.py', 'cpap/nights2.json', self.plain), {})
 
 
 class BloodOxygen(unittest.TestCase):

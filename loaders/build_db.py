@@ -2,7 +2,11 @@
 """Build health.sqlite from a person's original files, in the folder that the record's sources.json names.
 
 Usage:  python3 -I build_db.py [stage ...]
+        python3 -I build_db.py load [apple] [cpap] [fit]    only the stages that read a person's exports, then every time's universal form
+        python3 -I build_db.py record                       only the stages that read the record and the files worked out in pipeline/
 Stages: apple cpap fit record docfacts chats archive sources fts   (default: all, in that order)
+A build runs in those two parts with the summary scripts between them (loaders/intake.py does this): the summaries in pipeline/ are
+worked out from what the first part put in the vault, and the record stages read the summaries.
         cpap_earlier   merges older copies of the CPAP daily summary and settings; runs with cpap, or on its own
         apple_earlier  loads records only an earlier Apple Health export has; runs with apple, or on its own
 
@@ -38,7 +42,9 @@ def work(*path, empty):   # a file the pipeline worked out; one that isn't there
 HOME_TZ = SRC['home_time_zone']   # the home time zone: local clock times are in it, and sources that keep clock time only (CPAP, photos) are read with it
 IMPORTED = in_originals('personal_database_import')   # the checked copy of what the personal database prepared
 CPAP_EARLIER = in_originals('cpap_earlier')   # older copies of the card's daily summary file, named STR-<date copied>.edf
-STAGES = sys.argv[1:] or ['apple', 'cpap', 'fit', 'record', 'docfacts', 'kept', 'imported', 'archive', 'sources', 'fts']
+LOAD, RECORD = ['apple', 'cpap', 'fit'], ['record', 'docfacts', 'kept', 'imported', 'archive', 'sources', 'fts']
+PART = sys.argv[1] if sys.argv[1:2] in (['load'], ['record']) else None   # one part of a build, or (None) the stages named, or all of them
+STAGES = (sys.argv[2:] or LOAD) if PART == 'load' else RECORD if PART == 'record' else (sys.argv[1:] or LOAD + RECORD)
 
 con = sqlite3.connect(DB)
 con.execute('PRAGMA journal_mode=WAL'); con.execute('PRAGMA synchronous=OFF')
@@ -1305,6 +1311,8 @@ merge_duplicates(); con.commit()   # a vault built before the merge, or by a run
 if 'times' not in STAGES: log('stage', 'times'); load_times(); con.commit()   # every build ends by giving each time its universal form
 old_names(); con.commit()   # the names the tables had before the merge, as views, for readers that still use them
 name_modules(); con.commit()   # which optional modules this vault has
+if PART == 'load':   # the first part of a build: the summaries and the record stages follow, and readers keep waiting
+    con.execute('PRAGMA wal_checkpoint(TRUNCATE)'); con.close(); log('loaded', DB); sys.exit()
 meta('built', dt.datetime.now().isoformat(timespec='seconds')); meta('build_state', 'done'); con.commit()
 con.execute('PRAGMA wal_checkpoint(TRUNCATE)'); con.execute('VACUUM'); con.close()
 log('done', DB, round(os.path.getsize(DB) / 1e6), 'MB')
