@@ -10,11 +10,12 @@ The repository is the `health-data` folder, which sits inside the folder of orig
 
 | Path | What it is | In the repository |
 |---|---|---|
-| `loaders/build_db.py` | Builds `health.sqlite` in stages, one per source | Yes |
-| `loaders/intake.py` | Takes a person's exports and builds their vault in a folder of their own | Yes |
-| `loaders/archive.py` | Packs the originals into zip files and verifies every file by SHA-256 | Yes |
+| `loaders/build_db.py` | Loads what a person gives into `health.sqlite`, adding to what it holds, and loads their record | Yes |
+| `loaders/intake.py` | Takes a person's exports and builds their vault in a folder of their own, or adds to the vault that is there | Yes |
+| `loaders/archive.py` | Keeps the originals: in one zip that holds each file once, or in a zip per collection, every file verified by SHA-256 | Yes |
 | `pipeline/build2.py` | Writes the record file (`core.json`) and the document list that `build_db.py` loads | Yes |
-| `pipeline/originals.py` | Where a person's originals are, from `sources.json`, for the scripts below | Yes |
+| `pipeline/originals.py` | The person's folder and their record's `sources.json`, for the scripts below | Yes |
+| `pipeline/vault.py` | The person's vault, read-only, for the summary scripts | Yes |
 | `pipeline/ah`, `cpap`, `spo2`, `watch` | Read the Apple Health export and the CPAP card into the files `build2.py` uses | Scripts only |
 | `pipeline/labs`, `extract` | Read lab values and facts out of document text | Scripts only |
 | `catalogue` | The lab catalogue: standard panels and tests, and the names reports print for them. Holds no one's data | Reference data |
@@ -30,7 +31,7 @@ Nothing about the person is written in the code. The scripts read it from `recor
 
 | File | Holds |
 |---|---|
-| `sources.json` | The folder of originals, the home time zone, where each source is inside that folder, and what goes into each archive |
+| `sources.json` | The home time zone, the folder of originals (scans and documents are read from it), and `originals_zip`: the one zip that keeps every original, if the person has one. It does not say where an export is: the vault holds what was read |
 | `person.json` | The profile, each fact with where it comes from |
 | `labs.json` | The lab reports on file with their sample dates, values read by hand, corrections, and the calculated labs with their limits |
 | `base.json` | The record as it first stood: follow-ups, timeline, conditions, studies and curated lab values. Optional: a new record has none |
@@ -54,9 +55,27 @@ If text in the record quotes a number from a source that has no data, the build 
 python3 -I loaders/intake.py /path/to/their/folder export.zip
 ```
 
-`intake.py` takes the files a person gives and builds their vault in a folder of their own, with nothing set up by hand. It recognises each file by what is inside it: the zip the Health app makes ("Export All Health Data"), a copy of a ResMed CPAP card (a folder or a zip), and a Google Takeout that holds Google Fit. Anything else is reported and left out. Each file is kept as given in the person's `originals/`; the Apple export is read straight from its zip, and only a zipped CPAP card is also unpacked, since its files are read in place. The home time zone is the one their watch or phone named most often, or `--tz`. The record's `sources.json` is written for them, and any other record files already in their folder are kept. The vault is `<their folder>/health.sqlite`; open it in Bitácora with `VAULT_DB`.
+`intake.py` takes the files a person gives and builds their vault in a folder of their own, with nothing set up by hand. It recognises each file by what is inside it: the zip the Health app makes ("Export All Health Data"), a copy of a ResMed CPAP card (a folder or a zip), copies of the card's daily summary kept from earlier, and a Google Takeout that holds Google Fit. Anything else is reported and left out. The home time zone is the one their watch or phone named most often, or `--tz`. The vault is `<their folder>/health.sqlite`; open it in Bitácora with `VAULT_DB`.
 
-Every script takes the person's folder from `VAULT_HOME`: their record, the files worked out from their originals, previews and vault. Without it, that folder is this repository's own, as for the first vault. Running `intake.py` again with a later Apple export keeps it beside the earlier one, under its own export date, and rebuilds from the latest.
+Every script takes the person's folder from `VAULT_HOME`: their record, the files worked out in `pipeline/`, previews and vault. Without it, that folder is this repository's own.
+
+## Adding to a vault
+
+```bash
+python3 -I loaders/intake.py /path/to/their/folder "/Volumes/NO NAME"
+```
+
+The same command, given a folder that already holds a vault, adds what is new. Nothing that was read earlier needs to be on disk: the vault is the base, and an original is read once, when it is given.
+
+- **A CPAP card copy** adds the session files the vault lacks, told by name and size (a file that has grown since the last copy is read again in its place), merges the daily summary day by day, and keeps the earlier version of a settings file that changed.
+- **An Apple Health export** is loaded whole, since every export holds the whole history. Records the vault held and the export does not (Apple replaces dense samples with averages after some months) move to `records_earlier` with their metadata and beats; workouts, ECGs, routes and activity summaries the export no longer holds stay where they are.
+- **A Google Takeout** adds what the vault lacks and takes nothing away.
+
+The run works on a copy of the vault (`health.sqlite.loading`) and replaces the vault only when every step has run. A step that stops leaves the vault and the files in `pipeline/` exactly as they were, and the answer names what could not be read. The table `loads` says what was loaded and when, and `loaded_files` the size of each card file. A vault built before loads were recorded gets both from what it holds, on its first run.
+
+What was given is then kept. With `originals_zip` set in `sources.json`, it goes into that one zip (`loaders/archive.py add`): each file once, a file that changed between copies under a dated path, every new member read back against its SHA-256, and the zip's manifest copied to `record/originals-manifest.json`. A given file that lies inside the person's folder then goes to the Trash; one given from elsewhere, such as a mounted card, is left alone. Appending to a zip kept in a cloud folder downloads it and uploads it again whole. Without `originals_zip`, the given files are copied into the person's `originals/`.
+
+To build a vault from nothing, put each load back in order with `python3 -I loaders/archive.py restore <load id> <folder>` and give the folders to `intake.py`.
 
 ## A new lab report
 
@@ -86,7 +105,9 @@ python3 -I pipeline/build2.py
 python3 -I loaders/build_db.py
 ```
 
-`build_db.py` takes stage names to rebuild one source on its own, for example `python3 -I loaders/build_db.py cpap`. Every build ends with the `times` stage, which gives each time of day a universal time and puts trips on the clock of the place where they happened.
+A build has two parts, with the summary scripts between them, and `intake.py` runs them in order: `build_db.py load` puts what was given into the vault, the scripts in `pipeline/` work their summaries out from the vault, `build2.py` writes the record file, and `build_db.py record` loads the record. `build_db.py` followed by stage names runs just those, for example `python3 -I loaders/build_db.py record sources fts` after an edit to the record. The stages that read an export (`apple`, `cpap`, `fit`) do nothing unless `intake.py` gave them one. Every build ends with the `times` stage, which gives each time of day a universal time and puts trips on the clock of the place where they happened.
+
+`build_db.py` writes only to the vault of the folder `VAULT_HOME` names. It does not read `VAULT_DB`, which is Bitácora's name for the vault it shows.
 
 ```bash
 python3 -I loaders/archive.py verify
@@ -111,18 +132,17 @@ python3 -I testvault/make.py /tmp/elena
 - ID documents, bank and payment details, and amounts are left out.
 - Where two sources disagree, both are kept.
 
-## The scripts that read the originals
+## The summaries
 
-The scripts in `pipeline/ah`, `pipeline/cpap`, `pipeline/spo2` and `pipeline/img` find a person's originals through `pipeline/originals.py`, which reads `sources.json` as the builders do. Each writes its usual file in `pipeline/` (or the path given as its argument), and a person without that source gets an empty file:
+The scripts in `pipeline/ah`, `pipeline/cpap` and `pipeline/spo2` work out, from the vault (`pipeline/vault.py`), the summaries the record's text quotes. Each writes its usual file in `pipeline/` (or the path given as its argument), and a person without that source gets an empty file. They read no original: the scripts as they were when they did are kept in `testvault/reference/`, and the tests compare the two.
 
 ```bash
 python3 -I pipeline/ah/all.py
 ```
 
-- `ah/all.py`, `ah/ecg.py`, `ah/routes.py`: daily values, ECGs and workout routes from the Apple Health export, read from its folder or, when that is gone, from `apple_health_zip`.
-- `cpap/str.py` and `cpap/full.py`: the CPAP card's daily summary and each night's summary, including the pressure delivered (`d50`, `d95`) beside the pressure at the mask (`p50`, `p95`). The card has to be a folder; unpack it from the archive first if it is only there.
-- `spo2/agg.py`: the blood oxygen summary that the record's text quotes (`{spo2 n}`, `{spo2 asleep.med}` and the rest). It reads every reading in the Apple Health export and matches each to the sleep the watch recorded (`ah/all.json`) and to the time on the CPAP mask (`cpap/nights2.json`), so it runs after `ah/all.py` and `cpap/full.py`. `build2.py` stops when the summary and `ah/all.json` come from different exports, as they do after a build by hand that skipped this script.
-- `img/us2jpg.py`: previews for the ultrasound and X-ray folders that match `scan_folder_pattern`.
-- `cpap/datalog.py` reads the card too, but nothing reads what it writes.
+- `ah/all.py`, `ah/ecg.py`, `ah/routes.py`: daily values, ECGs and workout routes from the Apple Health tables. Days, nights and hours are on the home clock, taken from each record's universal time, since the vault's own clock columns follow the person on trips.
+- `cpap/str.py` and `cpap/full.py`: the CPAP's daily summary (the days of the most recent copy of the card, in order) and each night's summary, including the pressure delivered (`d50`, `d95`) beside the pressure at the mask (`p50`, `p95`).
+- `spo2/agg.py`: the blood oxygen summary (`{spo2 n}`, `{spo2 asleep.med}` and the rest). It matches every reading to the sleep the watch recorded (`ah/all.json`) and to the time on the CPAP mask (`cpap/nights2.json`), so it runs after `ah/all.py` and `cpap/full.py`.
+- `img/us2jpg.py` still reads original files: it makes previews from the ultrasound and X-ray folders that match `scan_folder_pattern`.
 
 `pipeline/watch` still works from the retired dashboard's files, so it is not run. Nothing reads what it wrote (`watch/bystage.json`, which `build2.py` copies into `core.json`): Bitácora works out breathing events by sleep stage from the vault itself.
