@@ -670,6 +670,70 @@ class AppleAppend(unittest.TestCase):
             self.assertFalse(cols & {'record_id', 'workout_id', 'corr_id'}, t)
 
 
+def takeout(path, days, sessions, beats, track=None):
+    """A small made-up Google Takeout with Fit in it: daily step totals, sessions (name, start hour UTC on 1 March 2026), heart-rate readings
+    (seconds after 1 March 2026 13:00 UTC, bpm), and optionally the recorded track of one session."""
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('Takeout/Fit/Daily activity metrics/Daily activity metrics.csv', 'Date,Step count\n' + ''.join(f'{d},{n}\n' for d, n in days))
+        for name, hour in sessions:
+            z.writestr(f'Takeout/Fit/All Sessions/2026-03-01T{hour - 5:02d}_00_00-05_00_{name.upper()}.json', json.dumps(dict(
+                fitnessActivity=name, startTime=f'2026-03-01T{hour:02d}:00:00Z', endTime=f'2026-03-01T{hour:02d}:30:00Z', aggregate=[dict(metricName='com.google.step_count.delta', intValue=3000)])))
+        t0 = 1772370000
+        z.writestr('Takeout/Fit/All Data/raw_com.google.heart_rate.bpm_watch.json', json.dumps({'Data Source': 'raw:com.google.heart_rate.bpm:com.app:watch', 'Data Points': [
+            dict(fitValue=[dict(value=dict(fpVal=bpm))], dataTypeName='com.google.heart_rate.bpm', startTimeNanos=str((t0 + s) * 10**9), endTimeNanos=str((t0 + s) * 10**9),
+                 modifiedTimeMillis=str((t0 + s) * 1000)) for s, bpm in beats]}))
+        if track:
+            name, hour = track
+            point = lambda m: (f'<Trackpoint><Time>2026-03-01T{hour:02d}:{m:02d}:00Z</Time><Position><LatitudeDegrees>4.6{m}</LatitudeDegrees>'
+                               f'<LongitudeDegrees>-74.0{m}</LongitudeDegrees></Position></Trackpoint>')
+            z.writestr(f'Takeout/Fit/Activities/2026-03-01T{hour - 5:02d}_00_00-05_00_{name.upper()}.tcx',
+                       f'<TrainingCenterDatabase><Activities><Activity Sport="Walking"><Id>2026-03-01T{hour:02d}:00:00Z</Id><Lap StartTime="2026-03-01T{hour:02d}:00:00Z">'
+                       f'<TotalTimeSeconds>1800</TotalTimeSeconds><DistanceMeters>2000</DistanceMeters><Track>{point(0)}{point(10)}</Track></Lap></Activity></Activities></TrainingCenterDatabase>')
+    return path
+
+
+class FitAppend(unittest.TestCase):
+    """A Google Takeout adds to the vault what it lacks and never takes anything away. The earlier Takeout is deleted before the next is given."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='vault-test-'); os.environ['QUIET'] = '1'
+        t = cls.tmp.name; make.copy_code(os.path.join(t, 'code')); cls.count = 0
+        cls.first = takeout(os.path.join(t, 'first.zip'), [('2026-03-01', 4000), ('2026-03-02', 5000)], [('walking', 13)], [(0, 61), (60, 64)], track=('walking', 13))
+        # later, Fit no longer lists the walk or the first reading; a run, a third reading and a third day are new, and a day's total was corrected
+        cls.later = takeout(os.path.join(t, 'later.zip'), [('2026-03-01', 4000), ('2026-03-02', 5200), ('2026-03-03', 6000)], [('running', 20)], [(60, 64), (120, 70)])
+
+    @classmethod
+    def tearDownClass(cls): cls.tmp.cleanup()
+
+    def person(self, *takeouts):
+        type(self).count += 1; person = os.path.join(self.tmp.name, f'person{self.count}'); os.makedirs(person)
+        for e in takeouts:
+            given = os.path.join(self.tmp.name, 'takeout.zip'); shutil.copy(e, given)
+            try: make.run(person, 'loaders/intake.py', person, given, '--tz', make.HOME_TZ, '--quiet')
+            finally:
+                os.remove(given); shutil.rmtree(os.path.join(person, 'originals'), ignore_errors=True)
+        con = sqlite3.connect(f'file:{os.path.join(person, "health.sqlite")}?mode=ro', uri=True); self.addCleanup(con.close); return con
+
+    def test_second_takeout_adds_only_new_rows(self):
+        db = self.person(self.first, self.later)
+        self.assertEqual(db.execute('SELECT v1 FROM fit_samples ORDER BY start_ns').fetchall(), [(61.0,), (64.0,), (70.0,)])
+        self.assertEqual(db.execute('SELECT name, readings FROM fit_sources').fetchall(), [('raw:com.google.heart_rate.bpm:com.app:watch', 3)])
+        self.assertEqual(db.execute('SELECT count(*) FROM fit_samples s JOIN fit_sources f ON f.id=s.source_id').fetchone()[0], 3)
+        self.assertEqual(db.execute('SELECT activity FROM fit_sessions ORDER BY start_utc').fetchall(), [('walking',), ('running',)])
+        self.assertEqual(db.execute('SELECT day, value FROM fit_daily ORDER BY day').fetchall(), [('2026-03-01', 4000.0), ('2026-03-02', 5200.0), ('2026-03-03', 6000.0)])
+        # the walk's track is still tied to the walk, whatever id the walk has now
+        tied = 'SELECT s.activity, l.points, count(*) FROM fit_track_points p JOIN fit_sessions s ON s.id=p.session_id JOIN fit_track_laps l ON l.id=p.lap_id WHERE l.session_id=s.id'
+        self.assertEqual(db.execute(tied).fetchone(), ('walking', 2, 2))
+        self.assertEqual(db.execute("SELECT count(*) FROM loads WHERE kind='fit'").fetchone()[0], 2)
+
+    def test_same_takeout_twice(self):
+        two = self.person(self.first, self.first); one = self.person(self.first)
+        for t in ('fit_samples', 'fit_sessions', 'fit_track_laps', 'fit_track_points', 'fit_daily', 'fit_sources'):
+            self.assertEqual(two.execute(f'SELECT count(*) FROM {t}').fetchone(), one.execute(f'SELECT count(*) FROM {t}').fetchone(), t)
+        self.assertEqual(two.execute("SELECT count(*) FROM loads WHERE kind='fit'").fetchone()[0], 1)
+
+
 class BloodOxygen(unittest.TestCase):
     """pipeline/spo2/agg.py: every blood oxygen reading in the export, matched to watch sleep (ah/all.json) and CPAP mask time (cpap/nights2.json)."""
 

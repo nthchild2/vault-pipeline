@@ -189,7 +189,7 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
     src = json.load(open(sp, encoding='utf-8')) if os.path.exists(sp) else {}
     src['originals'] = home
     read, left_out, zone = [], [], None
-    given_apple = None   # the export given to this run, if one was
+    given_apple = given_fit = None   # the Apple Health export and the Takeout given to this run, if they were
     cards, copies = [], []   # handled after the loop: the card read in place is the one whose summary reaches the latest night
     for p in paths:
         p = os.path.abspath(p); kind, top = recognise(p)
@@ -214,6 +214,7 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
             if os.path.isdir(p):
                 left_out.append(f'{os.path.basename(p)}: a Google Takeout folder; give it as the zip Takeout made'); continue
             keep(p, os.path.join(home, name)); src['google_fit_zip'] = name
+            given_fit = p
             read.append('Google Fit, from a Google Takeout')
         else:
             left_out.append(f'{os.path.basename(p)}: {NOT_ONE}')
@@ -232,6 +233,7 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
     # what this run was given, for the loaders: each card (oldest first), and the folder of earlier summary copies if any came with them
     env['VAULT_GIVEN_CPAP'] = os.pathsep.join(given_cards)
     env['VAULT_GIVEN_APPLE'] = given_apple or ''
+    env['VAULT_GIVEN_FIT'] = given_fit or ''
     env['VAULT_GIVEN_CPAP_EARLIER'] = os.path.join(home, 'cpap-earlier') if copies and os.path.isdir(os.path.join(home, 'cpap-earlier')) else ''
     out = subprocess.DEVNULL if quiet else (sys.stderr if to_stderr else None)
     for script, *args in STEPS:

@@ -97,10 +97,10 @@ def earlier_table():
     con.execute('CREATE INDEX IF NOT EXISTS ix_rec_earlier_ident ON records_earlier(type, start_utc, end_utc)')
 
 SAME_RECORD = 'n.type=o.type AND n.start_utc IS o.start_utc AND n.end_utc IS o.end_utc AND n.source IS o.source AND n.value IS o.value AND n.value_text IS o.value_text'
-def set_apple_aside():
-    """The Apple tables as the vault holds them step aside (as <name>_old) while the given export is loaded, so that what only they hold can be kept."""
+def set_aside(names):
+    """Tables as the vault holds them step aside (as <name>_old) while a given export is loaded, so that what only they hold can be kept."""
     con.execute('PRAGMA legacy_alter_table=ON')   # a rename must not go looking through the views that name these tables
-    for t in APPLE_TABLES:
+    for t in names:
         if not is_table(t): continue
         drop(t + '_old')
         for (ix,) in con.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (t,)).fetchall(): con.execute(f'DROP INDEX "{ix}"')
@@ -171,7 +171,7 @@ def load_apple():
     if latest and latest[0] == sha and is_table('records'): log('apple: this export is the one the vault already holds; nothing to do'); return
     before = con.execute("SELECT value FROM _about WHERE key='apple_export_date'").fetchone() or con.execute("SELECT substr(value,1,10) FROM _about WHERE key='built'").fetchone()
     had = is_table('records'); known = (con.execute('SELECT max(start_utc) FROM records').fetchone()[0] if had else None)
-    set_apple_aside(); drop('daily_quantity', 'blood_pressure', 'sleep_stages')
+    set_aside(APPLE_TABLES); drop('daily_quantity', 'blood_pressure', 'sleep_stages')
     load = new_load('apple', os.path.basename(os.path.normpath(path)), size, sha); export_date = None
     con.executescript('''
     CREATE TABLE records (id INTEGER PRIMARY KEY, type TEXT, source TEXT, source_version TEXT, device TEXT, unit TEXT,
@@ -1096,7 +1096,12 @@ def load_fit():
     reading was copied from. Times are kept three ways: local clock time, Unix seconds (_utc) and the exact nanoseconds Fit stored (_ns)."""
     import zipfile, csv, io
     from zoneinfo import ZoneInfo
-    drop('fit_heart_rate', 'fit_sleep_segments', 'fit_location', 'fit_sessions', 'fit_track_laps', 'fit_track_points', 'fit_samples', 'fit_sources', 'fit_daily', 'fit_intervals')
+    load_tables(); path = given('VAULT_GIVEN_FIT')[-1]; sha = sha_file(path)
+    latest = con.execute("SELECT sha256 FROM loads WHERE kind='fit' ORDER BY id DESC LIMIT 1").fetchone()
+    if latest and latest[0] == sha and is_table('fit_samples'): log('fit: this Takeout is the one the vault already holds; nothing to do'); return
+    had = is_table('fit_samples')
+    drop('fit_heart_rate', 'fit_sleep_segments', 'fit_location'); set_aside(FIT_TABLES)   # what only the vault holds is put back below (keep_fit)
+    load = new_load('fit', os.path.basename(path), os.path.getsize(path), sha)
     con.executescript('''
     CREATE TABLE fit_sessions (id INTEGER PRIMARY KEY, activity TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER, minutes REAL,
       steps REAL, distance_m REAL, calories REAL, heart_points REAL, app TEXT, file TEXT, raw TEXT, start_ns INTEGER, end_ns INTEGER);
@@ -1127,7 +1132,7 @@ def load_fit():
     def num(v):
         try: return float(v)
         except (TypeError, ValueError): return None
-    z = zipfile.ZipFile(FIT_ZIP)
+    z = zipfile.ZipFile(path)
     names = sorted(i.filename for i in z.infolist() if not i.is_dir())
     under = lambda folder, ext: [n for n in names if f'/Fit/{folder}/' in n and n.endswith(ext)]
     table = lambda n: list(csv.DictReader(io.StringIO(z.read(n).decode('utf-8-sig'))))
@@ -1249,7 +1254,56 @@ def load_fit():
     CREATE VIEW fit_location AS SELECT min(start) AS time, tz, start_utc, start_ns, v1 AS lat, v2 AS lon, v3 AS accuracy_m, v4 AS ele
       FROM fit_samples WHERE data_type='location.sample' GROUP BY start_ns, v1, v2, v3, v4;
     ''')
-    meta('fit_export', FIT_ZIP)
+    meta('fit_export', path)
+    first, last, added = keep_fit() if had else (*con.execute('SELECT min(substr(start,1,10)), max(substr(start,1,10)) FROM fit_samples').fetchone(),
+                                                 con.execute('SELECT (SELECT count(*) FROM fit_samples) + (SELECT count(*) FROM fit_sessions) + (SELECT count(*) FROM fit_daily)').fetchone()[0])
+    end_load(load, first, last, added or 1)
+
+FIT_TABLES = ('fit_sessions', 'fit_track_laps', 'fit_track_points', 'fit_sources', 'fit_samples', 'fit_daily', 'fit_intervals')
+def keep_fit():
+    """After a Takeout is in: every row the vault held and the Takeout does not is put back, since Fit's tables have no place to keep such
+    rows apart. Sessions, laps and sources get new ids, and the rows that name them follow. Returns (first day, last day, rows) of what the
+    Takeout added to the vault."""
+    old_id = lambda t, key: dict(con.execute(f'SELECT id, "{key}" FROM "{t}_old"').fetchall())
+    # sources by their name
+    names = dict(con.execute('SELECT name, id FROM fit_sources').fetchall()); nid = max(names.values(), default=0); src = {}
+    for i, name in sorted(old_id('fit_sources', 'name').items()):
+        if name not in names: nid += 1; names[name] = nid; carry('fit_sources', 'id=?', (i,), set_={'id': nid})
+        src[i] = names[name]
+    con.execute('CREATE TEMP TABLE IF NOT EXISTS fit_src (old INTEGER PRIMARY KEY, new INTEGER)'); con.execute('DELETE FROM fit_src'); con.executemany('INSERT INTO fit_src VALUES (?,?)', src.items())
+    # readings: the same data type, source, instant and values is the same reading
+    con.execute('CREATE INDEX ix_fit_ident ON fit_samples(data_type, start_ns)'); con.execute('CREATE INDEX ix_fit_ident_old ON fit_samples_old(data_type, start_ns)')
+    same = ('n.data_type IS o.data_type AND n.start_ns IS o.start_ns AND n.end_ns IS o.end_ns AND n.v1 IS o.v1 AND n.v2 IS o.v2 AND n.v3 IS o.v3 AND n.v4 IS o.v4 AND n.text IS o.text'
+            ' AND n.source_id IS {}')
+    new = con.execute(f'''SELECT min(substr(n.start,1,10)), max(substr(n.start,1,10)), count(*) FROM fit_samples n WHERE NOT EXISTS
+        (SELECT 1 FROM fit_samples_old o WHERE {same.format('(SELECT new FROM fit_src WHERE old=o.source_id)')})''').fetchone()
+    have = cols_of('fit_samples')
+    for cid, name, typ, *_ in con.execute('PRAGMA table_info(fit_samples_old)').fetchall():
+        if name not in have: con.execute(f'ALTER TABLE fit_samples ADD COLUMN "{name}" {typ}')
+    cols = cols_of('fit_samples_old'); mapped = lambda c: f'(SELECT new FROM fit_src WHERE old=o."{c}")' if c in ('source_id', 'from_source_id') else f'o."{c}"'
+    kept = con.execute(f'''INSERT INTO fit_samples ({", ".join(f'"{c}"' for c in cols)}) SELECT {", ".join(mapped(c) for c in cols)} FROM fit_samples_old o WHERE NOT EXISTS
+        (SELECT 1 FROM fit_samples n WHERE {same.format('(SELECT new FROM fit_src WHERE old=o.source_id)')})''').rowcount
+    con.execute('DROP INDEX ix_fit_ident')
+    con.executemany('UPDATE fit_sources SET readings=? WHERE id=?', [(c, i) for i, c in con.execute('SELECT source_id, count(*) FROM fit_samples GROUP BY source_id').fetchall()])
+    # sessions and the tracks recorded for them, by the file each came from
+    files = dict(con.execute('SELECT file, id FROM fit_sessions').fetchall()); nid = max(files.values(), default=0); ses = {}; n_ses = 0
+    added_sessions = con.execute('SELECT count(*) FROM fit_sessions WHERE file NOT IN (SELECT file FROM fit_sessions_old WHERE file IS NOT NULL)').fetchone()[0]
+    for i, file in sorted(old_id('fit_sessions', 'file').items()):
+        if file not in files: nid += 1; files[file] = nid; n_ses += 1; carry('fit_sessions', 'id=?', (i,), set_={'id': nid})
+        ses[i] = files[file]
+    lap_files = {r[0] for r in con.execute('SELECT DISTINCT file FROM fit_track_laps')}; nid = con.execute('SELECT max(id) FROM fit_track_laps').fetchone()[0] or 0
+    for i, file, session in con.execute('SELECT id, file, session_id FROM fit_track_laps_old ORDER BY id').fetchall():
+        if file in lap_files: continue
+        nid += 1; carry('fit_track_laps', 'id=?', (i,), set_={'id': nid, 'session_id': ses.get(session)})
+        carry('fit_track_points', 'lap_id=?', (i,), set_={'lap_id': nid, 'session_id': ses.get(session)})
+    # Google's own summaries: a day's total and a block's value as the latest Takeout gives them, and the ones only the vault had
+    days = con.execute('''SELECT min(n.day), max(n.day), count(*) FROM fit_daily n WHERE NOT EXISTS (SELECT 1 FROM fit_daily_old o WHERE o.day=n.day AND o.metric=n.metric AND o.value IS n.value)''').fetchone()
+    carry('fit_daily', 'NOT EXISTS (SELECT 1 FROM fit_daily n WHERE n.day=fit_daily_old.day AND n.metric=fit_daily_old.metric)')
+    carry('fit_intervals', 'NOT EXISTS (SELECT 1 FROM fit_intervals n WHERE n.start_utc IS fit_intervals_old.start_utc AND n.metric IS fit_intervals_old.metric)')
+    for t in FIT_TABLES: drop(t + '_old')
+    log('fit: kept from the vault', kept, 'readings and', n_ses, 'sessions the Takeout no longer holds')
+    spans = [x for x in (new[0], new[1], days[0], days[1]) if x]
+    return (min(spans) if spans else None, max(spans) if spans else None, new[2] + added_sessions + days[2])
 
 # ---------------------------------------------------------------- universal time
 VIEW_BLOOD_PRESSURE = '''CREATE VIEW blood_pressure AS
@@ -1471,7 +1525,7 @@ def name_modules():
         if held: con.execute('INSERT INTO modules VALUES (?,?,?,?)', (name, title, ', '.join(held), about))
 
 GIVEN_CPAP = (given('VAULT_GIVEN_CPAP') + given('VAULT_GIVEN_CPAP_EARLIER') or [None])[0]   # a card, or copies of its summary, given to this build
-NEEDS = {'apple': (given('VAULT_GIVEN_APPLE') or [None])[-1], 'cpap': GIVEN_CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
+NEEDS = {'apple': (given('VAULT_GIVEN_APPLE') or [None])[-1], 'cpap': GIVEN_CPAP, 'fit': (given('VAULT_GIVEN_FIT') or [None])[-1], 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
 meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
 merge_duplicates(); con.commit()   # a vault built before the merge: its tables take the merged shape before any stage writes to them
 for st_ in STAGES:
