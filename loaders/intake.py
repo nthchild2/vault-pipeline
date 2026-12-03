@@ -158,10 +158,21 @@ def keep_given(home, kept):
     """Keep what was given in the person's own folder of originals, each under a name that says what it is. This is what happens to a given
     file when the person has no single zip of originals. Something already there under that name is left as it is."""
     for src, name in kept:
-        dst = os.path.join(home, name)
-        if os.path.exists(dst) or os.path.abspath(src) == os.path.abspath(dst): continue
+        stem, ext = (name, '') if os.path.isdir(src) else os.path.splitext(name); dst = os.path.join(home, name); k = 1
+        while os.path.exists(dst) and not same_content(src, dst):   # another file of that name (a second Takeout, a card copied again): kept beside it
+            k += 1; dst = os.path.join(home, f'{stem}-{k}{ext}')
+        if os.path.exists(dst): continue   # this very file is already kept
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         (shutil.copytree if os.path.isdir(src) else shutil.copy2)(src, dst)
+
+
+def same_content(a, b):
+    """Whether two files, or two folders file by file, hold the same bytes."""
+    import filecmp
+    if os.path.isdir(a) != os.path.isdir(b): return False
+    if not os.path.isdir(a): return filecmp.cmp(a, b, shallow=False)
+    files = lambda top: sorted(os.path.relpath(os.path.join(r, f), top) for r, _, fs in os.walk(top) for f in fs if f != '.DS_Store')
+    return files(a) == files(b) and all(filecmp.cmp(os.path.join(a, f), os.path.join(b, f), shallow=False) for f in files(a))
 
 
 SUMMARIES = ('ah', 'cpap', 'spo2', 'img')   # the folders of pipeline/ the steps write to, beside the files at its top
@@ -189,25 +200,49 @@ def restore(pipe, saved, existed):
     for rel in existed: shutil.copy2(os.path.join(saved, rel), os.path.join(pipe, rel))
 
 
+class Busy(SystemExit):
+    """Another run, or another writer of this person's record, is at work."""
+
+
 class StepFailed(Exception):
     """A step of the build stopped. said is the last line it wrote before stopping, which names what was wrong."""
     def __init__(self, script, code, said): self.script, self.code, self.said = script, code, said
 
 
 def intake(person, paths, tz=None, quiet=False, to_stderr=False):
-    import sqlite3, tempfile
+    import fcntl
     person = os.path.abspath(person); home = os.path.join(person, 'originals'); rec = os.path.join(person, 'record'); pipe = os.path.join(person, 'pipeline')
     os.makedirs(rec, exist_ok=True)
+    # one writer at a time: the lock is the one a document being added and an answer being saved hold on the record folder (pipeline/read/confirmed.py),
+    # so they wait for a run to end, and a second run says so instead of working on the first one's copy
+    lock = os.open(rec, os.O_RDONLY)
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: os.close(lock); raise Busy('This vault is already being updated. Try again when that has finished.')
+    try: return _intake(person, home, rec, pipe, paths, tz, quiet, to_stderr)
+    finally: os.close(lock)
+
+
+def _intake(person, home, rec, pipe, paths, tz, quiet, to_stderr):
+    import sqlite3, tempfile
     sp = os.path.join(rec, 'sources.json')
     src = json.load(open(sp, encoding='utf-8')) if os.path.exists(sp) else {}
     src['originals'] = home
     for k in OLD_KEYS: src.pop(k, None)   # the vault holds what was read; no export is read from the person's folder any more
     read, left_out, zone, kept = [], [], None, []
+    held_export = None   # the date of the Apple Health export the vault holds, if it holds one
+    if os.path.exists(os.path.join(person, 'health.sqlite')):
+        con = sqlite3.connect(f"file:{os.path.join(person, 'health.sqlite')}?mode=ro", uri=True)
+        try: held_export = (con.execute("SELECT value FROM _about WHERE key='apple_export_date'").fetchone() or [None])[0]
+        except sqlite3.OperationalError: pass
+        con.close()
     apples, cards, copies, fits = [], [], [], []
     for p in paths:
         p = os.path.abspath(p); kind, top = recognise(p)
         if kind == 'apple':
-            day = export_date(p, top); apples.append((day, p)); zone = zone or home_zone(p, top)
+            day = export_date(p, top); zone = zone or home_zone(p, top)
+            if held_export and day < held_export:   # it would put the vault back in time
+                left_out.append(f'{os.path.basename(p)}: an Apple Health export of {day}, older than the one the vault holds ({held_export}); not loaded'); continue
+            apples.append((day, p))
             kept.append((os.path.join(p, top) if os.path.isdir(p) and top else p, f'apple_health_export_{day}' if os.path.isdir(p) else f'apple-health-{day}.zip'))
             read.append(f'Apple Health export of {day}')
         elif kind == 'cpap':
@@ -248,13 +283,13 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
         a.close(); b.close()
     out = sys.stderr if to_stderr else sys.stdout
     with tempfile.TemporaryDirectory(prefix='intake-') as work:
-        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_LOADING')}
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_LOADING') and not k.startswith('VAULT_GIVEN_')}
         env.update(VAULT_HOME=person, VAULT_LOADING=loading,   # the steps work on the copy; the name is one nothing else sets
                   
                    # what this run was given, for the loaders (loaders/build_db.py): exports oldest first, cards oldest first, and the folders of earlier summary copies
-                   VAULT_GIVEN_APPLE=os.pathsep.join(p for _, p in sorted(apples)), VAULT_GIVEN_FIT=os.pathsep.join(fits),
-                   VAULT_GIVEN_CPAP=os.pathsep.join(unpacked(p, top, work, f'card{i}') for i, (p, top, _) in enumerate(cards)),
-                   VAULT_GIVEN_CPAP_EARLIER=os.pathsep.join(d for i, p in enumerate(copies) for d in copy_folders(p, work, f'copies{i}')))
+                   VAULT_GIVEN_APPLE=json.dumps([p for _, p in sorted(apples)]), VAULT_GIVEN_FIT=json.dumps(fits),
+                   VAULT_GIVEN_CPAP=json.dumps([unpacked(p, top, work, f'card{i}') for i, (p, top, _) in enumerate(cards)]),
+                   VAULT_GIVEN_CPAP_EARLIER=json.dumps([d for i, p in enumerate(copies) for d in copy_folders(p, work, f'copies{i}')]))
         saved = os.path.join(work, 'pipeline-before'); existed = snapshot(pipe, saved)
         try:
             for script, *args in STEPS:
@@ -309,6 +344,7 @@ if __name__ == '__main__':
     if as_json:
         try: got = intake(args[0], args[1:], tz, quiet, to_stderr=True)
         except NoZone as e: print(json.dumps(dict(error=str(e.code), needs='tz'))); sys.exit(2)
+        except Busy as e: print(json.dumps(dict(error=str(e.code)))); sys.exit(1)
         except StepFailed as e:
             print(json.dumps(dict(error=e.said or f'{e.script} stopped with an error (exit {e.code}).', step=e.script), ensure_ascii=False)); sys.exit(1)
         print(json.dumps(got, ensure_ascii=False)); sys.exit()

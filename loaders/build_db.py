@@ -98,6 +98,7 @@ def earlier_table():
     con.execute('CREATE TABLE IF NOT EXISTS records_earlier_beats (earlier_id INTEGER, time TEXT, bpm REAL)')
     con.execute('CREATE INDEX IF NOT EXISTS ix_rec_earlier ON records_earlier(type, start)')
     con.execute('CREATE INDEX IF NOT EXISTS ix_rec_earlier_ident ON records_earlier(type, start_utc, end_utc)')
+    con.execute('CREATE INDEX IF NOT EXISTS ix_rec_earlier_beats ON records_earlier_beats(earlier_id)')
 
 SAME_RECORD = 'n.type=o.type AND n.start_utc IS o.start_utc AND n.end_utc IS o.end_utc AND n.source IS o.source AND n.value IS o.value AND n.value_text IS o.value_text'
 def set_aside(names):
@@ -129,6 +130,9 @@ def keep_from_earlier_export(load, last_export):
     con.execute('CREATE INDEX ix_rec_ident ON records(type, start_utc, end_utc)')
     if is_table('records_old'):
         con.execute('CREATE INDEX ix_rec_ident_old ON records_old(type, start_utc, end_utc)')
+        for t in ('record_meta_old', 'hrv_beats_old'):   # set_aside dropped their indexes with the tables' names; each kept record looks its rows up here
+            if is_table(t): con.execute(f'CREATE INDEX ix_{t}_rec ON {t}(record_id)')
+        con.execute('CREATE INDEX IF NOT EXISTS ix_rec_earlier_was ON records_earlier(load_id, was_id)')
         meta_of = "(SELECT CASE WHEN count(*) THEN json_group_object(m.key, m.value) END FROM record_meta_old m WHERE m.record_id=o.id)" if is_table('record_meta_old') else 'NULL'
         n = con.execute(f'''INSERT INTO records_earlier (type,source,source_version,device,unit,value,value_text,start,end,tz,start_utc,end_utc,created,meta,last_export,load_id,was_id)
             SELECT o.type,o.source,o.source_version,o.device,o.unit,o.value,o.value_text,o.start,o.end,o.tz,o.start_utc,o.end_utc,o.created,{meta_of},?,?,o.id
@@ -175,6 +179,10 @@ def load_export(path):
     latest = con.execute("SELECT sha256 FROM loads WHERE kind='apple' ORDER BY id DESC LIMIT 1").fetchone()
     if latest and latest[0] == sha and is_table('records'): log('apple: this export is the one the vault already holds; nothing to do'); return
     before = con.execute("SELECT value FROM _about WHERE key='apple_export_date'").fetchone() or con.execute("SELECT substr(value,1,10) FROM _about WHERE key='built'").fetchone()
+    with X.open('export.xml', binary=True) as f: made = re.search(rb'<ExportDate value="(\d{4}-\d{2}-\d{2})', f.read(200_000))
+    if made and before and before[0] and is_table('records') and made.group(1).decode() < before[0] and con.execute('SELECT 1 FROM records LIMIT 1').fetchone():
+        # an older export would put the vault back in time; loaders/intake.py says so to the person before it gets here
+        log(f'apple: this export was made on {made.group(1).decode()}, before the one the vault holds ({before[0]}); left out'); return
     had = is_table('records'); known = (con.execute('SELECT max(start_utc) FROM records').fetchone()[0] if had else None)
     set_aside(APPLE_TABLES); drop('daily_quantity', 'blood_pressure', 'sleep_stages')
     load = new_load('apple', os.path.basename(os.path.normpath(path)), size, sha); export_date = None
@@ -412,8 +420,12 @@ def backfill_loads():
         con.execute('SELECT count(*) FROM loaded_files').fetchone()[0], 'card files with their size')
 
 def given(key):
-    """The files given to this build for one kind of export (VAULT_GIVEN_CPAP and the like, set by loaders/intake.py), oldest first."""
-    return [p for p in os.environ.get(key, '').split(os.pathsep) if p]
+    """The files given to this build for one kind of export (VAULT_GIVEN_CPAP and the like, a JSON list set by loaders/intake.py), oldest
+    first. One that is not there stops the build: skipping it would report it as read."""
+    paths = json.loads(os.environ.get(key) or '[]')
+    for p in paths:
+        if not os.path.exists(p): raise SystemExit(f'{key}: {p} is not there')
+    return paths
 def sha_file(path):
     import hashlib
     h = hashlib.sha256()
@@ -544,7 +556,7 @@ def add_card(card):
         night = f'{day[:4]}-{day[4:6]}-{day[6:]}'
         for p in sorted(glob.glob(os.path.join(root, day, '*.edf'))):
             rel = f'DATALOG/{day}/{os.path.basename(p)}'; b = os.path.getsize(p); had = seen('cpap', rel)
-            if had == b: continue
+            if had is not None and b <= had: continue   # the same file, or a shorter one from a copy made while its session was still being written
             if had is not None: drop_session_file(os.path.basename(p)); log('cpap', rel, 'has grown from', had, 'to', b, 'bytes: loaded again')
             elif os.path.basename(p) in held: drop_session_file(os.path.basename(p))   # in the vault from before sizes were kept: read again in its place
             sid = add_session_file(p, night, sid)

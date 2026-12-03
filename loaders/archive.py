@@ -19,7 +19,7 @@ Writes <originals>/archive/<collection>.zip and archive/manifest.json, in the fo
 Each file's SHA-256 is recorded before zipping, and after zipping every member is read
 back and compared. Nothing is deleted: removing an original stays a separate, manual step.
 """
-import os, sys, json, shutil, zipfile, hashlib, datetime as dt
+import os, sys, json, shutil, zipfile, hashlib, subprocess, datetime as dt
 
 ME = os.path.abspath(os.environ.get('VAULT_HOME') or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # the person's folder
 SRC = json.load(open(os.path.join(os.environ.get('VAULT_RECORD') or os.path.join(ME, 'record'), 'sources.json'), encoding='utf-8'))
@@ -184,29 +184,38 @@ def add(path, kind, load, day, keep=False):
         if digest in held.get(rel, ()): continue
         todo.append((rel, opener, modified, digest))
     if todo:
-        os.makedirs(os.path.dirname(ZIP), exist_ok=True)
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')   # the manifest is written again under its own name; the last one written is the one read
-            with zipfile.ZipFile(ZIP, 'a', zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as z:
-                for rel, opener, modified, digest in todo:
-                    member = dated(rel, day) if rel in held else rel
-                    while member in names: member = dated(member, day)
-                    zi = zipfile.ZipInfo(member, date_time=modified.timetuple()[:6]); zi.external_attr = 0o644 << 16
-                    zi.compress_type = zipfile.ZIP_STORED if member.lower().endswith(STORE) else zipfile.ZIP_DEFLATED; n = 0
-                    with opener() as f, z.open(zi, 'w', force_zip64=True) as w:
-                        for b in iter(lambda: f.read(1 << 20), b''): w.write(b); n += len(b)
-                    e = {'path': member, 'bytes': n, 'sha256': digest, 'modified': modified.isoformat(timespec='seconds'), 'collection': PLACE[kind][1], 'load': load}
-                    if member != rel: e['as'] = rel
-                    new.append(e); names.add(member); held.setdefault(rel, set()).add(digest)
-                man['entries'] = sorted(man['entries'] + new, key=lambda e: e['path'])
-                man.setdefault('loads', []).append({'id': load, 'kind': kind, 'name': os.path.basename(os.path.normpath(path)), 'day': day, 'loaded': dt.datetime.now().isoformat(timespec='seconds')})
-                man.setdefault('collections', {}).setdefault(PLACE[kind][1], WHAT[kind])
-                man['files'] = len(man['entries']); man['bytes'] = sum(e['bytes'] for e in man['entries'])
-                z.writestr('manifest.json', json.dumps(man, ensure_ascii=False, indent=1))
-        with zipfile.ZipFile(ZIP) as z:   # read back what was just written, before anything is removed
-            for e in new:
-                with z.open(e['path']) as f:
-                    if sha_stream(f) != e['sha256']: raise SystemExit(f"archive: {e['path']} does not read back as it was given. The given file was left where it is.")
+        if not os.path.exists(ZIP) and man['entries']:   # the record's copy of the manifest says the zip holds files, and the zip is out of reach
+            raise SystemExit(f'archive: {ZIP} is not there (a cloud folder that is not mounted?). Nothing was written and the given file was left where it is.')
+        os.makedirs(os.path.dirname(ZIP), exist_ok=True); part = ZIP + '.part'
+        if os.path.exists(part): os.remove(part)
+        # the zip is the only copy of the originals, so it is never opened for writing itself: the new members go into a copy (a clone where
+        # the disk can make one, so it costs no space), are read back there, and only then does the copy take the zip's place
+        if os.path.exists(ZIP) and subprocess.run(['cp', '-c', ZIP, part], capture_output=True).returncode: shutil.copy2(ZIP, part)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')   # the manifest is written again under its own name; the last one written is the one read
+                with zipfile.ZipFile(part, 'a', zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as z:
+                    for rel, opener, modified, digest in todo:
+                        member = dated(rel, day) if rel in held else rel
+                        while member in names: member = dated(member, day)
+                        zi = zipfile.ZipInfo(member, date_time=modified.timetuple()[:6]); zi.external_attr = 0o644 << 16
+                        zi.compress_type = zipfile.ZIP_STORED if member.lower().endswith(STORE) else zipfile.ZIP_DEFLATED; n = 0
+                        with opener() as f, z.open(zi, 'w', force_zip64=True) as w:
+                            for b in iter(lambda: f.read(1 << 20), b''): w.write(b); n += len(b)
+                        e = {'path': member, 'bytes': n, 'sha256': digest, 'modified': modified.isoformat(timespec='seconds'), 'collection': PLACE[kind][1], 'load': load}
+                        if member != rel: e['as'] = rel
+                        new.append(e); names.add(member); held.setdefault(rel, set()).add(digest)
+                    man['entries'] = sorted(man['entries'] + new, key=lambda e: e['path'])
+                    man.setdefault('loads', []).append({'id': load, 'kind': kind, 'name': os.path.basename(os.path.normpath(path)), 'day': day, 'loaded': dt.datetime.now().isoformat(timespec='seconds')})
+                    man.setdefault('collections', {}).setdefault(PLACE[kind][1], WHAT[kind])
+                    man['files'] = len(man['entries']); man['bytes'] = sum(e['bytes'] for e in man['entries'])
+                    z.writestr('manifest.json', json.dumps(man, ensure_ascii=False, indent=1))
+            with zipfile.ZipFile(part) as z:   # read back what was just written, before it counts for anything
+                for e in new:
+                    if read_back(z, e) != e['sha256']: raise SystemExit(f"archive: {e['path']} does not read back as it was given. The zip was left as it was, and the given file where it is.")
+            os.replace(part, ZIP)
+        finally:
+            if os.path.exists(part): os.remove(part)
         os.makedirs(os.path.dirname(COPY), exist_ok=True)
         json.dump(man, open(COPY, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
     print(f'{os.path.basename(os.path.normpath(path))}: {len(new)} files added to {os.path.basename(ZIP)}', flush=True)
@@ -215,6 +224,11 @@ def add(path, kind, load, day, keep=False):
 
 
 WHAT = {'cpap': 'CPAP card copies', 'cpap_earlier': 'Earlier copies of the CPAP daily summary and settings', 'fit': 'Google Fit, from Google Takeouts', 'apple': 'Apple Health exports'}
+
+
+def read_back(z, e):
+    """The SHA-256 of a member as the zip gives it back."""
+    with z.open(e['path']) as f: return sha_stream(f)
 
 
 def sha_stream(f):

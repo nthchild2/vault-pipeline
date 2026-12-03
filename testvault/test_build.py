@@ -540,6 +540,17 @@ class CpapAppend(unittest.TestCase):
             self.assertEqual(self.db(two).execute(sql).fetchone(), self.db(one).execute(sql).fetchone(), sql)
         self.assertEqual(self.cpap(two)['nights2'], self.cpap(one)['nights2'])
 
+    def test_a_shorter_file_from_an_older_copy_is_left_out(self):
+        """An older copy of the card, made while a session was still being written, given after the newer one: the vault keeps the whole session."""
+        two = self.person((self.N, {}), (self.N[:10], dict(short_last=True))); one = self.person((self.N, {}))
+        self.assertEqual(self.cpap(two), self.cpap(one))
+
+    def test_a_card_in_a_folder_with_a_colon_in_its_name(self):
+        """A folder Finder shows as "card 1/2" is "card 1:2" on disk: what was given reaches the loader whole."""
+        person = os.path.join(self.tmp.name, 'person-colon'); os.makedirs(person); folder = os.path.join(self.tmp.name, 'card 1:2'); card.write(folder, self.N[:3])
+        make.run(person, 'loaders/intake.py', person, folder, '--tz', make.HOME_TZ, '--quiet')
+        self.assertEqual(self.db(person).execute('SELECT count(DISTINCT night) FROM cpap_sessions').fetchone()[0], 3)
+
     def test_older_card_after_newer(self):
         two = self.person((self.N, {}), (self.N[:10], {})); one = self.person((self.N, {}))
         self.assertEqual(self.cpap(two), self.cpap(one))
@@ -583,6 +594,10 @@ class AppleAppend(unittest.TestCase):
         with zipfile.ZipFile(plain, 'w', zipfile.ZIP_DEFLATED) as z: z.write(xml, 'apple_health_export/export.xml')
         cls.first = with_beats(add_ecg_and_route(plain, os.path.join(t, 'first.zip')))   # the export of 1 November
         cls.later = os.path.join(t, 'later.zip'); cls.changed = later_export(cls.first, cls.later)   # the export of 5 November
+        # an export made after that one which holds less: what the first held, as a phone set up anew would give it on 9 November
+        cls.smaller = os.path.join(t, 'smaller.zip')
+        with zipfile.ZipFile(cls.first) as z, zipfile.ZipFile(cls.smaller, 'w', zipfile.ZIP_DEFLATED) as out:
+            for n in z.namelist(): out.writestr(n, z.read(n).replace(b'<ExportDate value="2026-11-01', b'<ExportDate value="2026-11-09') if n.endswith('export.xml') else z.read(n))
 
     @classmethod
     def tearDownClass(cls): cls.tmp.cleanup()
@@ -635,10 +650,21 @@ class AppleAppend(unittest.TestCase):
         self.assertEqual({k: v for k, v in after.items() if k != '_about'}, {k: v for k, v in before.items() if k != '_about'})
         self.assertEqual(self.db(person).execute("SELECT count(*) FROM loads WHERE kind='apple'").fetchone()[0], 1)
 
+    def test_an_older_export_is_not_loaded_over_a_newer_one(self):
+        """An export older than the one the vault holds, given by mistake, would put the vault back in time: it is left out, and intake says so."""
+        person = self.person(self.later); before = fingerprint(os.path.join(person, 'health.sqlite'))
+        given = os.path.join(self.tmp.name, 'old.zip'); shutil.copy(self.first, given)
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_HOME')}
+        r = subprocess.run([sys.executable, '-I', os.path.join(self.tmp.name, 'code', 'loaders', 'intake.py'), person, given, '--json'], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-1500:]); got = json.loads(r.stdout)
+        self.assertEqual(got['added'], {}); self.assertEqual(len(got['left_out']), 1); self.assertIn('2026-11-01', got['left_out'][0]); self.assertIn('2026-11-05', got['left_out'][0])
+        after = fingerprint(os.path.join(person, 'health.sqlite'))
+        for t in APPLE_TABLES + ('records_earlier', 'loads'): self.assertEqual(after[t], before[t], t)
+
     def test_smaller_export(self):
-        """An export that holds less than the vault (given out of order, or after records were deleted on the phone): the vault shows that export,
+        """A later export that holds less than the vault (a phone set up anew, or records deleted on it): the vault shows that export,
         and every record only the vault had is kept."""
-        two = self.person(self.later, self.first); one = self.person(self.first)
+        two = self.person(self.later, self.smaller); one = self.person(self.smaller)
         same = ('records', 'record_meta', 'hrv_beats', 'correlations')
         self.assertEqual(self.tables(two, same), self.tables(one, same))
         kept = dict(self.db(two).execute('SELECT type, count(*) FROM records_earlier GROUP BY type'))
@@ -646,7 +672,7 @@ class AppleAppend(unittest.TestCase):
         self.assertEqual(set(self.db(two).execute('SELECT DISTINCT last_export FROM records_earlier').fetchall()), {('2026-11-05',)})
 
     def test_an_earlier_record_that_comes_back_leaves_the_earlier_table(self):
-        person = self.person(self.first, self.later, self.first)
+        person = self.person(self.first, self.later, self.smaller)
         self.assertEqual(dict(self.db(person).execute('SELECT type, count(*) FROM records_earlier GROUP BY type')), {'HeartRate': self.changed['hours'], 'StepCount': self.changed['new']})
 
     def test_no_reference_to_record_ids_outside_apple(self):
@@ -852,6 +878,28 @@ class IntakeAppend(unittest.TestCase):
                            stdout=subprocess.DEVNULL)
         with open(other, 'rb') as f: self.assertEqual(hashlib.sha256(f.read()).hexdigest(), before)
         self.assertEqual([f for f in os.listdir(self.tmp.name) if f.startswith('someone-else.sqlite-')], [])   # not even opened for writing
+
+    def test_one_run_at_a_time_for_a_person(self):
+        """While something else is writing this person's record or vault, intake says so and changes nothing."""
+        import fcntl
+        person = self.copy(); later = os.path.join(self.tmp.name, 'card-busy'); card.write(later, self.N)
+        with open(os.path.join(person, 'health.sqlite'), 'rb') as f: before = hashlib.sha256(f.read()).hexdigest()
+        fd = os.open(os.path.join(person, 'record'), os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX)
+        try: r = self.run_intake(person, later, '--json')
+        finally: os.close(fd)
+        self.assertEqual(r.returncode, 1); self.assertIn('already', json.loads(r.stdout)['error'])
+        with open(os.path.join(person, 'health.sqlite'), 'rb') as f: self.assertEqual(hashlib.sha256(f.read()).hexdigest(), before)
+        self.assertEqual(self.run_intake(person, later, '--json').returncode, 0)   # and once that is done, it runs
+
+    def test_a_second_file_of_the_same_name_is_kept_beside_the_first(self):
+        """With no single zip, what is given is kept in her folder: a later card with the same last night, or a second Takeout, does not lose its copy."""
+        person = self.copy(); again = os.path.join(self.tmp.name, 'card-same-night'); card.write(again, self.N[:5], settings='MaxPress=12\n')
+        self.assertEqual(self.run_intake(person, again, '--json').returncode, 0)
+        kept = sorted(d for d in os.listdir(os.path.join(person, 'originals')) if d.startswith('cpap-'))
+        self.assertEqual(kept, [f'cpap-{self.N[4]}', f'cpap-{self.N[4]}-2'])
+        with open(os.path.join(person, 'originals', kept[1], 'SETTINGS', 'RGL.tgt')) as f: self.assertEqual(f.read(), 'MaxPress=12\n')
+        self.assertEqual(self.run_intake(person, again, '--json').returncode, 0)   # the very same again adds no third copy
+        self.assertEqual(sorted(d for d in os.listdir(os.path.join(person, 'originals')) if d.startswith('cpap-')), kept)
 
     def test_older_cards_and_summary_copies_given_together(self):
         """Several cards and a folder of earlier summary copies in one go: each card's files come in, oldest first, and the copies fill the days no card holds."""
@@ -1263,6 +1311,36 @@ class SingleZip(unittest.TestCase):
         subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'build_db.py'), 'archive'], env={**env, 'VAULT_HOME': self.person}, cwd=self.person, check=True, stdout=subprocess.DEVNULL)
         db = sqlite3.connect(f'file:{os.path.join(self.person, "health.sqlite")}?mode=ro', uri=True); self.addCleanup(db.close)
         self.assertEqual(dict(db.execute('SELECT collection, files FROM archives')), {'cpap-card': 2, 'cpap-earlier': 1, 'imaging': 1, 'apple-health': 1, 'patient-reported': 1, 'documents': 1, 'other': 1})
+
+    def archive_module(self):
+        """loaders/archive.py loaded for this person, to call add() with something made to go wrong."""
+        old = {k: os.environ.get(k) for k in ('VAULT_HOME', 'VAULT_RECORD', 'HOME')}
+        os.environ.update(VAULT_HOME=self.person, HOME=self.home); os.environ.pop('VAULT_RECORD', None)
+        def back():
+            for k, v in old.items(): os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.addCleanup(back); return load('loaders/archive.py')
+
+    def test_a_member_that_does_not_read_back_leaves_the_zip_as_it_was(self):
+        """If what was written does not read back as given, the zip and its manifest stay as they were, the given file stays where it is, and
+        giving it again writes and checks it again."""
+        one, _ = self.card('first', self.N[:2]); self.run_archive('add', 'cpap', '1', self.N[1], one)
+        with open(self.zip, 'rb') as f: before = hashlib.sha256(f.read()).hexdigest()
+        two, wrote = self.card('second', self.N[:4]); A = self.archive_module(); real = A.read_back
+        A.read_back = lambda z, e: 'not what was written'
+        with self.assertRaises(SystemExit): A.add(two, 'cpap', 2, self.N[3])
+        with open(self.zip, 'rb') as f: self.assertEqual(hashlib.sha256(f.read()).hexdigest(), before)
+        self.assertTrue(os.path.exists(os.path.join(two, 'STR.edf'))); self.assertEqual([f for f in os.listdir(os.path.dirname(self.zip)) if f != 'originals.zip'], [])
+        self.assertEqual([l['id'] for l in read_json(os.path.join(self.person, 'record', 'originals-manifest.json'))['loads']], [1])
+        A.read_back = real; A.add(two, 'cpap', 2, self.N[3])
+        self.assertIn(f'cpap/card/DATALOG/{self.N[3].replace("-", "")}/{self.N[3].replace("-", "")}_230000_PLD.edf', self.members())
+        self.assertIn('ALL VERIFIED', self.run_archive('verify').stdout)
+
+    def test_a_zip_that_is_not_there_is_not_started_anew(self):
+        """The record's copy of the manifest says the zip holds files; with the zip out of reach (a cloud folder not mounted), nothing is written
+        and the given file is left alone."""
+        one, _ = self.card('first', self.N[:2]); self.run_archive('add', 'cpap', '1', self.N[1], one); os.rename(self.zip, self.zip + '.away')
+        two, _ = self.card('second', self.N[:4]); r = self.run_archive('add', 'cpap', '2', self.N[3], two)
+        self.assertNotEqual(r.returncode, 0); self.assertIn('originals.zip', r.stderr); self.assertFalse(os.path.exists(self.zip)); self.assertTrue(os.path.exists(two))
 
     def test_verify_reports_a_damaged_member(self):
         folder, _ = self.card('first', self.N[:2]); self.run_archive('add', 'cpap', '1', self.N[1], folder)

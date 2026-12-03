@@ -54,8 +54,10 @@ def night_files(night, short=False):
                              {'MaskPress': .6, 'Press': .6, 'EprPress': .6, 'Leak': .05, 'RespRate': 2, 'TidVol': .1, 'MinVent': 1, 'Snore': .1, 'FlowLim': .03}[c])) for _ in range(30)]
             for c in PLD] for _ in range(n)]
     brp = [[[r.uniform(-1, 1) for _ in range(1500)], [press + r.uniform(-.5, .5) for _ in range(1500)]] for _ in range(n)]
-    ev = [(0, None, 'Recording starts')] + sorted((r.randint(60, mins * 60 - 60), r.randint(10, 30), r.choice(EVENTS)) for _ in range(r.randint(2, 6)))
+    e = random.Random('events' + night)   # drawn apart from the samples, so a copy made mid-session holds the first of the same events
+    ev = [(0, None, 'Recording starts')] + sorted((e.randint(60, mins * 60 - 60), e.randint(10, 30), e.choice(EVENTS)) for _ in range(e.randint(2, 6)))
     ev[1] = (ev[1][0], ev[1][1], 'Obstructive Apnea')   # every night has at least one
+    if short: ev = ev[:2] + [x for x in ev[2:] if x[0] < n * 60]   # the session's file had only got that far
     return {
         stem + 'PLD.edf': edf(start, 60, [(c + '.2s', '', *RANGE[c], 30) for c in PLD], pld),
         stem + 'BRP.edf': edf(start, 60, [('Flow.40ms', 'L/s', *RANGE['Flow'], 1500), ('Press.40ms', 'cmH2O', *RANGE['Press'], 1500)], brp),
