@@ -866,12 +866,21 @@ def load_imported():
 # ---------------------------------------------------------------- archive of originals
 def load_archive():
     drop('archive_files', 'archives')
-    mp = os.path.join(HOME, 'archive', 'manifest.json'); man = json.load(open(mp)) if os.path.exists(mp) else {'collections': {}}   # nothing archived yet
+    one_zip = os.path.join(REC, 'originals-manifest.json')   # the manifest of the single zip of originals, copied beside the record (loaders/archive.py)
+    mp = os.path.join(HOME, 'archive', 'manifest.json'); man = json.load(open(mp)) if os.path.exists(mp) and not os.path.exists(one_zip) else {'collections': {}}   # nothing archived yet
     con.execute('CREATE TABLE archives (collection TEXT PRIMARY KEY, what TEXT, archive TEXT, files INTEGER, bytes INTEGER, archive_bytes INTEGER, created TEXT, verified TEXT)')
     con.execute('CREATE TABLE archive_files (collection TEXT, path TEXT, bytes INTEGER, sha256 TEXT, modified TEXT)')
     for name, c in man['collections'].items():
         con.execute('INSERT INTO archives VALUES (?,?,?,?,?,?,?,?)', (name, c['what'], c['archive'], c['files'], c['bytes'], c['archive_bytes'], c.get('created') or man['created'], man.get('verified')))
         con.executemany('INSERT INTO archive_files VALUES (?,?,?,?,?)', [(name, e['path'], e['bytes'], e['sha256'], e['modified']) for e in c['entries']])
+    if os.path.exists(one_zip):   # every collection is in the one zip; a member kept from before collections were named is listed under 'other'
+        man = json.load(open(one_zip, encoding='utf-8')); zp = os.path.expanduser(SRC.get('originals_zip') or ''); by = collections.defaultdict(list)
+        for e in man.get('entries', []): by[e.get('collection') or 'other'].append(e)
+        for name, es in sorted(by.items()):
+            what = (man.get('collections') or {}).get(name); what = what.get('what') if isinstance(what, dict) else what
+            con.execute('INSERT INTO archives VALUES (?,?,?,?,?,?,?,?)', (name, what or 'Other original files', os.path.basename(zp) or None, len(es), sum(e['bytes'] for e in es),
+                        os.path.getsize(zp) if zp and os.path.exists(zp) else None, man.get('created'), man.get('verified')))
+            con.executemany('INSERT INTO archive_files VALUES (?,?,?,?,?)', [(name, e['path'], e['bytes'], e['sha256'], e.get('modified')) for e in es])
     con.execute('CREATE INDEX ix_arch ON archive_files(path)')
     log('archive', con.execute('SELECT count(*) FROM archive_files').fetchone()[0], 'files')
 

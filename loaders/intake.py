@@ -227,6 +227,11 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
     for p in copies:
         strs, _ = summary_copies(p); kept.append((p, 'cpap-earlier' if os.path.isdir(p) else os.path.basename(p)))
         read.append(f'Earlier CPAP summaries ({len(strs)})')
+    today = dt.date.today().isoformat()
+    # each given export as the one zip of originals takes it (loaders/archive.py): its kind, where it is, and the day it is known by
+    archived = ([('apple', os.path.join(p, recognise(p)[1]) if os.path.isdir(p) and recognise(p)[1] else p, day) for day, p in sorted(apples)]
+                + [('cpap', os.path.join(p, top) if os.path.isdir(p) and top else p, last) for p, top, (first, last) in cards]
+                + [('cpap_earlier', p, max((s[1][1] for s in summary_copies(p)[0]), default=today)) for p in copies] + [('fit', p, today) for p in fits])
     src['home_time_zone'] = tz or src.get('home_time_zone') or zone
     if not src['home_time_zone']:
         raise NoZone('No time zone could be read from the exports. Give the home time zone with --tz, for example --tz America/Mexico_City')
@@ -252,6 +257,12 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
         saved = os.path.join(work, 'pipeline-before'); existed = snapshot(pipe, saved)
         try:
             for script, *args in STEPS:
+                if (script, *args) == STEPS[-1] and src.get('originals_zip'):   # the vault's copy holds what was given: into the zip, so the record stage lists it
+                    con = sqlite3.connect(loading); latest = dict(con.execute('SELECT kind, max(id) FROM loads GROUP BY kind')); con.close()
+                    for kind, path, day in archived:
+                        r = subprocess.run([sys.executable, '-I', os.path.join(CODE, 'loaders', 'archive.py'), 'add', kind, str(latest.get(kind) or 0), day, path, '--keep'],
+                                           env={k: v for k, v in env.items() if k != 'VAULT_DB'}, cwd=person, stdout=subprocess.DEVNULL if quiet else out, stderr=subprocess.PIPE, text=True)
+                        if r.returncode: raise StepFailed('loaders/archive.py', r.returncode, ((r.stderr or '').strip().splitlines() or [''])[-1])
                 if not quiet: print(f'Running {script}', *args, file=out, flush=True)
                 r = subprocess.run([sys.executable, '-I', os.path.join(CODE, script), *args], env=env, cwd=person, stdout=subprocess.DEVNULL if quiet else out, stderr=subprocess.PIPE, text=True)
                 if r.stderr and not quiet: print(r.stderr, end='', file=sys.stderr, flush=True)
@@ -276,7 +287,10 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
         os.replace(loading, vault)
         for f in (loading + '-wal', loading + '-shm'):
             if os.path.exists(f): os.remove(f)
-        keep_given(home, kept)   # only once the vault holds what was given
+        if src.get('originals_zip'):   # in the zip and verified there: what lies inside the person's folder goes to the Trash
+            for kind, path, day in archived:
+                subprocess.run([sys.executable, '-I', os.path.join(CODE, 'loaders', 'archive.py'), 'trash', path], env={k: v for k, v in env.items() if k != 'VAULT_DB'}, cwd=person, stdout=subprocess.DEVNULL)
+        else: keep_given(home, kept)   # only once the vault holds what was given
     return dict(vault=vault, read=read, left_out=left_out, home_time_zone=src['home_time_zone'], added=added)
 
 

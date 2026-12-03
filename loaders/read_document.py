@@ -305,9 +305,11 @@ def originals():
 
 def archived():
     """(path in its archive, bytes, sha256) of each document the archives keep, from their manifest."""
+    one_zip = os.path.join(REC, 'originals-manifest.json')   # the single zip's manifest, kept beside the record: its entries are one list
     try:
-        with open(ARCHIVED, encoding='utf-8') as f: man = json.load(f)
+        with open(one_zip if os.path.exists(one_zip) else ARCHIVED, encoding='utf-8') as f: man = json.load(f)
     except (OSError, ValueError): return
+    if isinstance(man, dict) and isinstance(man.get('entries'), list): man = {'collections': {'all': {'entries': man['entries']}}}
     for c in (man.get('collections') or {}).values() if isinstance(man, dict) else ():
         for e in c.get('entries') or [] if isinstance(c, dict) else ():
             p = e.get('path') if isinstance(e, dict) else None

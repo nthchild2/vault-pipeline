@@ -1114,6 +1114,96 @@ class Archive(unittest.TestCase):
             self.assertEqual(zipped(), before)   # nothing new: the archive is left as it is
 
 
+class SingleZip(unittest.TestCase):
+    """loaders/archive.py when the record names one zip of originals (sources.json's originals_zip): every given file goes into it once, the
+    zip's manifest is copied beside the record, and only then does a file given from inside the person's folder go to the Trash."""
+    N = ['2026-09-%02d' % d for d in range(1, 7)]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='zip-test-'); self.addCleanup(self.tmp.cleanup); t = self.tmp.name
+        self.person = os.path.join(t, 'person'); self.zip = os.path.join(t, 'cloud', 'originals.zip'); self.home = os.path.join(t, 'home')
+        os.makedirs(os.path.join(self.home, '.Trash')); os.makedirs(os.path.dirname(self.zip))
+        make.write_json(os.path.join(self.person, 'record', 'sources.json'), dict(originals=os.path.join(self.person, 'originals'), home_time_zone=make.HOME_TZ, originals_zip=self.zip))
+
+    def run_archive(self, *args):
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
+        return subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(HERE), 'loaders', 'archive.py'), *args], capture_output=True, text=True,
+                              env={**env, 'VAULT_HOME': self.person, 'HOME': self.home})
+
+    def card(self, name, nights, inside=True, **options):
+        folder = os.path.join(self.person if inside else self.tmp.name, 'incoming', name); return folder, card.write(folder, nights, **options)
+
+    def members(self):
+        with zipfile.ZipFile(self.zip) as z: return sorted(set(z.namelist()) - {'manifest.json'})
+
+    def manifest(self):
+        with zipfile.ZipFile(self.zip) as z: return json.loads(z.read('manifest.json'))
+
+    def test_add_appends_and_verifies(self):
+        folder, wrote = self.card('first', self.N[:3])
+        r = self.run_archive('add', 'cpap', '1', self.N[2], folder); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.members(), sorted('cpap/card/' + rel for rel in wrote['files']))
+        man = self.manifest()
+        self.assertEqual({e['path']: e['bytes'] for e in man['entries']}, {'cpap/card/' + rel: n for rel, n in wrote['files'].items()})
+        self.assertTrue(all(e['load'] == 1 and e['collection'] == 'cpap-card' and len(e['sha256']) == 64 for e in man['entries']))
+        self.assertEqual(man['loads'], [dict(id=1, kind='cpap', name='first', day=self.N[2], loaded=man['loads'][0]['loaded'])])
+        self.assertEqual(read_json(os.path.join(self.person, 'record', 'originals-manifest.json')), man)   # the copy the vault is built from
+        self.assertFalse(os.path.exists(folder)); self.assertEqual(len(os.listdir(os.path.join(self.home, '.Trash'))), 1)   # given from inside her folder: to the Trash, once verified
+        self.assertIn('ALL VERIFIED', self.run_archive('verify').stdout)
+
+    def test_same_file_twice_adds_nothing(self):
+        folder, _ = self.card('first', self.N[:3]); self.run_archive('add', 'cpap', '1', self.N[2], folder); before = self.members(); size = os.path.getsize(self.zip)
+        folder, _ = self.card('again', self.N[:3]); r = self.run_archive('add', 'cpap', '2', self.N[2], folder); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.members(), before); self.assertEqual(os.path.getsize(self.zip), size)   # the zip was not touched
+        self.assertEqual([l['id'] for l in self.manifest()['loads']], [1])
+
+    def test_changed_file_gets_a_dated_path_and_each_load_can_be_put_back(self):
+        one, first = self.card('first', self.N[:3], settings='MaxPress=10\n'); self.run_archive('add', 'cpap', '1', self.N[2], one)
+        two, second = self.card('second', self.N, settings='MaxPress=14\n'); r = self.run_archive('add', 'cpap', '2', self.N[5], two); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        names = self.members()
+        self.assertIn(f'cpap/card/earlier/STR-{self.N[5]}.edf', names); self.assertIn(f'cpap/card/SETTINGS/earlier/RGL-{self.N[5]}.tgt', names)
+        later = {e['path']: e for e in self.manifest()['entries']}[f'cpap/card/earlier/STR-{self.N[5]}.edf']
+        self.assertEqual((later['as'], later['load']), ('cpap/card/STR.edf', 2))
+        self.assertEqual(len(names), len(second['files']) + 2)   # every file once, and the two that changed twice
+        for load, wrote in ((1, first), (2, second)):
+            out = os.path.join(self.tmp.name, f'back{load}'); r = self.run_archive('restore', str(load), out); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            got = {os.path.relpath(os.path.join(d, f), os.path.join(out, 'cpap', 'card')): os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(out) for f in fs}
+            self.assertEqual(got, wrote['files'], load)
+        with open(os.path.join(self.tmp.name, 'back1', 'cpap', 'card', 'SETTINGS', 'RGL.tgt')) as f: self.assertEqual(f.read(), 'MaxPress=10\n')
+
+    def test_a_file_given_from_elsewhere_is_left_alone(self):
+        folder, _ = self.card('mounted', self.N[:2], inside=False)
+        r = self.run_archive('add', 'cpap', '1', self.N[1], folder); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(folder, 'STR.edf'))); self.assertEqual(os.listdir(os.path.join(self.home, '.Trash')), [])
+
+    def test_an_export_zip_is_unpacked_into_a_folder_named_by_its_date(self):
+        given = os.path.join(self.person, 'incoming', 'export.zip'); os.makedirs(os.path.dirname(given))
+        with zipfile.ZipFile(given, 'w') as z: z.writestr('apple_health_export/export.xml', '<HealthData/>'); z.writestr('apple_health_export/electrocardiograms/a.csv', '1\n')
+        r = self.run_archive('add', 'apple', '1', '2026-11-01', given); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.members(), ['apple_health_export_2026-11-01/electrocardiograms/a.csv', 'apple_health_export_2026-11-01/export.xml'])
+        self.assertFalse(os.path.exists(given))
+
+    def test_verify_reports_a_damaged_member(self):
+        folder, _ = self.card('first', self.N[:2]); self.run_archive('add', 'cpap', '1', self.N[1], folder)
+        with zipfile.ZipFile(self.zip) as z: files = {n: z.read(n) for n in z.namelist()}
+        files['cpap/card/SETTINGS/RGL.tgt'] = b'tampered'
+        with zipfile.ZipFile(self.zip, 'w') as z:
+            for n, b in files.items(): z.writestr(n, b)
+        r = self.run_archive('verify'); self.assertNotIn('ALL VERIFIED', r.stdout); self.assertIn('cpap/card/SETTINGS/RGL.tgt', r.stdout)
+
+    def test_intake_puts_what_was_given_in_the_zip_and_the_vault_lists_it(self):
+        code = os.path.join(self.tmp.name, 'code'); make.copy_code(code); folder, wrote = self.card('first', self.N[:3])
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_HOME')}
+        r = subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'intake.py'), self.person, folder, '--json'], env={**env, 'HOME': self.home}, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertEqual(self.members(), sorted('cpap/card/' + rel for rel in wrote['files']))
+        self.assertFalse(os.path.exists(folder)); self.assertFalse(os.path.exists(os.path.join(self.person, 'originals', f'cpap-{self.N[2]}')))   # in the zip, not in her folder
+        db = sqlite3.connect(f'file:{os.path.join(self.person, "health.sqlite")}?mode=ro', uri=True); self.addCleanup(db.close)
+        self.assertEqual(db.execute('SELECT collection, archive, files FROM archives').fetchall(), [('cpap-card', 'originals.zip', len(wrote['files']))])
+        self.assertEqual(db.execute('SELECT count(*) FROM archive_files').fetchone()[0], len(wrote['files']))
+        self.assertEqual(self.manifest()['loads'][0]['id'], db.execute("SELECT id FROM loads WHERE kind='cpap'").fetchone()[0])
+
+
 class Quotes(unittest.TestCase):
     def test_found_ignores_layout_and_accents(self):
         q = load('pipeline/read/quotes.py')
