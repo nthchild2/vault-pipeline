@@ -3,6 +3,7 @@
   import originals                       (after putting pipeline/ on sys.path)
   originals.source('cpap')               the folder, or None when the person has no such source
   originals.Files('apple_health', 'apple_health_zip')   a source's files, from its folder or from its archive when the folder is gone
+  originals.Given(path, 'export.xml')    the files of an export given to this build, from its folder or its zip
   originals.scan_folders()               the folders of scans that match sources.json's scan_folder_pattern, with the date each name carries
 
 Nothing about the person is written here. VAULT_HOME names a person's own folder (their record, the files worked out from their originals,
@@ -65,6 +66,23 @@ class Files:
 
     @property
     def where(self): return self.folder or self.zip.filename
+
+
+class Given(Files):
+    """A given export's files by their path inside it, read from the folder or the zip it was given as. marker is a file at its top
+    (export.xml for an Apple Health export), which says where inside the folder or zip the export starts."""
+    def __init__(self, path, marker):
+        self.folder = self.zip = None; self.prefix = ''; self.given = path
+        if os.path.isdir(path):
+            hits = sorted(glob.glob(os.path.join(glob.escape(path), '**', marker), recursive=True), key=len)
+            self.folder = os.path.dirname(hits[0]) if hits else path
+        else:
+            self.zip = zipfile.ZipFile(path)
+            hits = sorted((n for n in self.zip.namelist() if n == marker or n.endswith('/' + marker)), key=len)
+            self.prefix = hits[0][:-len(marker)] if hits else ''
+
+    @property
+    def where(self): return self.given
 
 
 def scan_folders():

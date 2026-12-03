@@ -73,6 +73,63 @@ def differences(a, b, at='', tol=1e-6):
     return [] if a == b else [f'{at}: {a!r} against {b!r}']
 
 
+def add_ecg_and_route(export_zip, out_zip):
+    """A copy of an export zip with an ECG recorded in Madrid and a workout route added, as an export holds them."""
+    shutil.copy(export_zip, out_zip)
+    r = __import__('random').Random(7)
+    beats = [(800 if i % 400 == 0 else 0) + r.randint(-20, 20) for i in range(15360)]   # 30 s at 512 Hz, a beat every 400 samples
+    ecg = ['Name,Elena Prueba Sanz', 'Recorded Date,2026-08-15 10:00:00 -0500', 'Classification,Sinus Rhythm', 'Software Version,11.0', 'Device,"Watch7,1"',
+           'Sample Rate,512 hertz', 'Lead,Lead I', 'Unit,µV', ''] + [str(v) for v in beats]
+    gpx = ['<?xml version="1.0" encoding="UTF-8"?>', '<gpx><trk><trkseg>'] + [
+        f'<trkpt lon="{-74.05 + i * 0.0004:.6f}" lat="{4.65 + i * 0.0003:.6f}"><ele>2600</ele><time>2026-09-01T12:{i:02d}:00Z</time></trkpt>' for i in range(40)] + ['</trkseg></trk></gpx>']
+    with zipfile.ZipFile(out_zip, 'a', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('apple_health_export/electrocardiograms/ecg_2026-08-15.csv', '\n'.join(ecg) + '\n')
+        z.writestr('apple_health_export/workout-routes/route_2026-09-01_7.00am.gpx', '\n'.join(gpx) + '\n')
+    return out_zip
+
+
+def later_export(export_zip, out_zip, before='2026-07-01'):
+    """The export the same person would hand over some days later, as Apple writes one: heart-rate samples from before a date are replaced by
+    one average an hour, one heart-rate-variability reading has lost its place, the first workout is gone, three new days of steps are there,
+    and the zip has no ECG and no route. Returns what changed, for the tests to count."""
+    import re as _re, collections as _c
+    with zipfile.ZipFile(export_zip) as z: text = z.read('apple_health_export/export.xml').decode('utf-8')
+    hr = _re.compile(r'  <Record type="HKQuantityTypeIdentifierHeartRate"([^>]*?) startDate="([^"]+)"([^>]*?) value="([^"]+)">\n   <MetadataEntry[^>]*/>\n  </Record>\n')
+    hours = _c.OrderedDict(); dense = 0
+    for m in hr.finditer(text):
+        if m.group(2) < before: hours.setdefault(m.group(2)[:13], []).append(float(m.group(4))); dense += 1
+    done = set()
+    def thin(m):
+        if m.group(2) >= before: return m.group(0)
+        h = m.group(2)[:13]
+        if h in done: return ''
+        done.add(h); at = f'{h}:00:00 -0500'
+        return (f'  <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="Apple Watch de Elena" sourceVersion="11.0" unit="count/min" creationDate="{at}" startDate="{at}" '
+                f'endDate="{h}:59:59 -0500" value="{sum(hours[h]) / len(hours[h]):.2f}"/>\n')
+    text = hr.sub(thin, text)
+    beats = _re.search(r'  <Record type="HKQuantityTypeIdentifierHeartRateVariabilitySDNN"[^>]*>\n   <HeartRateVariabilityMetadataList>.*?  </Record>\n', text, _re.S)
+    if beats: text = text.replace(beats.group(0), '', 1)
+    workout = _re.search(r'  <Workout .*?  </Workout>\n', text, _re.S); text = text.replace(workout.group(0), '', 1)
+    new = [f'  <Record type="HKQuantityTypeIdentifierStepCount" sourceName="iPhone de Elena" sourceVersion="26.0" unit="count" creationDate="2026-11-0{d} {h:02d}:58:00 -0500" '
+           f'startDate="2026-11-0{d} {h:02d}:02:00 -0500" endDate="2026-11-0{d} {h:02d}:58:00 -0500" value="{400 + 10 * h + d}"/>' for d in (1, 2, 3) for h in range(8, 20)]
+    text = text.replace('</HealthData>', '\n'.join(new) + '\n</HealthData>').replace('<ExportDate value="2026-11-01', '<ExportDate value="2026-11-05')
+    with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as z: z.writestr('apple_health_export/export.xml', text)
+    return dict(dense=dense, hours=len(hours), new=len(new), beats=2 if beats else 0)
+
+
+def with_beats(export_zip):
+    """Gives the export's first heart-rate-variability reading its beat-to-beat list, as the watch records one."""
+    with zipfile.ZipFile(export_zip) as z: members = {n: z.read(n) for n in z.namelist()}
+    text = members['apple_health_export/export.xml'].decode('utf-8'); import re as _re
+    m = _re.search(r'(  <Record type="HKQuantityTypeIdentifierHeartRateVariabilitySDNN"[^>]*)/>\n', text)
+    text = text.replace(m.group(0), m.group(1) + '>\n   <HeartRateVariabilityMetadataList>\n    <InstantaneousBeatsPerMinute bpm="61" time="3:10:01.00 a.m."/>\n'
+                        '    <InstantaneousBeatsPerMinute bpm="64" time="3:10:02.00 a.m."/>\n   </HeartRateVariabilityMetadataList>\n  </Record>\n', 1)
+    members['apple_health_export/export.xml'] = text.encode('utf-8')
+    with zipfile.ZipFile(export_zip, 'w', zipfile.ZIP_DEFLATED) as z:
+        for n, b in members.items(): z.writestr(n, b)
+    return export_zip
+
+
 class Vaults(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -183,16 +240,16 @@ class Vaults(unittest.TestCase):
         self.assertEqual((src['home_time_zone'], src['apple_health_zip']), ('America/Bogota', 'apple-health-2026-11-01.zip'))   # the zone her watch named most
 
     def test_the_export_reads_the_same_from_a_folder(self):
-        person = os.path.dirname(self.path); code = os.path.join(os.path.dirname(person), 'code')
-        with tempfile.TemporaryDirectory() as t:
-            with zipfile.ZipFile(os.path.join(person, 'originals', 'apple-health-2026-11-01.zip')) as z: z.extractall(t)
-            os.makedirs(os.path.join(t, 'record'))
-            with open(os.path.join(t, 'record', 'sources.json'), 'w') as fh:
-                json.dump(dict(originals=t, home_time_zone=make.HOME_TZ, apple_health='apple_health_export'), fh)
-            out = os.path.join(t, 'all.json')
-            subprocess.run([sys.executable, '-I', os.path.join(code, 'pipeline', 'ah', 'all.py'), out], env={**os.environ, 'VAULT_RECORD': os.path.join(t, 'record')},
-                           check=True, stdout=subprocess.DEVNULL)
-            with open(out) as a, open(os.path.join(person, 'pipeline', 'ah', 'all.json')) as b: self.assertEqual(json.load(a), json.load(b))
+        """An export given as the unpacked folder gives the vault the same Apple tables, and the same daily summary, as the zip did."""
+        person = os.path.dirname(self.path); base = os.path.dirname(person)
+        with tempfile.TemporaryDirectory(dir=base) as other:
+            with zipfile.ZipFile(os.path.join(base, 'given', 'export.zip')) as z: z.extractall(os.path.join(other, 'unpacked'))
+            twin = os.path.join(base, os.path.basename(other) + '-person'); os.makedirs(twin); self.addCleanup(shutil.rmtree, twin, True)
+            make.run(twin, 'loaders/intake.py', twin, os.path.join(other, 'unpacked', 'apple_health_export'), '--quiet')
+            apple = ('records', 'record_meta', 'correlations', 'workouts', 'workout_stats', 'activity_summaries')
+            a, b = fingerprint(os.path.join(twin, 'health.sqlite')), fingerprint(self.path)
+            self.assertEqual({t: a[t] for t in apple}, {t: b[t] for t in apple})
+            self.assertEqual(read_json(os.path.join(twin, 'pipeline', 'ah', 'all.json')), read_json(os.path.join(person, 'pipeline', 'ah', 'all.json')))
 
     def test_intake_tells_exports_apart(self):
         sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'loaders')); import intake
@@ -360,16 +417,7 @@ class SummariesFromVault(unittest.TestCase):
         cls.person = os.path.dirname(make.make(os.path.join(cls.tmp.name, 'p'), extra=[cls.card]))
         cls.plain = os.path.dirname(make.make(os.path.join(cls.tmp.name, 'plain'), new=True))   # no CPAP card
         # a person from the same export with an ECG and a workout route added, as an export holds them, and the same card
-        cls.export = os.path.join(cls.tmp.name, 'export-rich.zip'); shutil.copy(os.path.join(cls.tmp.name, 'p', 'given', 'export.zip'), cls.export)
-        r = __import__('random').Random(7)
-        beats = [(800 if i % 400 == 0 else 0) + r.randint(-20, 20) for i in range(15360)]   # 30 s at 512 Hz, a beat every 400 samples
-        ecg = ['Name,Elena Prueba Sanz', 'Recorded Date,2026-08-15 10:00:00 -0500', 'Classification,Sinus Rhythm', 'Software Version,11.0', 'Device,"Watch7,1"',
-               'Sample Rate,512 hertz', 'Lead,Lead I', 'Unit,µV', ''] + [str(v) for v in beats]
-        gpx = ['<?xml version="1.0" encoding="UTF-8"?>', '<gpx><trk><trkseg>'] + [
-            f'<trkpt lon="{-74.05 + i * 0.0004:.6f}" lat="{4.65 + i * 0.0003:.6f}"><ele>2600</ele><time>2026-09-01T12:{i:02d}:00Z</time></trkpt>' for i in range(40)] + ['</trkseg></trk></gpx>']
-        with zipfile.ZipFile(cls.export, 'a', zipfile.ZIP_DEFLATED) as z:
-            z.writestr('apple_health_export/electrocardiograms/ecg_2026-08-15.csv', '\n'.join(ecg) + '\n')
-            z.writestr('apple_health_export/workout-routes/route_2026-09-01_7.00am.gpx', '\n'.join(gpx) + '\n')
+        cls.export = add_ecg_and_route(os.path.join(cls.tmp.name, 'p', 'given', 'export.zip'), os.path.join(cls.tmp.name, 'export-rich.zip'))
         cls.rich = os.path.join(cls.tmp.name, 'p', 'rich'); os.makedirs(cls.rich); make.run(cls.rich, 'loaders/intake.py', cls.rich, cls.export, cls.card, '--quiet')
         cls.cardonly = os.path.join(cls.tmp.name, 'p', 'cardonly'); os.makedirs(cls.cardonly); make.run(cls.cardonly, 'loaders/intake.py', cls.cardonly, cls.card, '--tz', make.HOME_TZ, '--quiet')
         for person in (cls.person, cls.rich, cls.cardonly): shutil.rmtree(os.path.join(person, 'originals'))   # from here on, nothing original is on disk
@@ -529,6 +577,97 @@ class CpapAppend(unittest.TestCase):
         self.assertEqual(files, {'STR-2026-11-14.edf': '2026-10-11 2026-11-14', 'STR-2026-10-20.edf': '2026-08-02 2026-10-10'})
         self.assertEqual(self.db(p).execute('SELECT count(DISTINCT night) FROM cpap_sessions').fetchone()[0], 8)   # the older card's three nights came in too
         self.assertEqual(len(self.cpap(p)['str']), 35)   # the summary file lists the newest copy's days only, as the record reads settings by position
+
+
+APPLE_TABLES = ('records', 'record_meta', 'hrv_beats', 'correlations', 'workouts', 'workout_stats', 'workout_events', 'workout_meta', 'workout_zones', 'activity_summaries', 'ecg', 'route_points')
+
+
+class AppleAppend(unittest.TestCase):
+    """A new Apple Health export is loaded whole, and what the vault had and the export no longer holds is kept. The earlier export is
+    deleted before the next one is given."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='vault-test-'); os.environ['QUIET'] = '1'
+        t = cls.tmp.name; make.copy_code(os.path.join(t, 'code')); cls.count = 0
+        xml = os.path.join(t, 'apple_health_export', 'export.xml'); make.apple_export(xml, __import__('random').Random(make.SEED))
+        plain = os.path.join(t, 'plain.zip')
+        with zipfile.ZipFile(plain, 'w', zipfile.ZIP_DEFLATED) as z: z.write(xml, 'apple_health_export/export.xml')
+        cls.first = with_beats(add_ecg_and_route(plain, os.path.join(t, 'first.zip')))   # the export of 1 November
+        cls.later = os.path.join(t, 'later.zip'); cls.changed = later_export(cls.first, cls.later)   # the export of 5 November
+
+    @classmethod
+    def tearDownClass(cls): cls.tmp.cleanup()
+
+    def person(self, *exports):
+        type(self).count += 1; person = os.path.join(self.tmp.name, f'person{self.count}'); os.makedirs(person)
+        for e in exports: self.give(person, e)
+        return person
+
+    def give(self, person, export):
+        given = os.path.join(self.tmp.name, 'given.zip'); shutil.copy(export, given)
+        try: make.run(person, 'loaders/intake.py', person, given, '--quiet')
+        finally:
+            os.remove(given); shutil.rmtree(os.path.join(person, 'originals'), ignore_errors=True)   # nothing of this export stays on disk
+
+    def db(self, person):
+        con = sqlite3.connect(f'file:{os.path.join(person, "health.sqlite")}?mode=ro', uri=True); self.addCleanup(con.close); return con
+
+    def tables(self, person, names):
+        fp = fingerprint(os.path.join(person, 'health.sqlite')); return {t: fp[t] for t in names}
+
+    def test_thinned_samples_are_kept(self):
+        two = self.person(self.first, self.later); one = self.person(self.later)
+        same = ('records', 'record_meta', 'hrv_beats', 'correlations', 'activity_summaries')
+        self.assertEqual(self.tables(two, same), self.tables(one, same))   # what the vault shows is the later export
+        db = self.db(two)
+        kept = db.execute("SELECT type, count(*), max(start), min(last_export), max(last_export) FROM records_earlier GROUP BY type ORDER BY type").fetchall()
+        self.assertEqual([(k, n) for k, n, *_ in kept], [('HeartRate', self.changed['dense']), ('HeartRateVariabilitySDNN', 1)])
+        self.assertLess(kept[0][2], '2026-07-01'); self.assertEqual(kept[0][3:], ('2026-11-01', '2026-11-01'))   # the date of the export that last held them
+        self.assertEqual(db.execute("SELECT count(*) FROM records_earlier WHERE type='HeartRate' AND meta LIKE '%HKMetadataKeyHeartRateMotionContext%'").fetchone()[0], self.changed['dense'])
+        self.assertEqual(db.execute('SELECT bpm FROM records_earlier_beats b JOIN records_earlier e ON e.id=b.earlier_id ORDER BY b.rowid').fetchall(), [(61.0,), (64.0,)])
+        self.assertEqual(self.db(one).execute('SELECT count(*) FROM records_earlier').fetchone()[0], 0)   # a first export leaves nothing to keep
+        loads = db.execute("SELECT kind, last FROM loads WHERE kind='apple' ORDER BY id").fetchall()
+        self.assertEqual(loads, [('apple', '2026-10-31'), ('apple', '2026-11-03')])
+
+    def test_dropped_workout_ecg_route_stay(self):
+        two = self.db(self.person(self.first, self.later)); one = self.db(self.person(self.later))
+        n = lambda db, t: db.execute(f'SELECT count(*) FROM {t}').fetchone()[0]
+        self.assertEqual((n(two, 'workouts'), n(two, 'workout_stats'), n(two, 'workout_events'), n(two, 'workout_meta')),
+                         (n(one, 'workouts') + 1, n(one, 'workout_stats') + 3, n(one, 'workout_events') + 1, n(one, 'workout_meta') + 1))
+        first = two.execute('SELECT w.id, w.start_utc, (SELECT count(*) FROM workout_stats s WHERE s.workout_id=w.id) FROM workouts w ORDER BY start_utc LIMIT 1').fetchone()
+        self.assertEqual(first[2], 3)   # the workout only the earlier export had still has its statistics
+        self.assertNotIn(first[1], [r[0] for r in one.execute('SELECT start_utc FROM workouts')])
+        self.assertEqual((n(two, 'ecg'), n(two, 'route_points')), (1, 40)); self.assertEqual((n(one, 'ecg'), n(one, 'route_points')), (0, 0))
+        self.assertEqual(two.execute('SELECT recorded_utc FROM ecg').fetchone()[0], 1786806000)   # 15 Aug 2026 10:00 at home, 15:00 UTC
+
+    def test_same_export_twice(self):
+        person = self.person(self.first); before = fingerprint(os.path.join(person, 'health.sqlite'))
+        self.give(person, self.first); after = fingerprint(os.path.join(person, 'health.sqlite'))
+        self.assertEqual({k: v for k, v in after.items() if k != '_about'}, {k: v for k, v in before.items() if k != '_about'})
+        self.assertEqual(self.db(person).execute("SELECT count(*) FROM loads WHERE kind='apple'").fetchone()[0], 1)
+
+    def test_smaller_export(self):
+        """An export that holds less than the vault (given out of order, or after records were deleted on the phone): the vault shows that export,
+        and every record only the vault had is kept."""
+        two = self.person(self.later, self.first); one = self.person(self.first)
+        same = ('records', 'record_meta', 'hrv_beats', 'correlations')
+        self.assertEqual(self.tables(two, same), self.tables(one, same))
+        kept = dict(self.db(two).execute('SELECT type, count(*) FROM records_earlier GROUP BY type'))
+        self.assertEqual(kept, {'HeartRate': self.changed['hours'], 'StepCount': self.changed['new']})
+        self.assertEqual(set(self.db(two).execute('SELECT DISTINCT last_export FROM records_earlier').fetchall()), {('2026-11-05',)})
+
+    def test_an_earlier_record_that_comes_back_leaves_the_earlier_table(self):
+        person = self.person(self.first, self.later, self.first)
+        self.assertEqual(dict(self.db(person).execute('SELECT type, count(*) FROM records_earlier GROUP BY type')), {'HeartRate': self.changed['hours'], 'StepCount': self.changed['new']})
+
+    def test_no_reference_to_record_ids_outside_apple(self):
+        """A new export gives its records new ids, so nothing outside the Apple tables may point at one."""
+        path = make.make(os.path.join(self.tmp.name, 'full')); db = sqlite3.connect(f'file:{path}?mode=ro', uri=True); self.addCleanup(db.close)
+        for t in tables(db):
+            if t in APPLE_TABLES or t.startswith('records_earlier'): continue
+            cols = {r[1] for r in db.execute(f'PRAGMA table_info("{t}")')}
+            self.assertFalse(cols & {'record_id', 'workout_id', 'corr_id'}, t)
 
 
 class BloodOxygen(unittest.TestCase):

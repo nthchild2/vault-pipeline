@@ -82,8 +82,97 @@ def device(s):
     n = re.search(r'name:([^,>]+)', s); h = re.search(r'hardware:([^,>]+)', s)
     return ' '.join(x.group(1).strip() for x in (n, h) if x)
 
+APPLE_TABLES = ('records', 'record_meta', 'hrv_beats', 'correlations', 'workouts', 'workout_stats', 'workout_events', 'workout_meta', 'workout_zones', 'activity_summaries', 'ecg', 'route_points')
+EARLIER = '''CREATE TABLE IF NOT EXISTS records_earlier (id INTEGER PRIMARY KEY, type TEXT, source TEXT, source_version TEXT, device TEXT, unit TEXT,
+      value REAL, value_text TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER, created TEXT, meta TEXT, file TEXT, last_export TEXT, load_id INTEGER, was_id INTEGER)'''
+def earlier_table():
+    """records_earlier: records the vault once showed and the latest export no longer holds. last_export is the date of the export that last held
+    one; load_id the load that moved it here and was_id the id it had in records then (they tie its beat-to-beat rows to it); file names the
+    export-format file it was read from, for the ones kept by hand before the vault kept them itself."""
+    con.execute(EARLIER)
+    for c, typ in (('last_export', 'TEXT'), ('load_id', 'INTEGER'), ('was_id', 'INTEGER')):
+        if c not in cols_of('records_earlier'): con.execute(f'ALTER TABLE records_earlier ADD COLUMN {c} {typ}')
+    con.execute('CREATE TABLE IF NOT EXISTS records_earlier_beats (earlier_id INTEGER, time TEXT, bpm REAL)')
+    con.execute('CREATE INDEX IF NOT EXISTS ix_rec_earlier ON records_earlier(type, start)')
+    con.execute('CREATE INDEX IF NOT EXISTS ix_rec_earlier_ident ON records_earlier(type, start_utc, end_utc)')
+
+SAME_RECORD = 'n.type=o.type AND n.start_utc IS o.start_utc AND n.end_utc IS o.end_utc AND n.source IS o.source AND n.value IS o.value AND n.value_text IS o.value_text'
+def set_apple_aside():
+    """The Apple tables as the vault holds them step aside (as <name>_old) while the given export is loaded, so that what only they hold can be kept."""
+    con.execute('PRAGMA legacy_alter_table=ON')   # a rename must not go looking through the views that name these tables
+    for t in APPLE_TABLES:
+        if not is_table(t): continue
+        drop(t + '_old')
+        for (ix,) in con.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (t,)).fetchall(): con.execute(f'DROP INDEX "{ix}"')
+        con.execute(f'ALTER TABLE "{t}" RENAME TO "{t}_old"')
+    con.execute('PRAGMA legacy_alter_table=OFF')
+
+def carry(t, where='1', params=(), fresh_id=False, set_=None):
+    """Copy rows of <t>_old into <t>. Columns the old table gained after it was loaded (the universal times) are added to the new one, so a row
+    keeps what was worked out for it. fresh_id leaves the id to be given anew; set_ replaces a column's value."""
+    have = cols_of(t)
+    for cid, name, typ, *_ in con.execute(f'PRAGMA table_info("{t}_old")').fetchall():
+        if name not in have: con.execute(f'ALTER TABLE "{t}" ADD COLUMN "{name}" {typ}')
+    names = [c for c in cols_of(t + '_old') if not (fresh_id and c == 'id')]
+    values = [('?' if set_ and c in set_ else f'"{c}"') for c in names]
+    extra = tuple(set_[c] for c in names if set_ and c in set_)
+    cur = con.execute(f'INSERT INTO "{t}" ({", ".join(chr(34) + c + chr(34) for c in names)}) SELECT {", ".join(values)} FROM "{t}_old" WHERE {where}', extra + tuple(params))
+    return cur.lastrowid, cur.rowcount
+
+def keep_from_earlier_export(load, last_export):
+    """After a new export is in: what the vault held and the export does not. Records move to records_earlier with their metadata and beats
+    (the averages Apple puts in place of dense samples are already in records, so keeping both there would count those minutes twice).
+    Workouts, correlations, ECGs, routes and activity summaries stay where they are, since nothing takes their place."""
+    con.execute('CREATE INDEX ix_rec_ident ON records(type, start_utc, end_utc)')
+    if is_table('records_old'):
+        con.execute('CREATE INDEX ix_rec_ident_old ON records_old(type, start_utc, end_utc)')
+        meta_of = "(SELECT CASE WHEN count(*) THEN json_group_object(m.key, m.value) END FROM record_meta_old m WHERE m.record_id=o.id)" if is_table('record_meta_old') else 'NULL'
+        n = con.execute(f'''INSERT INTO records_earlier (type,source,source_version,device,unit,value,value_text,start,end,tz,start_utc,end_utc,created,meta,last_export,load_id,was_id)
+            SELECT o.type,o.source,o.source_version,o.device,o.unit,o.value,o.value_text,o.start,o.end,o.tz,o.start_utc,o.end_utc,o.created,{meta_of},?,?,o.id
+            FROM records_old o WHERE NOT EXISTS (SELECT 1 FROM records n WHERE {SAME_RECORD})''', (last_export, load)).rowcount
+        if is_table('hrv_beats_old'):
+            con.execute('INSERT INTO records_earlier_beats SELECT e.id, b.time, b.bpm FROM hrv_beats_old b JOIN records_earlier e ON e.was_id=b.record_id AND e.load_id=?', (load,))
+        log('apple:', n, 'records the vault held are not in this export; kept in records_earlier')
+        if is_table('workouts_old'):
+            nid = (con.execute('SELECT max(id) FROM workouts').fetchone()[0] or 0)
+            gone = con.execute('''SELECT o.id FROM workouts_old o WHERE NOT EXISTS
+                (SELECT 1 FROM workouts n WHERE n.activity IS o.activity AND n.start_utc IS o.start_utc AND n.duration_min IS o.duration_min) ORDER BY o.id''').fetchall()
+            for (old,) in gone:
+                nid += 1; carry('workouts', 'id=?', (old,), set_={'id': nid})
+                for t in ('workout_stats', 'workout_events', 'workout_meta', 'workout_zones'):
+                    if is_table(t + '_old'): carry(t, 'workout_id=?', (old,), set_={'workout_id': nid})
+            if gone: log('apple:', len(gone), 'workouts the vault held are not in this export; kept')
+        kept = {}
+        if is_table('correlations_old'):
+            nid = (con.execute('SELECT max(id) FROM correlations').fetchone()[0] or 0)
+            for (old,) in con.execute('SELECT o.id FROM correlations_old o WHERE NOT EXISTS (SELECT 1 FROM correlations n WHERE n.type IS o.type AND n.start_utc IS o.start_utc) ORDER BY o.id').fetchall():
+                nid += 1; carry('correlations', 'id=?', (old,), set_={'id': nid})
+        for t, key in (('ecg', 'file'), ('route_points', 'route_file'), ('activity_summaries', 'date')):
+            if is_table(t + '_old'): kept[t] = carry(t, f'"{key}" NOT IN (SELECT "{key}" FROM "{t}" WHERE "{key}" IS NOT NULL)', fresh_id=(t == 'ecg'))[1]
+        if any(kept.values()): log('apple: kept from the vault,', ', '.join(f'{n} rows of {t}' for t, n in kept.items() if n))
+        for t in APPLE_TABLES: drop(t + '_old')
+    # a record kept earlier that this export holds again is back in records
+    back = con.execute(f'SELECT o.id FROM records_earlier o WHERE EXISTS (SELECT 1 FROM records n WHERE {SAME_RECORD})').fetchall()
+    con.executemany('DELETE FROM records_earlier_beats WHERE earlier_id=?', back); con.executemany('DELETE FROM records_earlier WHERE id=?', back)
+    con.execute('DROP INDEX ix_rec_ident')
+
 def load_apple():
-    drop('records', 'record_meta', 'hrv_beats', 'correlations', 'workouts', 'workout_stats', 'workout_events', 'workout_meta', 'workout_zones', 'activity_summaries', 'ecg', 'route_points', 'daily_quantity', 'blood_pressure', 'sleep_stages')
+    """The Apple Health export given to this build, loaded whole: every export holds the whole history. What the vault held and the export does
+    not is kept (keep_from_earlier_export), so no earlier export is needed."""
+    load_tables(); earlier_table()
+    path = given('VAULT_GIVEN_APPLE')[-1]
+    X = originals.Given(path, 'export.xml')
+    if os.path.isfile(path): sha, size = sha_file(path), os.path.getsize(path)
+    else:
+        import hashlib
+        with X.open('export.xml', binary=True) as f: b = f.read()
+        sha, size = hashlib.sha256(b).hexdigest(), len(b); del b
+    latest = con.execute("SELECT sha256 FROM loads WHERE kind='apple' ORDER BY id DESC LIMIT 1").fetchone()
+    if latest and latest[0] == sha and is_table('records'): log('apple: this export is the one the vault already holds; nothing to do'); return
+    before = con.execute("SELECT value FROM _about WHERE key='apple_export_date'").fetchone() or con.execute("SELECT substr(value,1,10) FROM _about WHERE key='built'").fetchone()
+    had = is_table('records'); known = (con.execute('SELECT max(start_utc) FROM records').fetchone()[0] if had else None)
+    set_apple_aside(); drop('daily_quantity', 'blood_pressure', 'sleep_stages')
+    load = new_load('apple', os.path.basename(os.path.normpath(path)), size, sha); export_date = None
     con.executescript('''
     CREATE TABLE records (id INTEGER PRIMARY KEY, type TEXT, source TEXT, source_version TEXT, device TEXT, unit TEXT,
       value REAL, value_text TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER, created TEXT, corr_id INTEGER);
@@ -106,7 +195,6 @@ def load_apple():
         con.executemany('INSERT INTO record_meta VALUES (?,?,?)', meta_rows); meta_rows.clear()
         con.executemany('INSERT INTO hrv_beats VALUES (?,?,?)', beat_rows); beat_rows.clear()
     stack = []; root = None; zg = None; zi = 0
-    X = originals.Files('apple_health', 'apple_health_zip')   # the export's folder or, when that is gone, its archive
     for ev, el in ET.iterparse(X.open('export.xml', binary=True), events=('start', 'end')):
         tag = el.tag
         if root is None: root = el
@@ -154,6 +242,7 @@ def load_apple():
             elif tag == 'ActivitySummary':
                 f = lambda k: float(a[k]) if a.get(k) else None
                 con.execute('INSERT OR REPLACE INTO activity_summaries VALUES (?,?,?,?,?,?,?,?,?)', (a.get('dateComponents'), f('activeEnergyBurned'), f('activeEnergyBurnedGoal'), f('appleMoveTime'), f('appleMoveTimeGoal'), f('appleExerciseTime'), f('appleExerciseTimeGoal'), f('appleStandHours'), f('appleStandHoursGoal')))
+            elif tag == 'ExportDate': export_date = (a.get('value') or '')[:10] or None
             elif tag == 'Me':
                 for k, v in a.items():
                     k = k.replace('HKCharacteristicTypeIdentifier', '')
@@ -184,7 +273,7 @@ def load_apple():
         con.execute('INSERT INTO ecg VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (i, os.path.basename(p), m.get('Recorded Date'), m.get('Classification'), m.get('Symptoms'), m.get('Software Version'), m.get('Device'),
                     float(rate.group(1)) if rate else None, m.get('Lead'), m.get('Unit'), len(vals), zlib.compress(struct.pack('<%df' % len(vals), *vals))))
     log('ecg', len(ecgs))
-    load_apple_routes()
+    load_apple_routes(X)
     con.executescript('''
     CREATE INDEX ix_rec_type_start ON records(type, start);
     CREATE INDEX ix_meta_rec ON record_meta(record_id);
@@ -194,21 +283,21 @@ def load_apple():
       FROM records WHERE value IS NOT NULL AND corr_id IS NULL GROUP BY type, day, unit;
     ''')
     con.execute(VIEW_BLOOD_PRESSURE); con.execute(VIEW_SLEEP_STAGES)   # defined with the universal-time stage, below
-    meta('apple_export', X.where); meta('apple_records', rid)
+    meta('apple_export', X.where); meta('apple_records', rid); meta('apple_export_date', export_date or dt.date.today().isoformat())
+    new = f'''FROM records n WHERE NOT EXISTS (SELECT 1 FROM records_old o WHERE {SAME_RECORD})''' if had else 'FROM records n'
+    keep_index = had and con.execute('CREATE INDEX ix_rec_ident_old0 ON records_old(type, start_utc, end_utc)')
+    first, last, added = con.execute(f'SELECT min(substr(n.start,1,10)), max(substr(n.start,1,10)), count(*) {new}').fetchone()
+    if had: con.execute('DROP INDEX ix_rec_ident_old0')
+    keep_from_earlier_export(load, before[0] if before else None)
+    end_load(load, first, last, added or 1)   # an export that only takes records away is still a load
     load_apple_earlier()
 
-def load_apple_routes():
+def load_apple_routes(X):
     """GPS routes of workouts: every point of every route file, with every field a point has. v_acc is the altitude's accuracy in metres;
-    -1 means the watch had no altitude for that point, and its ele is then 0. Reads the export folder, or the archived export when the folder is not here."""
-    import zipfile
+    -1 means the watch had no altitude for that point, and its ele is then 0. Read from the export given to this build."""
     drop('route_points')
     con.execute('CREATE TABLE route_points (route_file TEXT, time TEXT, lat REAL, lon REAL, ele REAL, speed REAL, course REAL, h_acc REAL, v_acc REAL)')
-    folder = os.path.join(AH, 'workout-routes')
-    if os.path.isdir(folder): files = ((os.path.basename(p), open(p, encoding='utf-8', errors='replace').read()) for p in sorted(glob.glob(os.path.join(folder, '*.gpx'))))
-    elif AH_ZIP and os.path.exists(AH_ZIP):
-        z = zipfile.ZipFile(AH_ZIP); files = ((os.path.basename(n), z.read(n).decode('utf-8', 'replace')) for n in sorted(z.namelist()) if '/workout-routes/' in n and n.endswith('.gpx'))
-    elif AH_ZIP: raise SystemExit('routes: neither the export folder nor its archive is here')
-    else: files = ()   # an export with no routes folder: no workout recorded a route
+    files = ((os.path.basename(n), X.open(n).read()) for n in X.names('workout-routes/*.gpx'))   # none for an export where no workout recorded a route
     g = lambda t, s: (lambda m: float(m.group(1)) if m else None)(re.search(r'<%s>([-\d.]+)</%s>' % (t, t), s))
     n = k = 0; other = collections.Counter()
     for name, txt in files:
@@ -223,13 +312,11 @@ def load_apple_routes():
     log('route points', n, 'in', k, 'files' + (f'; fields not loaded: {dict(other)}' if other else ''))
 
 def load_apple_earlier():
-    """Apple replaces second-by-second workout heart-rate samples with averages over several minutes once they are a few months old.
-    Samples an earlier export still held are kept in their own table, records_earlier: the averages that replaced them are already
-    in records, so adding them there would count those minutes twice. Needs no export folder: build_db.py apple_earlier"""
-    drop('records_earlier')
-    con.execute('''CREATE TABLE records_earlier (id INTEGER PRIMARY KEY, type TEXT, source TEXT, source_version TEXT, device TEXT, unit TEXT,
-      value REAL, value_text TEXT, start TEXT, end TEXT, tz TEXT, start_utc INTEGER, end_utc INTEGER, created TEXT, meta TEXT, file TEXT)''')
+    """Records only an earlier export held, kept by hand as small export-format files before the vault kept such records itself
+    (sources.json's apple_health_earlier). A file already in records_earlier is not read again, and nothing here is ever dropped."""
+    earlier_table()
     for p in sorted(glob.glob(os.path.join(AH_EARLIER, '*.xml'))) if AH_EARLIER else []:   # most people have no earlier export
+        if con.execute('SELECT 1 FROM records_earlier WHERE file=? LIMIT 1', (os.path.basename(p),)).fetchone(): continue
         rows = []
         for el in ET.parse(p).getroot().iter('Record'):
             a = el.attrib; s, tz, su = ts(a.get('startDate')); e, _, eu = ts(a.get('endDate'))
@@ -241,7 +328,6 @@ def load_apple_earlier():
                          s, e, tz, su, eu, (a.get('creationDate') or '')[:19] or None, json.dumps(m, ensure_ascii=False) if m else None, os.path.basename(p)))
         con.executemany('INSERT INTO records_earlier (type,source,source_version,device,unit,value,value_text,start,end,tz,start_utc,end_utc,created,meta,file) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
         log('apple earlier', os.path.basename(p), len(rows), 'records')
-    con.execute('CREATE INDEX ix_rec_earlier ON records_earlier(type, start)')
 
 # ---------------------------------------------------------------- CPAP (ResMed SD card)
 def edf_head(b):
@@ -1385,7 +1471,7 @@ def name_modules():
         if held: con.execute('INSERT INTO modules VALUES (?,?,?,?)', (name, title, ', '.join(held), about))
 
 GIVEN_CPAP = (given('VAULT_GIVEN_CPAP') + given('VAULT_GIVEN_CPAP_EARLIER') or [None])[0]   # a card, or copies of its summary, given to this build
-NEEDS = {'apple': AH if AH and os.path.isdir(AH) else AH_ZIP, 'cpap': GIVEN_CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
+NEEDS = {'apple': (given('VAULT_GIVEN_APPLE') or [None])[-1], 'cpap': GIVEN_CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
 meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
 merge_duplicates(); con.commit()   # a vault built before the merge: its tables take the merged shape before any stage writes to them
 for st_ in STAGES:
