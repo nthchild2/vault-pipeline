@@ -25,7 +25,7 @@ REC = os.environ.get('VAULT_RECORD') or os.path.join(ME, 'record')
 SRC = json.load(open(os.path.join(REC, 'sources.json'), encoding='utf-8'))   # where this person's originals are, and their home time zone
 HOME = os.path.expanduser(SRC['originals'])
 in_originals = lambda k: os.path.join(HOME, SRC[k]) if SRC.get(k) else None   # None: this person has no such source
-DB = os.path.join(ME, 'health.sqlite')
+DB = os.environ.get('VAULT_DB') or os.path.join(ME, 'health.sqlite')   # VAULT_DB: the copy a load works on (loaders/intake.py)
 PIPE = os.path.join(ME, 'pipeline')   # files worked out from the originals
 sys.path.insert(0, os.path.join(HD, 'pipeline')); import originals   # the Apple export from its folder or its archive
 import importlib.util   # pipeline/read/quotes.py: the one squash every quote is checked with, loaded by its path
@@ -159,8 +159,10 @@ def keep_from_earlier_export(load, last_export):
 def load_apple():
     """The Apple Health export given to this build, loaded whole: every export holds the whole history. What the vault held and the export does
     not is kept (keep_from_earlier_export), so no earlier export is needed."""
+    for path in given('VAULT_GIVEN_APPLE'): load_export(path)   # oldest first
+
+def load_export(path):
     load_tables(); earlier_table()
-    path = given('VAULT_GIVEN_APPLE')[-1]
     X = originals.Given(path, 'export.xml')
     if os.path.isfile(path): sha, size = sha_file(path), os.path.getsize(path)
     else:
@@ -283,7 +285,7 @@ def load_apple():
       FROM records WHERE value IS NOT NULL AND corr_id IS NULL GROUP BY type, day, unit;
     ''')
     con.execute(VIEW_BLOOD_PRESSURE); con.execute(VIEW_SLEEP_STAGES)   # defined with the universal-time stage, below
-    meta('apple_export', X.where); meta('apple_records', rid); meta('apple_export_date', export_date or dt.date.today().isoformat())
+    meta('apple_records', rid); meta('apple_export_date', export_date or dt.date.today().isoformat())
     new = f'''FROM records n WHERE NOT EXISTS (SELECT 1 FROM records_old o WHERE {SAME_RECORD})''' if had else 'FROM records n'
     keep_index = had and con.execute('CREATE INDEX ix_rec_ident_old0 ON records_old(type, start_utc, end_utc)')
     first, last, added = con.execute(f'SELECT min(substr(n.start,1,10)), max(substr(n.start,1,10)), count(*) {new}').fetchone()
@@ -437,6 +439,8 @@ def add_summary(path):
     if take:
         con.executemany('DELETE FROM cpap_str WHERE date=?', [(d,) for d in take if d in have])
         con.executemany('INSERT INTO cpap_str (date, signal, unit, idx, value, file) VALUES (?,?,?,?,?,?)', [r + (name,) for r in rows if r[0] in take])
+    for f, l in lasts.items():   # a copy this one is later than: the last day it gave was still in progress, and it is no longer the latest word
+        if l < last: con.execute('DELETE FROM cpap_str WHERE file=? AND date=?', (f, l))
     log('cpap summary', os.path.basename(path), 'to', last, '-', len(take), 'days added or replaced')
     return name, sorted(take)
 
@@ -516,7 +520,6 @@ def add_card(card):
         added += add_file(os.path.relpath(p, card), open(p, 'rb').read(), copy_last(name), newest)
     span = sorted(nights) or days
     end_load(load, span[0] if span else None, span[-1] if span else None, added)
-    meta('cpap_card', card)
     log('cpap card', card, '-', len(nights), 'nights with new files,', len(days), 'days of summary')
 
 def add_summary_copies(folder):
@@ -937,8 +940,7 @@ def load_sources():
     d10 = lambda x: (x or '')[:10] or None
     if has('records'):
         n, a, b = one('SELECT count(*), min(start), max(start) FROM records')
-        path = (one("SELECT value FROM _about WHERE key='apple_export'") or [''])[0]
-        m = re.search(r'(\d{4}-\d{2}-\d{2})', path or '')
+        m = re.search(r'(\d{4}-\d{2}-\d{2})', (one("SELECT value FROM _about WHERE key='apple_export_date'") or [''])[0] or '')
         S('apple-health', 'Device export', 'Apple Health', ('Exported ' + dt.date.fromisoformat(m.group(1)).strftime('%-d %b %Y')) if m else None, d10(a), d10(b), n, 'records', 'apple-health', 'apple:,sleep:')
         fam = collections.defaultdict(lambda: [0, None, None, set()])
         for dev, src, k, x, y in con.execute("SELECT device, source, count(*), min(start), max(start) FROM records GROUP BY device, source").fetchall():
@@ -1089,6 +1091,9 @@ FIT_APPS = {'com.xiaomi.hm.health': 'Zepp Life (Xiaomi band)', 'com.sec.android.
             'menloseweight.loseweightappformen.weightlossformen': 'Home workout app'}
 
 def load_fit():
+    for path in given('VAULT_GIVEN_FIT'): load_takeout(path)
+
+def load_takeout(path):
     """Google Fit, as exported, with nothing left out: sessions, the track and laps of each activity, every reading (location included),
     and Google's own daily and 15-minute summaries with all their columns.
     Fit keeps each app's original readings (stream 'raw') and its own merged or computed copies (stream 'derived'), so the same reading
@@ -1096,7 +1101,7 @@ def load_fit():
     reading was copied from. Times are kept three ways: local clock time, Unix seconds (_utc) and the exact nanoseconds Fit stored (_ns)."""
     import zipfile, csv, io
     from zoneinfo import ZoneInfo
-    load_tables(); path = given('VAULT_GIVEN_FIT')[-1]; sha = sha_file(path)
+    load_tables(); sha = sha_file(path)
     latest = con.execute("SELECT sha256 FROM loads WHERE kind='fit' ORDER BY id DESC LIMIT 1").fetchone()
     if latest and latest[0] == sha and is_table('fit_samples'): log('fit: this Takeout is the one the vault already holds; nothing to do'); return
     had = is_table('fit_samples')
@@ -1254,7 +1259,6 @@ def load_fit():
     CREATE VIEW fit_location AS SELECT min(start) AS time, tz, start_utc, start_ns, v1 AS lat, v2 AS lon, v3 AS accuracy_m, v4 AS ele
       FROM fit_samples WHERE data_type='location.sample' GROUP BY start_ns, v1, v2, v3, v4;
     ''')
-    meta('fit_export', path)
     first, last, added = keep_fit() if had else (*con.execute('SELECT min(substr(start,1,10)), max(substr(start,1,10)) FROM fit_samples').fetchone(),
                                                  con.execute('SELECT (SELECT count(*) FROM fit_samples) + (SELECT count(*) FROM fit_sessions) + (SELECT count(*) FROM fit_daily)').fetchone()[0])
     end_load(load, first, last, added or 1)
@@ -1527,6 +1531,8 @@ def name_modules():
 GIVEN_CPAP = (given('VAULT_GIVEN_CPAP') + given('VAULT_GIVEN_CPAP_EARLIER') or [None])[0]   # a card, or copies of its summary, given to this build
 NEEDS = {'apple': (given('VAULT_GIVEN_APPLE') or [None])[-1], 'cpap': GIVEN_CPAP, 'fit': (given('VAULT_GIVEN_FIT') or [None])[-1], 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
 meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
+load_tables()   # every vault says what was loaded into it, even when that is nothing
+con.execute("DELETE FROM _about WHERE key IN ('apple_export', 'cpap_card', 'fit_export')")   # paths to exports, from when they were read from the person's folder
 merge_duplicates(); con.commit()   # a vault built before the merge: its tables take the merged shape before any stage writes to them
 for st_ in STAGES:
     if st_ in NEEDS and not (NEEDS[st_] and os.path.exists(NEEDS[st_])):

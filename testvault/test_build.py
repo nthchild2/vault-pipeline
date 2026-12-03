@@ -233,11 +233,12 @@ class Vaults(unittest.TestCase):
         self.assertIn('Run pipeline/spo2/agg.py', r.stderr)
         self.assertIn('2026-10-23', r.stderr)
 
-    def test_the_export_kept_as_given_and_read_from_the_zip(self):
+    def test_the_export_is_kept_as_given(self):
         person = os.path.dirname(self.path); home = os.path.join(person, 'originals')
         self.assertEqual(os.listdir(home), ['apple-health-2026-11-01.zip'])   # named by its export date, never unpacked
         with open(os.path.join(person, 'record', 'sources.json')) as fh: src = json.load(fh)
-        self.assertEqual((src['home_time_zone'], src['apple_health_zip']), ('America/Bogota', 'apple-health-2026-11-01.zip'))   # the zone her watch named most
+        self.assertEqual(src['home_time_zone'], 'America/Bogota')   # the zone her watch named most
+        self.assertNotIn('apple_health_zip', src)   # the vault holds the export; the record names no path to it
 
     def test_the_export_reads_the_same_from_a_folder(self):
         """An export given as the unpacked folder gives the vault the same Apple tables, and the same daily summary, as the zip did."""
@@ -290,7 +291,7 @@ class Vaults(unittest.TestCase):
             self.assertEqual(json.loads(r.stdout)['needs'], 'tz')
             self.assertFalse(os.path.exists(os.path.join(t, 'person', 'health.sqlite')))
 
-    def test_intake_keeps_earlier_cpap_summaries(self):
+    def test_intake_tells_cards_from_earlier_summary_copies(self):
         sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'loaders')); import intake
         def edf(first, n):   # an EDF header as the card writes it: start date dd.mm.yy, one record a day
             h = bytearray(b' ' * 256); h[168:176] = first.encode(); h[236:244] = str(n).ljust(8).encode(); return bytes(h)
@@ -305,20 +306,7 @@ class Vaults(unittest.TestCase):
             kept = zipped('kept.zip', {'cpap-earlier/STR-2025-12-01.edf': edf('01.12.24', 366), 'cpap-earlier/SETTINGS-2025-12-01/RGL.tgt': 'r'})
             self.assertEqual(intake.describe(new)['label'], 'CPAP card, nights to 2026-09-01')
             self.assertEqual(intake.describe(kept), dict(file='kept.zip', kind='cpap_earlier', label='Earlier CPAP summaries (1 copy), nights 2024-12-01 to 2025-12-01'))
-            home, src, read, left = os.path.join(t, 'originals'), {}, [], []
-            intake.take_cpap(home, src, [(p, *intake.recognise(p)[1:], intake.card_nights(p, intake.recognise(p)[1])) for p in (new, old)], [kept], read, left)
-            # the newest card is read in place, whatever order they came in; the older one is kept as given and its summary joins the copies
-            self.assertEqual(src, dict(cpap='cpap-2026-09-01', cpap_earlier='cpap-earlier'))
-            self.assertTrue(os.path.exists(os.path.join(home, 'cpap-2026-09-01', 'STR.edf')))
-            self.assertTrue(os.path.exists(os.path.join(home, 'cpap-2026-03-01.zip')))
-            self.assertEqual(sorted(os.listdir(os.path.join(home, 'cpap-earlier'))), ['SETTINGS-2025-12-01', 'STR-2025-12-01.edf', 'STR-2026-03-01.edf'])
-            self.assertTrue(os.path.exists(os.path.join(home, 'kept.zip')))
-            self.assertEqual(left, [])
-            # copies alone are kept, and said to be read only beside a card
-            home2, src2, left2 = os.path.join(t, 'alone'), {}, []
-            intake.take_cpap(home2, src2, [], [kept], [], left2)
-            self.assertEqual(src2, dict(cpap_earlier='cpap-earlier'))
-            self.assertEqual(len(left2), 1)
+            # what intake does with them (each card's files, oldest first, and the copies filling the days no card holds) is in IntakeAppend
 
     def test_nothing_is_written_beside_the_code(self):
         code = os.path.join(os.path.dirname(os.path.dirname(self.path)), 'code')
@@ -732,6 +720,86 @@ class FitAppend(unittest.TestCase):
         for t in ('fit_samples', 'fit_sessions', 'fit_track_laps', 'fit_track_points', 'fit_daily', 'fit_sources'):
             self.assertEqual(two.execute(f'SELECT count(*) FROM {t}').fetchone(), one.execute(f'SELECT count(*) FROM {t}').fetchone(), t)
         self.assertEqual(two.execute("SELECT count(*) FROM loads WHERE kind='fit'").fetchone()[0], 1)
+
+
+class IntakeAppend(unittest.TestCase):
+    """loaders/intake.py on a person who already has a vault: what is given is added, nothing original needs to be on disk, and a load that
+    fails leaves the vault and the summaries exactly as they were."""
+    N = ['2026-09-%02d' % d for d in range(1, 9)]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='vault-test-'); os.environ['QUIET'] = '1'
+        cls.first = os.path.join(cls.tmp.name, 'card-first'); card.write(cls.first, cls.N[:5])
+        cls.person = os.path.dirname(make.make(os.path.join(cls.tmp.name, 'p'), extra=[cls.first]))   # her export, her record, and a card
+
+    @classmethod
+    def tearDownClass(cls): cls.tmp.cleanup()
+
+    def db(self, person=None):
+        con = sqlite3.connect(f'file:{os.path.join(person or self.person, "health.sqlite")}?mode=ro', uri=True); self.addCleanup(con.close); return con
+
+    def copy(self):
+        """Her folder, copied, so that a test can add to it without changing it for the others."""
+        to = os.path.join(self.tmp.name, 'p', f'copy{len(os.listdir(os.path.join(self.tmp.name, "p")))}'); shutil.copytree(self.person, to); return to
+
+    def run_intake(self, person, *args):
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_HOME')}
+        return subprocess.run([sys.executable, '-I', os.path.join(self.tmp.name, 'p', 'code', 'loaders', 'intake.py'), person, *args], env=env, capture_output=True, text=True)
+
+    def test_a_first_intake_keeps_what_was_given_and_names_no_export_in_the_record(self):
+        src = read_json(os.path.join(self.person, 'record', 'sources.json'))
+        self.assertEqual(set(src) & {'apple_health', 'apple_health_zip', 'cpap', 'cpap_earlier', 'google_fit_zip'}, set())
+        self.assertEqual(src['home_time_zone'], make.HOME_TZ)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.person, 'originals'))), ['apple-health-2026-11-01.zip', f'cpap-{self.N[4]}'])   # no single zip set: kept in her folder
+        self.assertTrue(os.path.exists(os.path.join(self.first, 'STR.edf')))   # what was given is left where it was
+        self.assertEqual(self.db().execute('SELECT kind, last FROM loads ORDER BY id').fetchall(), [('apple', '2026-10-31'), ('cpap', self.N[4])])
+        self.assertEqual(self.db().execute("SELECT count(*) FROM _about WHERE key IN ('apple_export', 'cpap_card', 'fit_export')").fetchone()[0], 0)   # the vault names no path to an export
+
+    def test_append_card_to_existing_vault(self):
+        person = self.copy(); shutil.rmtree(os.path.join(person, 'originals'))   # nothing original is on disk
+        before = fingerprint(os.path.join(person, 'health.sqlite')); record_before = read_json(os.path.join(person, 'pipeline', 'core_built.json'))
+        later = os.path.join(self.tmp.name, 'card-later'); card.write(later, self.N)
+        r = self.run_intake(person, later, '--json'); self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        got = json.loads(r.stdout)
+        self.assertEqual(got['added'], {'cpap': dict(first=self.N[5], last=self.N[7], rows=got['added']['cpap']['rows'])}); self.assertGreater(got['added']['cpap']['rows'], 0)
+        after = fingerprint(os.path.join(person, 'health.sqlite'))
+        self.assertEqual(self.db(person).execute('SELECT count(DISTINCT night) FROM cpap_sessions').fetchone()[0], 8)
+        self.assertEqual(sorted(read_json(os.path.join(person, 'pipeline', 'cpap', 'nights2.json'))), self.N)
+        self.assertNotEqual(read_json(os.path.join(person, 'pipeline', 'core_built.json')), record_before)   # the record was rebuilt on the new nights
+        for t in APPLE_TABLES + ('results', 'conditions', 'treatments'): self.assertEqual(after[t], before[t], t)   # and nothing else moved
+        self.assertEqual(self.db(person).execute("SELECT value FROM _about WHERE key='build_state'").fetchone()[0], 'done')
+        self.assertFalse(os.path.exists(os.path.join(person, 'health.sqlite.loading')))
+
+    def test_failed_load_changes_nothing(self):
+        person = self.copy(); shutil.rmtree(os.path.join(person, 'originals'))
+        def digest(p):
+            with open(p, 'rb') as f: return hashlib.sha256(f.read()).hexdigest()
+        kept = {rel: digest(os.path.join(person, rel)) for rel in ('health.sqlite', 'pipeline/cpap/nights2.json', 'pipeline/cpap/str.json', 'pipeline/core_built.json', 'pipeline/ah/all.json')}
+        bad = os.path.join(self.tmp.name, 'card-bad'); card.write(bad, self.N, bad_header=f'{self.N[6].replace("-", "")}_230000_PLD.edf')
+        r = self.run_intake(person, bad, '--json'); self.assertEqual(r.returncode, 1)
+        error = json.loads(r.stdout)['error']
+        self.assertIn(f'{self.N[6].replace("-", "")}_230000_PLD.edf', error)   # the answer names the file that could not be read
+        self.assertEqual({rel: digest(os.path.join(person, rel)) for rel in kept}, kept)
+        self.assertEqual([f for f in os.listdir(person) if 'loading' in f], [])
+
+    def test_older_cards_and_summary_copies_given_together(self):
+        """Several cards and a folder of earlier summary copies in one go: each card's files come in, oldest first, and the copies fill the days no card holds."""
+        t = os.path.join(self.tmp.name, 'together'); os.makedirs(t)
+        new = os.path.join(t, 'new'); card.write(new, ['2026-11-10', '2026-11-11'])                       # its summary starts 11 Oct
+        old = os.path.join(t, 'old'); card.write(old, ['2026-09-01', '2026-09-02'], copied='2026-10-05')  # 2 Aug to 5 Oct
+        old_zip = shutil.make_archive(os.path.join(t, 'old-card'), 'zip', old); shutil.rmtree(old)
+        kept = os.path.join(t, 'kept.zip')
+        with zipfile.ZipFile(kept, 'w') as z:
+            z.writestr('cpap-earlier/STR-2026-07-20.edf', card.summary(['2026-07-01'], '2026-07-20')); z.writestr('cpap-earlier/SETTINGS-2026-07-20/RGL.tgt', 'MaxPress=9\n')
+        person = os.path.join(self.tmp.name, 'p', 'together'); os.makedirs(person)
+        r = self.run_intake(person, kept, new, old_zip, '--tz', make.HOME_TZ, '--json'); self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        db = self.db(person)
+        self.assertEqual(dict(db.execute("SELECT file, min(date) || ' ' || max(date) FROM cpap_str GROUP BY file")),
+                         {'STR-2026-11-11.edf': '2026-10-11 2026-11-11', 'STR-2026-10-05.edf': '2026-08-02 2026-10-04', 'STR-2026-07-20.edf': '2026-06-01 2026-07-19'})
+        self.assertEqual(db.execute('SELECT count(DISTINCT night) FROM cpap_sessions').fetchone()[0], 4)
+        self.assertEqual(db.execute("SELECT text FROM cpap_files WHERE path='cpap-earlier/SETTINGS-2026-07-20/RGL.tgt'").fetchone(), ('MaxPress=9\n',))
+        self.assertEqual(len(json.loads(r.stdout)['read']), 3)
 
 
 class BloodOxygen(unittest.TestCase):

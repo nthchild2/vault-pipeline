@@ -15,10 +15,12 @@ Each file is recognised by what is inside it, not by its name:
   about 13 months of daily summaries, so these are the only record of older nights
 - a Google Takeout that holds Google Fit (Takeout/Fit/)
 
-The person's folder is made if it isn't there. Each file is kept as given in <person folder>/originals/, and only a CPAP card that arrives as a
-zip is also unpacked there, since its files are read in place. The record's sources.json says where each one is; other record files are left
-as they are, so a person's own record can sit beside their exports. Then the scripts in pipeline/, build2.py and build_db.py run with
-VAULT_HOME set to the person's folder, which ends up holding the vault, health.sqlite. This repository's own folder is not written to.
+The person's folder is made if it isn't there. Given a folder that already holds a vault, what is given is added to it: nights the vault
+lacks from a card, a newer export in place of the one before with everything only the vault held kept, and nothing that was read earlier
+needs to be on disk. Each file is read where it is. The run works on a copy of the vault and replaces the vault only when every step has
+run: the loaders (build_db.py load), the summaries in pipeline/ worked out from the vault, build2.py and the record stages (build_db.py
+record), all with VAULT_HOME set to the person's folder. A step that stops leaves the vault and the summaries as they were. What was given is
+then kept in <person folder>/originals/. This repository's own folder is not written to.
 
 The home time zone is the one the Apple Watch or iPhone named most often (HKTimeZone), or --tz. Nothing else is guessed: a file that is
 none of the above is reported and left out.
@@ -133,113 +135,149 @@ def describe(path):
     return dict(file=name, kind=None, reason=NOT_ONE)
 
 
-def keep(src, dst):
-    """Copy a file or folder into the person's originals, unless the same name is already there."""
-    if os.path.exists(dst): return False
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    (shutil.copytree if os.path.isdir(src) else shutil.copy2)(src, dst)
-    return True
+def unpacked(path, top, work, name):
+    """A given folder as it is, or a given zip unpacked into the run's working folder: the loaders read a card's files in place."""
+    if os.path.isdir(path): return os.path.join(path, top) if top else path
+    out = os.path.join(work, name); pre = top + '/' if top else ''
+    with zipfile.ZipFile(path) as z:
+        for m in z.namelist():
+            if m.startswith(pre) and not m.endswith('/'):
+                dst = os.path.join(out, m[len(pre):]); os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with z.open(m) as a, open(dst, 'wb') as b: shutil.copyfileobj(a, b)
+    return out
 
 
-def take_cpap(home, src, cards, copies, read, left_out):
-    """Keeps the CPAP files given. The card whose daily summary reaches the latest night is read in place, as cpap-<last night>; every
-    other card is kept as given, and its summary goes into cpap-earlier as STR-<last night>.edf beside the copies given, where the vault's
-    build adds only the nights the newest card no longer holds. The machine keeps about 13 months of daily summaries, so an older copy is
-    the only record of the nights before that."""
-    earlier = os.path.join(home, 'cpap-earlier')
-    def put(name, data):
-        os.makedirs(os.path.dirname(os.path.join(earlier, name)), exist_ok=True)
-        if not os.path.exists(os.path.join(earlier, name)): open(os.path.join(earlier, name), 'wb').write(data)
-    cards.sort(key=lambda c: c[2][1])
-    for i, (p, top, (first, last)) in enumerate(cards):
-        name = f'cpap-{last}'
-        if i == len(cards) - 1:
-            if os.path.isdir(p): keep(os.path.join(p, top) if top else p, os.path.join(home, name))
-            else:
-                keep(p, os.path.join(home, name + '.zip'))
-                if not os.path.exists(os.path.join(home, name)):   # the card's files are read in place, so a zipped card is unpacked beside its zip
-                    z = zipfile.ZipFile(p); pre = top + '/' if top else ''
-                    for m in z.namelist():
-                        if m.startswith(pre) and not m.endswith('/'):
-                            out = os.path.join(home, name, m[len(pre):]); os.makedirs(os.path.dirname(out), exist_ok=True)
-                            with z.open(m) as a, open(out, 'wb') as b: shutil.copyfileobj(a, b)
-            src['cpap'] = name
-            read.append(f'CPAP card, nights to {last}')
-        else:
-            keep(os.path.join(p, top) if os.path.isdir(p) and top else p, os.path.join(home, name + ('' if os.path.isdir(p) else '.zip')))
-            put(f'STR-{last}.edf', inner_bytes(p, (top + '/' if top else '') + 'STR.edf'))
-            read.append(f'An earlier CPAP card, its daily summary to {last}')
-    for p in copies:
-        if not os.path.isdir(p): keep(p, os.path.join(home, os.path.basename(p)))
-        strs, settings = summary_copies(p)
-        for n, (first, last) in strs:
-            base = n.split('/')[-1]
-            put(base if base.upper() != 'STR.EDF' else f'STR-{last}.edf', inner_bytes(p, n))
-        for n in settings: put(SETTINGS_COPY.search(n).group(1), inner_bytes(p, n))
-        read.append(f'Earlier CPAP summaries ({len(strs)})')
-    if os.path.isdir(earlier):
-        src['cpap_earlier'] = 'cpap-earlier'
-        if not cards: left_out.append('Earlier CPAP summaries: kept, but read only beside a CPAP card')
+def copy_folders(path, work, name):
+    """The folders of a file of earlier CPAP copies that hold a daily summary (STR*.edf), as folders the loader can read. The settings files
+    kept beside a summary (SETTINGS-<date>/) are in the same folder."""
+    root = unpacked(path, '', work, name)
+    return sorted({os.path.dirname(os.path.join(root, n)) for n in members(root) if STR_COPY.search(n)})
+
+
+def keep_given(home, kept):
+    """Keep what was given in the person's own folder of originals, each under a name that says what it is. This is what happens to a given
+    file when the person has no single zip of originals. Something already there under that name is left as it is."""
+    for src, name in kept:
+        dst = os.path.join(home, name)
+        if os.path.exists(dst) or os.path.abspath(src) == os.path.abspath(dst): continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        (shutil.copytree if os.path.isdir(src) else shutil.copy2)(src, dst)
+
+
+SUMMARIES = ('ah', 'cpap', 'spo2', 'img')   # the folders of pipeline/ the steps write to, beside the files at its top
+OLD_KEYS = ('apple_health', 'apple_health_zip', 'cpap', 'cpap_earlier', 'google_fit_zip')   # where each export was, when the pipeline read them from the person's folder
+
+
+def worked_out(pipe):
+    """The worked-out files a run may rewrite, by their path inside pipeline/: the .json files at its top and in the summaries' folders."""
+    return sorted(os.path.relpath(os.path.join(r, f), pipe) for r, _, fs in os.walk(pipe) for f in fs
+                  if f.endswith('.json') and (r == pipe or os.path.relpath(r, pipe).split(os.sep)[0] in SUMMARIES)) if os.path.isdir(pipe) else []
+
+
+def snapshot(pipe, to):
+    """Copy those files aside, so that a run that fails can put them back. Returns their paths."""
+    files = worked_out(pipe)
+    for rel in files:
+        os.makedirs(os.path.dirname(os.path.join(to, rel)), exist_ok=True); shutil.copy2(os.path.join(pipe, rel), os.path.join(to, rel))
+    return files
+
+
+def restore(pipe, saved, existed):
+    """Put the worked-out files back as snapshot() found them: files a failed run wrote for the first time are removed."""
+    for rel in worked_out(pipe):
+        if rel not in existed: os.remove(os.path.join(pipe, rel))
+    for rel in existed: shutil.copy2(os.path.join(saved, rel), os.path.join(pipe, rel))
+
+
+class StepFailed(Exception):
+    """A step of the build stopped. said is the last line it wrote before stopping, which names what was wrong."""
+    def __init__(self, script, code, said): self.script, self.code, self.said = script, code, said
 
 
 def intake(person, paths, tz=None, quiet=False, to_stderr=False):
-    person = os.path.abspath(person); home = os.path.join(person, 'originals'); rec = os.path.join(person, 'record')
-    os.makedirs(home, exist_ok=True); os.makedirs(rec, exist_ok=True)
+    import sqlite3, tempfile
+    person = os.path.abspath(person); home = os.path.join(person, 'originals'); rec = os.path.join(person, 'record'); pipe = os.path.join(person, 'pipeline')
+    os.makedirs(rec, exist_ok=True)
     sp = os.path.join(rec, 'sources.json')
     src = json.load(open(sp, encoding='utf-8')) if os.path.exists(sp) else {}
     src['originals'] = home
-    read, left_out, zone = [], [], None
-    given_apple = given_fit = None   # the Apple Health export and the Takeout given to this run, if they were
-    cards, copies = [], []   # handled after the loop: the card read in place is the one whose summary reaches the latest night
+    for k in OLD_KEYS: src.pop(k, None)   # the vault holds what was read; no export is read from the person's folder any more
+    read, left_out, zone, kept = [], [], None, []
+    apples, cards, copies, fits = [], [], [], []
     for p in paths:
         p = os.path.abspath(p); kind, top = recognise(p)
         if kind == 'apple':
-            day = export_date(p, top)
-            if os.path.isdir(p):
-                name = f'apple_health_export_{day}'; keep(p if not top else os.path.join(p, top), os.path.join(home, name))
-                src['apple_health'] = name; src.pop('apple_health_zip', None)
-            else:
-                name = f'apple-health-{day}.zip'; keep(p, os.path.join(home, name))
-                # the zip is read in place; apple_health names the folder inside it, which is never unpacked
-                src['apple_health'] = top or 'apple_health_export'; src['apple_health_zip'] = name
-            zone = zone or home_zone(p, top)
-            given_apple = p
+            day = export_date(p, top); apples.append((day, p)); zone = zone or home_zone(p, top)
+            kept.append((os.path.join(p, top) if os.path.isdir(p) and top else p, f'apple_health_export_{day}' if os.path.isdir(p) else f'apple-health-{day}.zip'))
             read.append(f'Apple Health export of {day}')
         elif kind == 'cpap':
             cards.append((p, top, card_nights(p, top) or (None, dt.date.today().isoformat())))
         elif kind == 'cpap_earlier':
             copies.append(p)
         elif kind == 'fit':
-            name = 'google-takeout-fit.zip'
             if os.path.isdir(p):
                 left_out.append(f'{os.path.basename(p)}: a Google Takeout folder; give it as the zip Takeout made'); continue
-            keep(p, os.path.join(home, name)); src['google_fit_zip'] = name
-            given_fit = p
-            read.append('Google Fit, from a Google Takeout')
+            fits.append(p); kept.append((p, 'google-takeout-fit.zip')); read.append('Google Fit, from a Google Takeout')
         else:
             left_out.append(f'{os.path.basename(p)}: {NOT_ONE}')
-    take_cpap(home, src, cards, copies, read, left_out)
-    # the cards as folders the loader can read, oldest first: a card given as a folder is read where it is, one given as a zip from where
-    # take_cpap unpacked the newest (an older zipped card gives only its daily summary, which take_cpap put with the earlier copies)
-    given_cards = [(os.path.join(p, top) if top else p) if os.path.isdir(p) else os.path.join(home, f'cpap-{last}')
-                   for p, top, (first, last) in cards if os.path.isdir(p) or os.path.isdir(os.path.join(home, f'cpap-{last}'))]
-    if len(cards) > 1: copies = copies or [home]   # an older card's summary is among the earlier copies
+    cards.sort(key=lambda c: c[2][1])   # oldest first: a later copy's daily summary replaces an earlier copy's
+    for i, (p, top, (first, last)) in enumerate(cards):
+        kept.append((os.path.join(p, top) if os.path.isdir(p) and top else p, f'cpap-{last}' + ('' if os.path.isdir(p) else '.zip')))
+        read.append(f'CPAP card, nights to {last}' if i == len(cards) - 1 else f'An earlier CPAP card, nights to {last}')
+    for p in copies:
+        strs, _ = summary_copies(p); kept.append((p, 'cpap-earlier' if os.path.isdir(p) else os.path.basename(p)))
+        read.append(f'Earlier CPAP summaries ({len(strs)})')
     src['home_time_zone'] = tz or src.get('home_time_zone') or zone
     if not src['home_time_zone']:
         raise NoZone('No time zone could be read from the exports. Give the home time zone with --tz, for example --tz America/Mexico_City')
     json.dump(src, open(sp, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
-    env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
-    env['VAULT_HOME'] = person
-    # what this run was given, for the loaders: each card (oldest first), and the folder of earlier summary copies if any came with them
-    env['VAULT_GIVEN_CPAP'] = os.pathsep.join(given_cards)
-    env['VAULT_GIVEN_APPLE'] = given_apple or ''
-    env['VAULT_GIVEN_FIT'] = given_fit or ''
-    env['VAULT_GIVEN_CPAP_EARLIER'] = os.path.join(home, 'cpap-earlier') if copies and os.path.isdir(os.path.join(home, 'cpap-earlier')) else ''
-    out = subprocess.DEVNULL if quiet else (sys.stderr if to_stderr else None)
-    for script, *args in STEPS:
-        if not quiet: print(f'Running {script}', *args, file=sys.stderr if to_stderr else sys.stdout, flush=True)
-        subprocess.run([sys.executable, '-I', os.path.join(CODE, script), *args], env=env, cwd=person, check=True, stdout=out)
-    return dict(vault=os.path.join(person, 'health.sqlite'), read=read, left_out=left_out, home_time_zone=src['home_time_zone'])
+
+    vault = os.path.join(person, 'health.sqlite'); loading = vault + '.loading'
+    for f in (loading, loading + '-wal', loading + '-shm'):   # left by a run that was stopped
+        if os.path.exists(f): os.remove(f)
+    known = 0
+    if os.path.exists(vault):   # the run works on a copy, and the vault is only replaced once every step has run
+        a = sqlite3.connect(f'file:{vault}?mode=ro', uri=True); b = sqlite3.connect(loading)
+        with b: a.backup(b)
+        if b.execute("SELECT 1 FROM sqlite_master WHERE name='loads'").fetchone(): known = b.execute('SELECT coalesce(max(id), 0) FROM loads').fetchone()[0]
+        a.close(); b.close()
+    out = sys.stderr if to_stderr else sys.stdout
+    with tempfile.TemporaryDirectory(prefix='intake-') as work:
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
+        env.update(VAULT_HOME=person, VAULT_DB=loading,
+                   # what this run was given, for the loaders (loaders/build_db.py): exports oldest first, cards oldest first, and the folders of earlier summary copies
+                   VAULT_GIVEN_APPLE=os.pathsep.join(p for _, p in sorted(apples)), VAULT_GIVEN_FIT=os.pathsep.join(fits),
+                   VAULT_GIVEN_CPAP=os.pathsep.join(unpacked(p, top, work, f'card{i}') for i, (p, top, _) in enumerate(cards)),
+                   VAULT_GIVEN_CPAP_EARLIER=os.pathsep.join(d for i, p in enumerate(copies) for d in copy_folders(p, work, f'copies{i}')))
+        saved = os.path.join(work, 'pipeline-before'); existed = snapshot(pipe, saved)
+        try:
+            for script, *args in STEPS:
+                if not quiet: print(f'Running {script}', *args, file=out, flush=True)
+                r = subprocess.run([sys.executable, '-I', os.path.join(CODE, script), *args], env=env, cwd=person, stdout=subprocess.DEVNULL if quiet else out, stderr=subprocess.PIPE, text=True)
+                if r.stderr and not quiet: print(r.stderr, end='', file=sys.stderr, flush=True)
+                if r.returncode:
+                    said = [l for l in (r.stderr or '').strip().splitlines() if l.strip()]
+                    raise StepFailed(script, r.returncode, said[-1].strip() if said else '')
+            con = sqlite3.connect(loading)
+            added = {k: dict(first=a, last=b, rows=n) for k, a, b, n in con.execute('SELECT kind, min(first), max(last), sum(added) FROM loads WHERE id > ? GROUP BY kind', (known,))}
+            con.execute('PRAGMA wal_checkpoint(TRUNCATE)'); con.close()
+        except BaseException:   # the vault was never touched; the working copy and the summaries the run rewrote go back to what they were
+            for f in (loading, loading + '-wal', loading + '-shm'):
+                if os.path.exists(f): os.remove(f)
+            restore(pipe, saved, existed)
+            raise
+        if os.path.exists(vault):   # nothing of the old vault's write-ahead log may be read into the new file
+            old = sqlite3.connect(vault)
+            try: old.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            except sqlite3.OperationalError: pass
+            old.close()
+            for f in (vault + '-wal', vault + '-shm'):
+                if os.path.exists(f): os.remove(f)
+        os.replace(loading, vault)
+        for f in (loading + '-wal', loading + '-shm'):
+            if os.path.exists(f): os.remove(f)
+        keep_given(home, kept)   # only once the vault holds what was given
+    return dict(vault=vault, read=read, left_out=left_out, home_time_zone=src['home_time_zone'], added=added)
 
 
 class NoZone(SystemExit):
@@ -256,11 +294,13 @@ if __name__ == '__main__':
     if as_json:
         try: got = intake(args[0], args[1:], tz, quiet, to_stderr=True)
         except NoZone as e: print(json.dumps(dict(error=str(e.code), needs='tz'))); sys.exit(2)
-        except subprocess.CalledProcessError as e:
-            print(json.dumps(dict(error=f'{os.path.relpath(e.cmd[2], CODE)} stopped with an error (exit {e.returncode}).'))); sys.exit(1)
+        except StepFailed as e:
+            print(json.dumps(dict(error=e.said or f'{e.script} stopped with an error (exit {e.code}).', step=e.script), ensure_ascii=False)); sys.exit(1)
         print(json.dumps(got, ensure_ascii=False)); sys.exit()
-    got = intake(args[0], args[1:], tz, quiet)
+    try: got = intake(args[0], args[1:], tz, quiet)
+    except StepFailed as e: raise SystemExit(f'{e.script} stopped (exit {e.code}): {e.said}\nNothing was changed.')
     print('Read:', '; '.join(got['read']) or 'nothing')
     for x in got['left_out']: print('Left out:', x)
+    for kind, x in got['added'].items(): print('Added:', kind, x['first'], 'to', x['last'])
     print('Home time zone:', got['home_time_zone'])
     print(got['vault'])
