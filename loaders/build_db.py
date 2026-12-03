@@ -25,7 +25,9 @@ REC = os.environ.get('VAULT_RECORD') or os.path.join(ME, 'record')
 SRC = json.load(open(os.path.join(REC, 'sources.json'), encoding='utf-8'))   # where this person's originals are, and their home time zone
 HOME = os.path.expanduser(SRC['originals'])
 in_originals = lambda k: os.path.join(HOME, SRC[k]) if SRC.get(k) else None   # None: this person has no such source
-DB = os.environ.get('VAULT_DB') or os.path.join(ME, 'health.sqlite')   # VAULT_DB: the copy a load works on (loaders/intake.py)
+# VAULT_LOADING: the copy of the vault a load works on (loaders/intake.py sets it, and nothing else may). It is not VAULT_DB, which Bitácora's
+# server uses for the vault it shows: a builder started from there for another person's folder must never write to that vault
+DB = os.environ.get('VAULT_LOADING') or os.path.join(ME, 'health.sqlite')
 PIPE = os.path.join(ME, 'pipeline')   # files worked out from the originals
 sys.path.insert(0, os.path.join(HD, 'pipeline')); import originals   # the Apple export from its folder or its archive
 import importlib.util   # pipeline/read/quotes.py: the one squash every quote is checked with, loaded by its path
@@ -578,6 +580,8 @@ def load_cpap_earlier():   # the stage on its own: copies of the daily summary g
 
 # ---------------------------------------------------------------- records built by the dashboard pipeline
 def load_record():
+    # what the person wrote, as the vault holds it: a note whose file has gone to the zip of originals is kept (see notes, below)
+    held_notes = dict(con.execute('SELECT file, text FROM notes').fetchall()) if is_table('notes') else {}
     drop('results', 'lab_reports', 'timeline', 'labs', 'events', 'conditions', 'treatments', 'treatment_effects', 'symptoms', 'reported_lists', 'followups', 'to_confirm', 'profile', 'studies', 'serology', 'catecholamines', 'documents', 'dicom_files', 'notes',
          'imaging_studies', 'imaging_series', 'imaging_extras', 'dental', 'vault_notes', 'care_team', 'profile_devices', 'surgeries',
          'import_items', 'purchases', 'own_words', 'record_conflicts', 'record_corrections', 'orders', 'confirmed_conflicts')
@@ -727,6 +731,7 @@ def load_record():
     for f in SRC.get('notes', []):   # what the person wrote or said about their own history
         p = os.path.join(HOME, f)
         if os.path.exists(p): con.execute('INSERT INTO notes VALUES (?,?)', (f, open(p, encoding='utf-8').read()))
+        elif f in held_notes: con.execute('INSERT INTO notes VALUES (?,?)', (f, held_notes[f]))   # the file is not on disk any more: the vault's copy stays
     # ---- what came from the personal database on 12 Nov 2026 (record/readings/personal-database-2026-11-12.py): every item with what was done with it, and the
     # small lists that have no other home. The events, treatments, documents, results and readings among them are already in the tables above.
     I = C.get('imported') or {}; J = lambda x: json.dumps(x, ensure_ascii=False) if x not in (None, [], {}) else None

@@ -804,6 +804,7 @@ class IntakeAppend(unittest.TestCase):
             self.assertEqual(db.execute('SELECT kind, first, last FROM loads ORDER BY id').fetchall(),
                              [('apple', '2026-04-30', '2026-10-31'), ('cpap', self.N[0], self.N[4]), ('cpap', self.N[5] if with_manifest else self.N[0], self.N[7])], with_manifest)
             self.assertEqual(db.execute("SELECT value FROM _about WHERE key='apple_export_date'").fetchone(), ('2026-11-01',))
+            self.assertEqual(sorted(json.loads(r.stdout)['added']), ['cpap'])   # what the vault already held is not reported as added
             fresh = os.path.join(self.tmp.name, 'p', f'fresh{with_manifest}'); os.makedirs(fresh)
             self.assertEqual(self.run_intake(fresh, later, '--tz', make.HOME_TZ, '--quiet').returncode, 0)
             a, b = fingerprint(os.path.join(person, 'health.sqlite')), fingerprint(os.path.join(fresh, 'health.sqlite'))
@@ -824,6 +825,33 @@ class IntakeAppend(unittest.TestCase):
         stages = lambda out: [l.split('stage ')[1] for l in out.splitlines() if ' stage ' in l]
         self.assertEqual(stages(run('record', 'sources', 'fts')), ['record', 'sources', 'fts', 'times'])
         self.assertEqual(stages(run('record')), ['record', 'docfacts', 'kept', 'archive', 'sources', 'fts', 'times'])   # (she has no imported files: that stage is skipped)
+
+    def test_a_note_whose_file_is_gone_stays_in_the_vault(self):
+        """What the person wrote is read from a file in their folder; once that file has gone to the zip of originals, a rebuild keeps the note."""
+        person = self.copy(); env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
+        rebuild = lambda: subprocess.run([sys.executable, '-I', os.path.join(self.tmp.name, 'p', 'code', 'loaders', 'build_db.py'), 'record', 'sources', 'fts'], env={**env, 'VAULT_HOME': person},
+                                         cwd=person, check=True, stdout=subprocess.DEVNULL)
+        sp = os.path.join(person, 'record', 'sources.json'); src = read_json(sp); src.update(originals=os.path.join(person, 'originals'), notes=['notes/history.md', 'notes/never-there.md']); make.write_json(sp, src)
+        make.write(os.path.join(person, 'originals', 'notes', 'history.md'), 'I had my tonsils out as a child.\n')
+        rebuild(); notes = lambda: sqlite3.connect(os.path.join(person, 'health.sqlite')).execute('SELECT file, text FROM notes').fetchall()
+        self.assertEqual(notes(), [('notes/history.md', 'I had my tonsils out as a child.\n')])
+        shutil.rmtree(os.path.join(person, 'originals', 'notes'))
+        rebuild(); self.assertEqual(notes(), [('notes/history.md', 'I had my tonsils out as a child.\n')])
+        make.write(os.path.join(person, 'originals', 'notes', 'history.md'), 'Corrected.\n')   # given again, the file is the word on it
+        rebuild(); self.assertEqual(notes(), [('notes/history.md', 'Corrected.\n')])
+
+    def test_the_builder_writes_only_to_the_vault_of_the_folder_it_was_given(self):
+        """Bitácora's server names the vault it shows in VAULT_DB, and the builder is started from there for other people's folders: it must
+        write to the folder VAULT_HOME names and nowhere else. (On 2 December 2026 it took VAULT_DB as the vault to write, and a test's
+        made-up record went into the first vault.)"""
+        person = self.copy(); other = os.path.join(self.tmp.name, 'someone-else.sqlite'); shutil.copy(os.path.join(self.person, 'health.sqlite'), other)
+        with open(other, 'rb') as f: before = hashlib.sha256(f.read()).hexdigest()
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_LOADING')}
+        for args in (['loaders/build_db.py', 'record', 'sources', 'fts'], ['loaders/build_db.py', 'load'], ['pipeline/cpap/full.py']):
+            subprocess.run([sys.executable, '-I', os.path.join(self.tmp.name, 'p', 'code', args[0]), *args[1:]], env={**env, 'VAULT_HOME': person, 'VAULT_DB': other}, cwd=person, check=True,
+                           stdout=subprocess.DEVNULL)
+        with open(other, 'rb') as f: self.assertEqual(hashlib.sha256(f.read()).hexdigest(), before)
+        self.assertEqual([f for f in os.listdir(self.tmp.name) if f.startswith('someone-else.sqlite-')], [])   # not even opened for writing
 
     def test_older_cards_and_summary_copies_given_together(self):
         """Several cards and a folder of earlier summary copies in one go: each card's files come in, oldest first, and the copies fill the days no card holds."""

@@ -248,8 +248,9 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
         a.close(); b.close()
     out = sys.stderr if to_stderr else sys.stdout
     with tempfile.TemporaryDirectory(prefix='intake-') as work:
-        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
-        env.update(VAULT_HOME=person, VAULT_DB=loading,
+        env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_LOADING')}
+        env.update(VAULT_HOME=person, VAULT_LOADING=loading,   # the steps work on the copy; the name is one nothing else sets
+                  
                    # what this run was given, for the loaders (loaders/build_db.py): exports oldest first, cards oldest first, and the folders of earlier summary copies
                    VAULT_GIVEN_APPLE=os.pathsep.join(p for _, p in sorted(apples)), VAULT_GIVEN_FIT=os.pathsep.join(fits),
                    VAULT_GIVEN_CPAP=os.pathsep.join(unpacked(p, top, work, f'card{i}') for i, (p, top, _) in enumerate(cards)),
@@ -261,7 +262,7 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
                     con = sqlite3.connect(loading); latest = dict(con.execute('SELECT kind, max(id) FROM loads GROUP BY kind')); con.close()
                     for kind, path, day in archived:
                         r = subprocess.run([sys.executable, '-I', os.path.join(CODE, 'loaders', 'archive.py'), 'add', kind, str(latest.get(kind) or 0), day, path, '--keep'],
-                                           env={k: v for k, v in env.items() if k != 'VAULT_DB'}, cwd=person, stdout=subprocess.DEVNULL if quiet else out, stderr=subprocess.PIPE, text=True)
+                                           env={k: v for k, v in env.items() if k != 'VAULT_LOADING'}, cwd=person, stdout=subprocess.DEVNULL if quiet else out, stderr=subprocess.PIPE, text=True)
                         if r.returncode: raise StepFailed('loaders/archive.py', r.returncode, ((r.stderr or '').strip().splitlines() or [''])[-1])
                 if not quiet: print(f'Running {script}', *args, file=out, flush=True)
                 r = subprocess.run([sys.executable, '-I', os.path.join(CODE, script), *args], env=env, cwd=person, stdout=subprocess.DEVNULL if quiet else out, stderr=subprocess.PIPE, text=True)
@@ -270,7 +271,7 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
                     said = [l for l in (r.stderr or '').strip().splitlines() if l.strip()]
                     raise StepFailed(script, r.returncode, said[-1].strip() if said else '')
             con = sqlite3.connect(loading)
-            added = {k: dict(first=a, last=b, rows=n) for k, a, b, n in con.execute('SELECT kind, min(first), max(last), sum(added) FROM loads WHERE id > ? GROUP BY kind', (known,))}
+            added = {k: dict(first=a, last=b, rows=n) for k, a, b, n in con.execute('SELECT kind, min(first), max(last), sum(added) FROM loads WHERE id > ? AND sha256 IS NOT NULL GROUP BY kind', (known,))}   # (a load with no hash was written for what the vault already held)
             con.execute('PRAGMA wal_checkpoint(TRUNCATE)'); con.close()
         except BaseException:   # the vault was never touched; the working copy and the summaries the run rewrote go back to what they were
             for f in (loading, loading + '-wal', loading + '-shm'):
@@ -289,7 +290,7 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
             if os.path.exists(f): os.remove(f)
         if src.get('originals_zip'):   # in the zip and verified there: what lies inside the person's folder goes to the Trash
             for kind, path, day in archived:
-                subprocess.run([sys.executable, '-I', os.path.join(CODE, 'loaders', 'archive.py'), 'trash', path], env={k: v for k, v in env.items() if k != 'VAULT_DB'}, cwd=person, stdout=subprocess.DEVNULL)
+                subprocess.run([sys.executable, '-I', os.path.join(CODE, 'loaders', 'archive.py'), 'trash', path], env={k: v for k, v in env.items() if k != 'VAULT_LOADING'}, cwd=person, stdout=subprocess.DEVNULL)
         else: keep_given(home, kept)   # only once the vault holds what was given
     return dict(vault=vault, read=read, left_out=left_out, home_time_zone=src['home_time_zone'], added=added)
 

@@ -5,13 +5,13 @@
   vault.has(con, 'cpap_str')      whether a table or view is there
   vault.home_clock(utc_seconds)   'YYYY-MM-DD HH:MM:SS' on the home clock
 
-The vault is health.sqlite in the person's folder (VAULT_HOME), or the file VAULT_DB names: a load works on a copy and
+The vault is health.sqlite in the person's folder (VAULT_HOME), or the file VAULT_LOADING names: a load works on a copy and
 only replaces the vault once every step has run. The summaries read what the vault holds and never the original files.
 """
 import os, sqlite3, datetime as dt, zoneinfo
 import originals
 
-PATH = os.environ.get('VAULT_DB') or os.path.join(originals.ME, 'health.sqlite')
+PATH = os.environ.get('VAULT_LOADING') or os.path.join(originals.ME, 'health.sqlite')
 _zone = None
 
 
