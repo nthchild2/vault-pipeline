@@ -1,68 +1,64 @@
-import re,json,sys,collections,datetime as dt,os,glob,math
-sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals   # where this person's originals are
-X=originals.Files('apple_health','apple_health_zip')   # the Apple Health export, from its folder or, when that is gone, its archive
+import json,sys,collections,datetime as dt,os
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals,vault   # the person's folder, and their vault
+# The daily series, sleep, workouts and rings from Apple Health, written to ah/all.json for build2.py, from what the vault holds of the
+# export (records, workouts, workout_stats, activity_summaries). Every day and hour here is on the home clock, as the export wrote every
+# time: the vault's own clock columns follow the person on trips, so the times are taken from the universal time instead.
 out=originals.out('ah/all.json')
-if not X.here: json.dump({},open(out,'w')); print('No Apple Health export in sources.json: wrote an empty '+out); sys.exit()   # nothing to read is not an error
-attr=re.compile(r'(\w+)="([^"]*)"')
-P='HKQuantityTypeIdentifier'
+con=vault.open()
+if not vault.has(con,'records') or not con.execute('SELECT 1 FROM records LIMIT 1').fetchone():
+    json.dump({},open(out,'w')); print('No Apple Health records in the vault: wrote an empty '+out); sys.exit()   # nothing to read is not an error
+H=vault.home_clock
+P=''   # the vault keeps a record's type without Apple's prefix
 SUM={P+'StepCount':'steps',P+'ActiveEnergyBurned':'energy',P+'BasalEnergyBurned':'basal',P+'AppleExerciseTime':'exercise',P+'DistanceWalkingRunning':'distance',P+'DistanceCycling':'cycling',P+'FlightsClimbed':'flights',P+'AppleStandTime':'standmin',P+'TimeInDaylight':'daylight'}
 MEAN={P+'RestingHeartRate':'rhr',P+'HeartRateVariabilitySDNN':'hrv',P+'OxygenSaturation':'spo2',P+'RespiratoryRate':'resp',P+'VO2Max':'vo2',P+'BodyMass':'weight',P+'BodyMassIndex':'bmi',P+'BodyFatPercentage':'fat',P+'LeanBodyMass':'lean',P+'WalkingSpeed':'walkspeed',P+'WalkingStepLength':'steplen',P+'WalkingDoubleSupportPercentage':'dsupport',P+'WalkingAsymmetryPercentage':'asym',P+'WalkingHeartRateAverage':'walkhr',P+'AppleSleepingWristTemperature':'wristtemp',P+'EnvironmentalAudioExposure':'noise',P+'PhysicalEffort':'effort',P+'StairAscentSpeed':'stairup',P+'StairDescentSpeed':'stairdown',P+'HeartRateRecoveryOneMinute':'hrr',P+'AppleWalkingSteadiness':'steady',P+'SixMinuteWalkTestDistance':'sixmw',P+'BodyTemperature':'bodytemp'}
 ds=collections.defaultdict(lambda:collections.defaultdict(float)); dm=collections.defaultdict(lambda:[0,0.0])
 hrd=collections.defaultdict(lambda:[0,0.0,1e9,-1e9]); hrhour=collections.defaultdict(lambda:[0,0.0]); hrnight=collections.defaultdict(lambda:[0,0.0,1e9])
 sleep=collections.defaultdict(lambda:collections.defaultdict(lambda:collections.defaultdict(float)));bed={}
 events=[];bp=collections.defaultdict(dict);glu=[];workouts=[];rings=[];counts=collections.Counter();standh=collections.Counter()
-CAT={'HKCategoryTypeIdentifierHighHeartRateEvent':'High heart rate alert','HKCategoryTypeIdentifierLowCardioFitnessEvent':'Low cardio fitness alert','HKCategoryTypeIdentifierMindfulSession':'Mindful session','HKCategoryTypeIdentifierAudioExposureEvent':'Loud noise alert'}
+CAT={'HighHeartRateEvent':'High heart rate alert','LowCardioFitnessEvent':'Low cardio fitness alert','MindfulSession':'Mindful session','AudioExposureEvent':'Loud noise alert'}
 hand=collections.Counter()
 def parse(d): return dt.datetime.strptime(d[:19],'%Y-%m-%d %H:%M:%S')
-with X.open('export.xml') as f:
-    wk=None
-    for line in f:
-        s=line.lstrip()
-        if s.startswith('<Record '):
-            m=re.search(r'type="(\w+)"',s); t=m.group(1) if m else ''
-            if t=='HKQuantityTypeIdentifierHeartRate':
-                a=dict(attr.findall(s))
-                if 'Watch' not in a.get('sourceName',''): continue
-                v=float(a['value']); d=a['startDate'][:10]; h=int(a['startDate'][11:13])
-                x=hrd[d]; x[0]+=1;x[1]+=v;x[2]=min(x[2],v);x[3]=max(x[3],v)
-                y=hrhour[(d[:7],h)]; y[0]+=1;y[1]+=v
-                if h<5: z=hrnight[d]; z[0]+=1;z[1]+=v;z[2]=min(z[2],v)
-                continue
-            if t=='HKCategoryTypeIdentifierSleepAnalysis':
-                a=dict(attr.findall(s)); st=parse(a['startDate']); en=parse(a['endDate'])
-                night=(st-dt.timedelta(hours=12)).date().isoformat(); src=a.get('sourceName','')
-                sleep[night][src][a.get('value','').replace('HKCategoryValueSleepAnalysis','')]+=(en-st).total_seconds()/3600
-                if a.get('value','').find('Asleep')>=0:
-                    bed.setdefault((night,src),[]).append((st,en))
-                continue
-            if t in CAT:
-                a=dict(attr.findall(s)); events.append((a['startDate'][:16],CAT[t])); continue
-            if t=='HKCategoryTypeIdentifierHandwashingEvent': a=dict(attr.findall(s)); hand[a['startDate'][:7]]+=1; continue
-            if t=='HKCategoryTypeIdentifierAppleStandHour':
-                a=dict(attr.findall(s))
-                if a.get('value','').endswith('Stood'): standh[a['startDate'][:10]]+=1
-                continue
-            if t not in SUM and t not in MEAN and t not in (P+'BloodPressureSystolic',P+'BloodPressureDiastolic',P+'BloodGlucose'): continue
-            a=dict(attr.findall(s))
-            try:v=float(a.get('value',''))
-            except: continue
-            d=a.get('startDate','')[:10]
-            if t in SUM: ds[(SUM[t],d)][a.get('sourceName','')]+=v
-            elif t in MEAN: x=dm[(MEAN[t],d)]; x[0]+=1;x[1]+=v
-            elif t==P+'BloodGlucose': glu.append((a['startDate'][:16],v))
-            else: bp[a['startDate'][:16]]['s' if 'Systolic' in t else 'd']=v
-        elif s.startswith('<Workout '):
-            if wk is not None: workouts.append(wk)
-            a=dict(attr.findall(s)); wk=dict(type=a.get('workoutActivityType','').replace('HKWorkoutActivityType',''),t=a.get('startDate','')[:16],min=round(float(a.get('duration') or 0),1))
-        elif s.startswith('<WorkoutStatistics') and wk is not None:
-            a=dict(attr.findall(s)); ty=a.get('type','')
-            if 'ActiveEnergy' in ty: wk['kcal']=round(float(a.get('sum',0)))
-            if 'Distance' in ty and a.get('sum'): wk['km']=round(float(a['sum']),2)
-            if ty.endswith('HeartRate') and a.get('average'): wk['hr']=round(float(a['average']));wk['hrmax']=round(float(a.get('maximum',0)))
-        elif s.startswith('</Workout>') and wk is not None:
-            workouts.append(wk); wk=None
-        elif s.startswith('<ActivitySummary '):
-            a=dict(attr.findall(s)); rings.append((a.get('dateComponents'),round(float(a.get('activeEnergyBurned',0))),round(float(a.get('activeEnergyBurnedGoal',0))),round(float(a.get('appleExerciseTime',0))),round(float(a.get('appleExerciseTimeGoal',0))),round(float(a.get('appleStandHours',0))),round(float(a.get('appleStandHoursGoal',0)))))
+OTHER=('HeartRate','SleepAnalysis','HandwashingEvent','AppleStandHour','BloodPressureSystolic','BloodPressureDiastolic','BloodGlucose')
+want=sorted(set(SUM)|set(MEAN)|set(CAT)|set(OTHER))
+for t,src,v,vt,su,eu in con.execute(f"SELECT type,source,value,value_text,start_utc,end_utc FROM records WHERE type IN ({','.join('?'*len(want))}) ORDER BY id",want):
+    src=src or ''; s=H(su)
+    if t=='HeartRate':
+        if 'Watch' not in src or v is None: continue
+        d=s[:10]; h=int(s[11:13])
+        x=hrd[d]; x[0]+=1;x[1]+=v;x[2]=min(x[2],v);x[3]=max(x[3],v)
+        y=hrhour[(d[:7],h)]; y[0]+=1;y[1]+=v
+        if h<5: z=hrnight[d]; z[0]+=1;z[1]+=v;z[2]=min(z[2],v)
+        continue
+    if t=='SleepAnalysis':
+        st=parse(s); en=parse(H(eu)); stage=(vt or '').replace('SleepAnalysis','')
+        night=(st-dt.timedelta(hours=12)).date().isoformat()
+        sleep[night][src][stage]+=(en-st).total_seconds()/3600
+        if stage.find('Asleep')>=0: bed.setdefault((night,src),[]).append((st,en))
+        continue
+    if t in CAT: events.append((s[:16],CAT[t])); continue
+    if t=='HandwashingEvent': hand[s[:7]]+=1; continue
+    if t=='AppleStandHour':
+        if (vt or '').endswith('Stood'): standh[s[:10]]+=1
+        continue
+    if v is None: continue
+    d=s[:10]
+    if t in SUM: ds[(SUM[t],d)][src]+=v
+    elif t in MEAN: x=dm[(MEAN[t],d)]; x[0]+=1;x[1]+=v
+    elif t=='BloodGlucose': glu.append((s[:16],v))
+    else: bp[s[:16]]['s' if 'Systolic' in t else 'd']=v
+stats=collections.defaultdict(list)
+if vault.has(con,'workout_stats'):
+    for w,ty,sm,avg,mx in con.execute('SELECT workout_id,type,sum,average,maximum FROM workout_stats ORDER BY rowid'): stats[w].append((ty or '',sm,avg,mx))
+for w,activity,su,dur in (con.execute('SELECT id,activity,start_utc,duration_min FROM workouts ORDER BY id') if vault.has(con,'workouts') else ()):
+    wk=dict(type=activity or '',t=H(su)[:16] if su is not None else '',min=round(dur or 0,1))
+    for ty,sm,avg,mx in stats[w]:
+        if 'ActiveEnergy' in ty: wk['kcal']=round(sm or 0)
+        if 'Distance' in ty and sm is not None: wk['km']=round(sm,2)
+        if ty.endswith('HeartRate') and avg is not None: wk['hr']=round(avg);wk['hrmax']=round(mx or 0)
+    workouts.append(wk)
+z=lambda x:round(x or 0)
+for row in (con.execute('SELECT date,energy,energy_goal,exercise_min,exercise_goal,stand_hours,stand_goal FROM activity_summaries ORDER BY rowid') if vault.has(con,'activity_summaries') else ()):
+    rings.append((row[0],*[z(x) for x in row[1:]]))
 res=collections.defaultdict(dict)
 for (k,d),src in ds.items(): res[k][d]=round(max(src.values()),2)
 for (k,d),x in dm.items():
@@ -95,4 +91,4 @@ for (m,h),y in hrhour.items(): month_hour.setdefault(m,[None]*24)[h]=round(y[1]/
 bpl=sorted((k,v['s'],v['d']) for k,v in bp.items() if 's' in v and 'd' in v)
 json.dump(dict(daily=res,bed=S,hrhour=month_hour,events=sorted(events),bp=bpl,glucose=sorted(glu),workouts=workouts,rings=rings,hand=dict(hand)),open(out,'w'))
 print({k:(len(v),min(v),max(v)) for k,v in res.items()})
-print(len(workouts),workouts[:2],workouts[-1]); print(len(S),rings[-1],len(bpl),len(events))
+print(len(workouts),'workouts',len(S),'nights of sleep',len(rings),'rings',len(bpl),'blood pressure readings',len(events),'events')

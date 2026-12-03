@@ -359,7 +359,29 @@ class SummariesFromVault(unittest.TestCase):
         cls.card = os.path.join(cls.tmp.name, 'card'); card.write(cls.card, cls.NIGHTS)
         cls.person = os.path.dirname(make.make(os.path.join(cls.tmp.name, 'p'), extra=[cls.card]))
         cls.plain = os.path.dirname(make.make(os.path.join(cls.tmp.name, 'plain'), new=True))   # no CPAP card
-        shutil.rmtree(os.path.join(cls.person, 'originals'))   # from here on, nothing original is on disk
+        # a person from the same export with an ECG and a workout route added, as an export holds them, and the same card
+        cls.export = os.path.join(cls.tmp.name, 'export-rich.zip'); shutil.copy(os.path.join(cls.tmp.name, 'p', 'given', 'export.zip'), cls.export)
+        r = __import__('random').Random(7)
+        beats = [(800 if i % 400 == 0 else 0) + r.randint(-20, 20) for i in range(15360)]   # 30 s at 512 Hz, a beat every 400 samples
+        ecg = ['Name,Elena Prueba Sanz', 'Recorded Date,2026-08-15 10:00:00 -0500', 'Classification,Sinus Rhythm', 'Software Version,11.0', 'Device,"Watch7,1"',
+               'Sample Rate,512 hertz', 'Lead,Lead I', 'Unit,µV', ''] + [str(v) for v in beats]
+        gpx = ['<?xml version="1.0" encoding="UTF-8"?>', '<gpx><trk><trkseg>'] + [
+            f'<trkpt lon="{-74.05 + i * 0.0004:.6f}" lat="{4.65 + i * 0.0003:.6f}"><ele>2600</ele><time>2026-09-01T12:{i:02d}:00Z</time></trkpt>' for i in range(40)] + ['</trkseg></trk></gpx>']
+        with zipfile.ZipFile(cls.export, 'a', zipfile.ZIP_DEFLATED) as z:
+            z.writestr('apple_health_export/electrocardiograms/ecg_2026-08-15.csv', '\n'.join(ecg) + '\n')
+            z.writestr('apple_health_export/workout-routes/route_2026-09-01_7.00am.gpx', '\n'.join(gpx) + '\n')
+        cls.rich = os.path.join(cls.tmp.name, 'p', 'rich'); os.makedirs(cls.rich); make.run(cls.rich, 'loaders/intake.py', cls.rich, cls.export, cls.card, '--quiet')
+        cls.cardonly = os.path.join(cls.tmp.name, 'p', 'cardonly'); os.makedirs(cls.cardonly); make.run(cls.cardonly, 'loaders/intake.py', cls.cardonly, cls.card, '--tz', make.HOME_TZ, '--quiet')
+        for person in (cls.person, cls.rich, cls.cardonly): shutil.rmtree(os.path.join(person, 'originals'))   # from here on, nothing original is on disk
+        cls.ref = {}
+
+    def reference(self, name):
+        """A reference summary of the richer export and the card, worked out once."""
+        if name not in self.ref:
+            if name == 'spo2_agg.py': work = {'ah/all.json': self.reference('ah_all.py'), 'cpap/nights2.json': self.reference('cpap_full.py')}
+            else: work = None
+            self.ref[name] = reference(name, card=self.card, apple=self.export, work=work)
+        return self.ref[name]
 
     @classmethod
     def tearDownClass(cls): cls.tmp.cleanup()
@@ -379,6 +401,49 @@ class SummariesFromVault(unittest.TestCase):
         got = self.summary('pipeline/cpap/full.py', 'cpap/nights2.json')
         self.assertEqual(sorted(got), self.NIGHTS); self.assertEqual(differences(got, want), [])
 
+    def test_all_from_vault(self):
+        want = self.reference('ah_all.py')
+        got = self.summary('pipeline/ah/all.py', 'ah/all.json', self.rich)
+        self.assertGreater(len(got['daily']['steps']), 150); self.assertGreater(len(got['bed']), 150); self.assertTrue(got['workouts'] and got['rings'] and got['bp'])
+        self.assertEqual(differences(got, want), [])   # she flies to Madrid in August: days and nights stay on the home clock, as the export wrote them
+
+    def test_ecg_from_vault(self):
+        want = self.reference('ah_ecg.py')
+        got = self.summary('pipeline/ah/ecg.py', 'ah/ecg.json', self.rich)
+        self.assertEqual([(e['t'], e['c']) for e in got], [('2026-08-15 10:00', 'Sinus Rhythm')])   # recorded in Madrid, told on the home clock
+        self.assertTrue(got[0]['hr'] and len(got[0]['s']) == 1280)
+        self.assertEqual(differences(got, want), [])
+
+    def test_routes_from_vault(self):
+        want = self.reference('ah_routes.py')
+        got = self.summary('pipeline/ah/routes.py', 'ah/routes.json', self.rich)
+        self.assertEqual([(x['d'], len(x['xy'])) for x in got], [('2026-09-01', 40)]); self.assertGreater(got[0]['km'], 1)
+        self.assertEqual(differences(got, want), [])
+
+    def test_oxygen_from_vault(self):
+        want = self.reference('spo2_agg.py')
+        make.run(self.rich, 'pipeline/ah/all.py'); make.run(self.rich, 'pipeline/cpap/full.py')
+        got = self.summary('pipeline/spo2/agg.py', 'spo2/agg.json', self.rich)
+        self.assertGreater(got['nSleep'], 100); self.assertTrue(any(label.startswith('Asleep, mask off') for label, _ in got['groups']), got['groups'])   # the card's nights are matched
+        self.assertEqual(differences(got, want), [])
+
+    def test_no_apple_writes_empty(self):
+        for script, rel, empty in (('pipeline/ah/all.py', 'ah/all.json', {}), ('pipeline/ah/ecg.py', 'ah/ecg.json', []), ('pipeline/ah/routes.py', 'ah/routes.json', []),
+                                   ('pipeline/spo2/agg.py', 'spo2/agg.json', {})):
+            self.assertEqual(self.summary(script, rel, self.cardonly), empty, script)
+
+    def test_record_numbers_unchanged(self):
+        """The record built from the vault's summaries is the record built from the summaries that read the files."""
+        got = read_json(os.path.join(self.person, 'pipeline', 'core_built.json'))
+        twin = os.path.join(self.tmp.name, 'p', 'twin'); shutil.copytree(self.person, twin)
+        plain = os.path.join(self.tmp.name, 'p', 'given', 'export.zip')
+        ref = {'ah/all.json': reference('ah_all.py', apple=plain), 'ah/ecg.json': reference('ah_ecg.py', apple=plain), 'ah/routes.json': reference('ah_routes.py', apple=plain),
+               'cpap/str.json': reference('cpap_str.py', card=self.card), 'cpap/nights2.json': reference('cpap_full.py', card=self.card)}
+        ref['spo2/agg.json'] = reference('spo2_agg.py', apple=plain, work={k: ref[k] for k in ('ah/all.json', 'cpap/nights2.json')})
+        for rel, value in ref.items(): make.write_json(os.path.join(twin, 'pipeline', rel), value)
+        make.run(twin, 'pipeline/build2.py')
+        self.assertEqual(differences(got, read_json(os.path.join(twin, 'pipeline', 'core_built.json'))), [])
+
     def test_no_cpap_writes_empty(self):
         self.assertEqual(self.summary('pipeline/cpap/str.py', 'cpap/str.json', self.plain), [])
         self.assertEqual(self.summary('pipeline/cpap/full.py', 'cpap/nights2.json', self.plain), {})
@@ -388,20 +453,21 @@ class BloodOxygen(unittest.TestCase):
     """pipeline/spo2/agg.py: every blood oxygen reading in the export, matched to watch sleep (ah/all.json) and CPAP mask time (cpap/nights2.json)."""
 
     def test_readings_are_matched_to_sleep_and_mask_time(self):
-        def reading(when, value, source='Apple Watch'):
-            return (f'  <Record type="HKQuantityTypeIdentifierOxygenSaturation" sourceName="{source}" unit="%" creationDate="{when} -0500" '
-                    f'startDate="{when} -0500" endDate="{when} -0500" value="{value}"/>')
+        import datetime as dt
+        def reading(when, value, source='Apple Watch', kind='OxygenSaturation'):   # a row as the vault holds a record: its type, source, value and universal time
+            return (kind, source, value, int(dt.datetime.fromisoformat(when + '-05:00').timestamp()))
         with tempfile.TemporaryDirectory() as t:
-            make.write_json(os.path.join(t, 'record', 'sources.json'), dict(originals=os.path.join(t, 'originals'), home_time_zone=make.HOME_TZ, apple_health='apple_health_export'))
-            make.write(os.path.join(t, 'originals', 'apple_health_export', 'export.xml'), '\n'.join([
-                '<?xml version="1.0" encoding="UTF-8"?>', '<HealthData locale="es_CO">',
+            make.write_json(os.path.join(t, 'record', 'sources.json'), dict(originals=os.path.join(t, 'originals'), home_time_zone=make.HOME_TZ))
+            db = sqlite3.connect(os.path.join(t, 'health.sqlite'))
+            db.execute('CREATE TABLE records (id INTEGER PRIMARY KEY, type TEXT, source TEXT, value REAL, value_text TEXT, start_utc INTEGER, end_utc INTEGER)')
+            db.executemany('INSERT INTO records (type, source, value, start_utc) VALUES (?,?,?,?)', [
                 reading('2026-01-04 02:30:00', 0.93),                    # asleep on a later night without the mask
                 reading('2026-01-01 03:00:00', 0.97),                    # asleep, before the first night on CPAP
                 reading('2026-01-02 15:00:00', 98, 'Pulse oximeter'),    # awake, from a source that writes 98 and not 0.98
                 reading('2026-01-03 02:00:00', 0.95),                    # asleep, on the mask
                 reading('2026-01-03 05:00:10', 0.86),                    # asleep with the mask off, on a night it was used
-                '  <Record type="HKQuantityTypeIdentifierRespiratoryRate" sourceName="Apple Watch" unit="count/min" startDate="2026-01-03 02:00:00 -0500" endDate="2026-01-03 02:00:00 -0500" value="14"/>',
-                '</HealthData>']) + '\n')
+                reading('2026-01-03 02:00:00', 14, kind='RespiratoryRate')])
+            db.commit(); db.close()
             make.write_json(os.path.join(t, 'pipeline', 'ah', 'all.json'), dict(bed={
                 '2025-12-31': [['2025-12-31T23:30', '2026-01-01T06:30']],
                 '2026-01-02': [['2026-01-02T23:00', '2026-01-03T03:00'], ['2026-01-03T03:40', '2026-01-03T06:00']],

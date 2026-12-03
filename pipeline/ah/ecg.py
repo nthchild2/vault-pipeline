@@ -1,18 +1,14 @@
-import glob,os,json,sys,statistics as st
-sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals   # where this person's originals are
-X=originals.Files('apple_health','apple_health_zip')   # the Apple Health export, from its folder or, when that is gone, its archive
+import os,json,sys,zlib,struct,statistics as st
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals,vault   # the person's folder, and their vault
+# Each ECG's heart rate, regularity and a 10-second strip, written to ah/ecg.json for build2.py, from the recordings the vault holds
+# (ecg: the samples as 32-bit numbers). The time is on the home clock, as the export wrote it.
 out=originals.out('ah/ecg.json')
-if not X.here: json.dump([],open(out,'w')); print('No Apple Health export in sources.json: wrote an empty '+out); sys.exit()   # nothing to read is not an error
+con=vault.open()
+if not vault.has(con,'ecg'): json.dump([],open(out,'w')); print('No ECGs in the vault: wrote an empty '+out); sys.exit()   # nothing to read is not an error
 R=[]
-for p in X.names('electrocardiograms/*.csv'):
-    m={};v=[]
-    for l in X.open(p):
-        l=l.strip()
-        if ',' in l and not v and not l[0].isdigit() and not l[0]=='-':
-            k,x=l.split(',',1); m[k.strip('"')]=x.strip('"')
-        else:
-            try: v.append(float(l.split(',')[0]))
-            except: pass
+for file,recorded,utc,cls,n,blob in con.execute('SELECT file,recorded,recorded_utc,classification,n_samples,samples FROM ecg ORDER BY file'):
+    v=list(struct.unpack('<%df'%n,zlib.decompress(blob)))
+    m={'Recorded Date':vault.home_clock(utc) if utc is not None else (recorded or ''),'Classification':cls or ''}
     if len(v)<5000: continue
     # R-peaks: derivative threshold, 512 Hz
     d=[abs(v[i+1]-v[i-1]) for i in range(1,len(v)-1)]

@@ -1,31 +1,23 @@
 import sys,os,re,json,bisect,collections,statistics as st
 from datetime import datetime,timedelta
-sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals   # where this person's originals are
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals,vault   # the person's folder, and their vault
 # The blood oxygen summary that the record's text quotes ({spo2 n}, {spo2 asleep.med} and the rest), written to spo2/agg.json for build2.py.
-# Every reading in the Apple Health export is matched to the sleep the watch recorded (the 'bed' stretches in ah/all.json) and to the time on
+# Every reading the vault holds from Apple Health is matched to the sleep the watch recorded (the 'bed' stretches in ah/all.json) and to the time on
 # the CPAP mask (each night's sessions in cpap/nights2.json), so this runs after ah/all.py and cpap/full.py, on every build.
 # It does the work of three one-off scripts (extract.py, analyze.py and the first agg.py) that read the retired dashboard's data files.
-X=originals.Files('apple_health','apple_health_zip')   # the Apple Health export, from its folder or, when that is gone, its archive
 out=originals.out('spo2/agg.json')
-if not X.here: json.dump({},open(out,'w')); print('No Apple Health export in sources.json: wrote an empty '+out); sys.exit()   # nothing to read is not an error
+con=vault.open()
+if not vault.has(con,'records') or not con.execute('SELECT 1 FROM records LIMIT 1').fetchone():
+    json.dump({},open(out,'w')); print('No Apple Health records in the vault: wrote an empty '+out); sys.exit()   # nothing to read is not an error
 def work(path,made_by):   # a file another script works out; without it every reading would be counted as awake, or as off the mask, by mistake
     p=os.path.join(originals.PIPE,path)
     if not os.path.exists(p): raise SystemExit(f'{p} is not here. Run pipeline/{made_by} first')
     return json.load(open(p,encoding='utf-8'))
 BED=work('ah/all.json','ah/all.py').get('bed',{})   # night -> [[asleep from, to], ...] as the watch recorded it
 C=work('cpap/nights2.json','cpap/full.py')          # night -> its sessions on the mask; empty for someone with no CPAP
-# ---------- every reading in the export, from any source: (start on the export's clock, percent)
-rec=re.compile(rb'<Record type="HKQuantityTypeIdentifierOxygenSaturation"([^>]*)'); attr=re.compile(r'(\w+)="([^"]*)"')
-raw=[]
-with X.open('export.xml',binary=True) as f:
-    for line in f:
-        if b'OxygenSaturation' not in line: continue
-        m=rec.search(line)
-        if not m: continue
-        a=dict(attr.findall(m.group(1).decode('utf-8','replace')))
-        try: v=float(a['value']); t=a['startDate'][:19]; datetime.fromisoformat(t)
-        except (KeyError,ValueError): continue
-        raw.append((t,round(v*100 if v<=1.5 else v,1)))   # the watch writes 0.95, some sources 95
+# ---------- every reading, from any source: (start on the home clock, percent)
+# the vault keeps the watch's 0.95 and another source's 95 as they were written; the time is the home clock's, as the export wrote it
+raw=[(vault.home_clock(su),round(v*100 if v<=1.5 else v,1)) for su,v in con.execute("SELECT start_utc,value FROM records WHERE type='OxygenSaturation' AND value IS NOT NULL AND start_utc IS NOT NULL")]
 raw.sort()
 # ---------- each reading: asleep or awake, and when asleep, which night and whether the mask was on
 P=lambda s:datetime.fromisoformat(s[:16])

@@ -1,12 +1,14 @@
-import glob,re,os,json,sys,math
-sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals   # where this person's originals are
-X=originals.Files('apple_health','apple_health_zip')   # the Apple Health export, from its folder or, when that is gone, its archive
+import re,os,json,sys,math,collections
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import originals,vault   # the person's folder, and their vault
+# Each workout route as a small outline and its length, written to ah/routes.json for build2.py, from the points the vault holds
+# (route_points, in the order the route file gave them).
 out=originals.out('ah/routes.json')
-if not X.here: json.dump([],open(out,'w')); print('No Apple Health export in sources.json: wrote an empty '+out); sys.exit()   # nothing to read is not an error
+con=vault.open()
+if not vault.has(con,'route_points'): json.dump([],open(out,'w')); print('No workout routes in the vault: wrote an empty '+out); sys.exit()   # nothing to read is not an error
+files=collections.OrderedDict()
+for f,lat,lon in con.execute('SELECT route_file,lat,lon FROM route_points ORDER BY route_file,rowid'): files.setdefault(f,[]).append((lat,lon))
 O=[]
-for p in X.names('workout-routes/*.gpx'):
-    t=X.open(p).read()
-    pts=[(re.search(r'lat="(-?[\d.]+)"',m).group(1),re.search(r'lon="(-?[\d.]+)"',m).group(1)) for m in re.findall(r'<trkpt[^>]*>',t)]
+for p,pts in files.items():
     if len(pts)<20: continue
     lat0=float(pts[0][0]);lon0=float(pts[0][1]);k=math.cos(math.radians(lat0))
     xy=[((float(b)-lon0)*k*111.32,(float(a)-lat0)*111.32) for a,b in pts]
