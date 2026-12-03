@@ -301,7 +301,8 @@ def run(person, script, *args):
                    stdout=subprocess.DEVNULL if os.environ.get('QUIET') else None)
 
 
-def make(folder, empty=False, new=False):
+def make(folder, empty=False, new=False, extra=()):
+    """extra: more files or folders handed to intake beside her export (a CPAP card, a Takeout)."""
     folder = os.path.abspath(folder)
     code, person, given = (os.path.join(folder, x) for x in ('code', 'person', 'given'))
     if os.path.exists(folder) and os.listdir(folder): raise SystemExit(f'{folder} is not empty; give a new or empty folder')
@@ -323,7 +324,7 @@ def make(folder, empty=False, new=False):
         write_json(os.path.join(person, 'pipeline', 'docs_unique.json'), docs)
         record(person)
     env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_HOME')}
-    subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'intake.py'), person, *exports, *(['--tz', HOME_TZ] if empty else []), '--quiet'],
+    subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'intake.py'), person, *exports, *extra, *(['--tz', HOME_TZ] if empty else []), '--quiet'],
                    env=env, check=True, stdout=subprocess.DEVNULL if os.environ.get('QUIET') else None)
     return os.path.join(person, 'health.sqlite')
 

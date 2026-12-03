@@ -10,6 +10,7 @@ import os, sys, glob, json, time, shutil, signal, hashlib, sqlite3, zipfile, tem
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import make   # noqa: E402
+import card   # noqa: E402
 
 
 def load(rel):
@@ -277,6 +278,43 @@ class Vaults(unittest.TestCase):
         pipe = os.path.join(os.path.dirname(self.empty_path), 'pipeline')
         for f, empty in (('ah/all.json', {}), ('ah/ecg.json', []), ('ah/routes.json', []), ('cpap/str.json', []), ('cpap/nights2.json', {}), ('spo2/agg.json', {}), ('img/us_meta.json', [])):
             with open(os.path.join(pipe, f), encoding='utf-8') as fh: self.assertEqual(json.load(fh), empty, f)
+
+
+class Card(unittest.TestCase):
+    """testvault/card.py: the made-up CPAP card is one the pipeline reads as it reads a real card."""
+    NIGHTS = ['2026-09-0%d' % d for d in range(1, 6)]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='vault-test-'); os.environ['QUIET'] = '1'
+        cls.card = os.path.join(cls.tmp.name, 'card'); card.write(cls.card, cls.NIGHTS)
+        cls.path = make.make(os.path.join(cls.tmp.name, 'p'), new=True, extra=[cls.card])
+        cls.db = sqlite3.connect(f'file:{cls.path}?mode=ro', uri=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.db.close(); cls.tmp.cleanup()
+
+    def test_card_is_recognised(self):
+        intake = load('loaders/intake.py')
+        self.assertEqual(intake.recognise(self.card), ('cpap', ''))
+        self.assertEqual(intake.card_nights(self.card, '')[1], self.NIGHTS[-1])
+
+    def test_card_loads_with_todays_loader(self):
+        one = lambda q: self.db.execute(q).fetchone()[0]
+        self.assertEqual(one('SELECT count(DISTINCT night) FROM cpap_sessions'), len(self.NIGHTS))
+        self.assertGreaterEqual(one("SELECT count(*) FROM cpap_events WHERE type='Obstructive Apnea'"), len(self.NIGHTS))
+        self.assertEqual(one("SELECT count(*) FROM cpap_waveforms WHERE signal='Flow'"), len(self.NIGHTS))
+        self.assertEqual(one("SELECT count(DISTINCT date) FROM cpap_str WHERE signal='Duration' AND value>0"), len(self.NIGHTS))
+        with open(os.path.join(os.path.dirname(self.path), 'pipeline', 'cpap', 'nights2.json')) as f: nights = json.load(f)
+        self.assertEqual(sorted(nights), self.NIGHTS)
+        self.assertTrue(all(20 <= n['mins'] <= 40 and n['O'] >= 1 and n['p50'] > 4 for n in nights.values()))
+
+    def test_a_night_is_the_same_in_every_copy(self):
+        a, _ = card.night_files('2026-09-03'); b, _ = card.night_files('2026-09-03')
+        self.assertEqual(a, b)
+        short, _ = card.night_files('2026-09-03', short=True)
+        self.assertLess(len(short['20260903_230000_PLD.edf']), len(a['20260903_230000_PLD.edf']))
 
 
 class BloodOxygen(unittest.TestCase):
