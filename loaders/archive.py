@@ -240,7 +240,7 @@ def restore(load, folder):
     if not mine: raise SystemExit(f'archive: the manifest lists no load {load}')
     col = PLACE[mine['kind']][1]; base = PLACE[mine['kind']][0] or f"apple_health_export_{mine['day']}/"; latest = {}
     for e in man['entries']:
-        if e.get('collection') != col or e.get('load', 0) > load or not (e.get('as') or e['path']).startswith(base): continue
+        if e.get('collection', col) != col or e.get('load', 0) > load or not (e.get('as') or e['path']).startswith(base): continue   # a member listed with no collection is told by where it lies
         was = e.get('as') or e['path']
         if was not in latest or e.get('load', 0) >= latest[was].get('load', 0): latest[was] = e
     with zipfile.ZipFile(ZIP) as z:

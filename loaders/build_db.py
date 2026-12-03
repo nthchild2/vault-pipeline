@@ -43,7 +43,8 @@ HOME_TZ = SRC['home_time_zone']   # the home time zone: local clock times are in
 IMPORTED = in_originals('personal_database_import')   # the checked copy of what the personal database prepared
 CPAP_EARLIER = in_originals('cpap_earlier')   # older copies of the card's daily summary file, named STR-<date copied>.edf
 LOAD, RECORD = ['apple', 'cpap', 'fit'], ['record', 'docfacts', 'kept', 'imported', 'archive', 'sources', 'fts']
-PART = sys.argv[1] if sys.argv[1:2] in (['load'], ['record']) else None   # one part of a build, or (None) the stages named, or all of them
+# one part of a build, or (None) the stages named, or all of them. 'record' alone is the second part; followed by other stages it is the stage of that name
+PART = 'load' if sys.argv[1:2] == ['load'] else 'record' if sys.argv[1:] == ['record'] else None
 STAGES = (sys.argv[2:] or LOAD) if PART == 'load' else RECORD if PART == 'record' else (sys.argv[1:] or LOAD + RECORD)
 
 con = sqlite3.connect(DB)
@@ -896,6 +897,9 @@ def load_imported():
     log('imported', ', '.join(f"{t} {con.execute(f'SELECT count(*) FROM {t}').fetchone()[0]}" for t in ('worry_daily', 'worry_episodes', 'online_moments', 'online_nights', 'insurance_claims', 'insurance_claim_lines')))
 
 # ---------------------------------------------------------------- archive of originals
+# the collection a member of the zip of originals belongs to, by where it lies, for members listed without one (loaders/archive.py names it for what it adds)
+PLACES = [('cpap/card/', 'cpap-card'), ('cpap/earlier/', 'cpap-earlier'), ('apple_health_export_', 'apple-health'), ('apple-health/', 'apple-health-earlier'), ('google-fit/', 'google-fit'),
+          ('imaging/', 'imaging'), ('documents/', 'documents'), ('paper-photos/', 'paper-photos'), ('personal-database-import', 'personal-database-import'), ('notes/', 'patient-reported')]
 def load_archive():
     drop('archive_files', 'archives')
     one_zip = os.path.join(REC, 'originals-manifest.json')   # the manifest of the single zip of originals, copied beside the record (loaders/archive.py)
@@ -907,7 +911,7 @@ def load_archive():
         con.executemany('INSERT INTO archive_files VALUES (?,?,?,?,?)', [(name, e['path'], e['bytes'], e['sha256'], e['modified']) for e in c['entries']])
     if os.path.exists(one_zip):   # every collection is in the one zip; a member kept from before collections were named is listed under 'other'
         man = json.load(open(one_zip, encoding='utf-8')); zp = os.path.expanduser(SRC.get('originals_zip') or ''); by = collections.defaultdict(list)
-        for e in man.get('entries', []): by[e.get('collection') or 'other'].append(e)
+        for e in man.get('entries', []): by[e.get('collection') or next((c for pre, c in PLACES if (e.get('as') or e['path']).startswith(pre)), 'other')].append(e)
         for name, es in sorted(by.items()):
             what = (man.get('collections') or {}).get(name); what = what.get('what') if isinstance(what, dict) else what
             con.execute('INSERT INTO archives VALUES (?,?,?,?,?,?,?,?)', (name, what or 'Other original files', os.path.basename(zp) or None, len(es), sum(e['bytes'] for e in es),

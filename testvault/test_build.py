@@ -815,6 +815,16 @@ class IntakeAppend(unittest.TestCase):
             if with_manifest:   # with the sizes known, the nights she had were not read again
                 self.assertEqual(db.execute("SELECT count(*) FROM loaded_files WHERE load_id=(SELECT max(id) FROM loads)").fetchone()[0], 3 * 4)
 
+    def test_stages_named_after_record_run_only_those(self):
+        """`build_db.py record` alone is the second part of a build; `build_db.py record sources fts` is three stages, as the loaders that
+        rebuild after an add call it."""
+        person = self.copy(); env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
+        run = lambda *a: subprocess.run([sys.executable, '-I', os.path.join(self.tmp.name, 'p', 'code', 'loaders', 'build_db.py'), *a], env={**env, 'VAULT_HOME': person},
+                                        cwd=person, capture_output=True, text=True, check=True).stdout
+        stages = lambda out: [l.split('stage ')[1] for l in out.splitlines() if ' stage ' in l]
+        self.assertEqual(stages(run('record', 'sources', 'fts')), ['record', 'sources', 'fts', 'times'])
+        self.assertEqual(stages(run('record')), ['record', 'docfacts', 'kept', 'archive', 'sources', 'fts', 'times'])   # (she has no imported files: that stage is skipped)
+
     def test_older_cards_and_summary_copies_given_together(self):
         """Several cards and a folder of earlier summary copies in one go: each card's files come in, oldest first, and the copies fill the days no card holds."""
         t = os.path.join(self.tmp.name, 'together'); os.makedirs(t)
@@ -1214,6 +1224,17 @@ class SingleZip(unittest.TestCase):
         r = self.run_archive('add', 'apple', '1', '2026-11-01', given); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.members(), ['apple_health_export_2026-11-01/electrocardiograms/a.csv', 'apple_health_export_2026-11-01/export.xml'])
         self.assertFalse(os.path.exists(given))
+
+    def test_members_from_before_collections_were_named_are_listed_by_their_place(self):
+        """The zip made by hand on 2 December 2026 names no collection for most of its members: where a member lies says which it belongs to."""
+        entry = lambda path: dict(path=path, bytes=3, sha256='0' * 64, modified='2026-12-02T21:00:00')
+        make.write_json(os.path.join(self.person, 'record', 'originals-manifest.json'), dict(created='2026-12-02T21:08:00', collections={}, loads=[], entries=[
+            entry('cpap/card/STR.edf'), entry('cpap/card/DATALOG/20260901/a_PLD.edf'), entry('cpap/earlier/STR-2026-06-08.edf'), entry('imaging/study/1.dcm'),
+            entry('apple_health_export_2026-11-29/export.xml'), entry('notes/history.md'), {**entry('documents/a.pdf'), 'collection': 'documents'}, entry('loose.txt')]))
+        code = os.path.join(self.tmp.name, 'code'); make.copy_code(code); env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
+        subprocess.run([sys.executable, '-I', os.path.join(code, 'loaders', 'build_db.py'), 'archive'], env={**env, 'VAULT_HOME': self.person}, cwd=self.person, check=True, stdout=subprocess.DEVNULL)
+        db = sqlite3.connect(f'file:{os.path.join(self.person, "health.sqlite")}?mode=ro', uri=True); self.addCleanup(db.close)
+        self.assertEqual(dict(db.execute('SELECT collection, files FROM archives')), {'cpap-card': 2, 'cpap-earlier': 1, 'imaging': 1, 'apple-health': 1, 'patient-reported': 1, 'documents': 1, 'other': 1})
 
     def test_verify_reports_a_damaged_member(self):
         folder, _ = self.card('first', self.N[:2]); self.run_archive('add', 'cpap', '1', self.N[1], folder)
