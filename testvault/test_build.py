@@ -449,6 +449,88 @@ class SummariesFromVault(unittest.TestCase):
         self.assertEqual(self.summary('pipeline/cpap/full.py', 'cpap/nights2.json', self.plain), {})
 
 
+CPAP_TABLES = ('cpap_sessions', 'cpap_pld', 'cpap_waveforms', 'cpap_events', 'cpap_str', 'cpap_files')
+
+
+class CpapAppend(unittest.TestCase):
+    """A CPAP card copy adds to the vault what the vault lacks. After every load the given card and the person's originals are deleted,
+    so nothing here can lean on an earlier original."""
+    N = ['2026-09-%02d' % d for d in range(1, 14)]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='vault-test-'); os.environ['QUIET'] = '1'
+        make.copy_code(os.path.join(cls.tmp.name, 'code')); cls.count = 0
+
+    @classmethod
+    def tearDownClass(cls): cls.tmp.cleanup()
+
+    def person(self, *cards):
+        """A person given these card copies one after another: each is (nights, options for card.write)."""
+        type(self).count += 1; person = os.path.join(self.tmp.name, f'person{self.count}'); os.makedirs(person)
+        for nights, options in cards: self.give(person, nights, **options)
+        return person
+
+    def give(self, person, nights, **options):
+        folder = os.path.join(self.tmp.name, 'given-card'); card.write(folder, nights, **options)
+        try: make.run(person, 'loaders/intake.py', person, folder, '--tz', make.HOME_TZ, '--quiet')
+        finally:
+            shutil.rmtree(folder); shutil.rmtree(os.path.join(person, 'originals'), ignore_errors=True)
+
+    def db(self, person):
+        con = sqlite3.connect(f'file:{os.path.join(person, "health.sqlite")}?mode=ro', uri=True); self.addCleanup(con.close); return con
+
+    def cpap(self, person):
+        """What the vault holds of the card, table by table, and the night summaries worked out from it."""
+        fp = fingerprint(os.path.join(person, 'health.sqlite'))
+        return {**{t: fp[t] for t in CPAP_TABLES}, 'nights2': read_json(os.path.join(person, 'pipeline', 'cpap', 'nights2.json')),
+                'str': read_json(os.path.join(person, 'pipeline', 'cpap', 'str.json'))}
+
+    def test_two_loads_equal_one(self):
+        two = self.person((self.N[:10], {}), (self.N, {})); one = self.person((self.N, {}))
+        self.assertEqual(self.cpap(two), self.cpap(one))
+        loads = self.db(two).execute("SELECT kind, first, last, added FROM loads ORDER BY id").fetchall()
+        self.assertEqual([(k, a, b) for k, a, b, n in loads], [('cpap', self.N[0], self.N[9]), ('cpap', self.N[10], self.N[12])])
+        self.assertTrue(all(n > 0 for *_, n in loads))
+        self.assertEqual(self.db(two).execute('SELECT count(DISTINCT night) FROM cpap_sessions').fetchone()[0], 13)
+
+    def test_grown_file_is_reloaded(self):
+        """A card copied while the last session was still being written: the next copy's longer file takes its place, and the night is counted once."""
+        two = self.person((self.N[:10], dict(short_last=True)), (self.N, {})); one = self.person((self.N, {}))
+        q = "SELECT count(*), sum(duration_s) FROM cpap_sessions WHERE night=? AND kind='PLD'"
+        self.assertEqual(self.db(two).execute(q, (self.N[9],)).fetchone(), self.db(one).execute(q, (self.N[9],)).fetchone())
+        for sql in ("SELECT count(*) FROM cpap_pld p JOIN cpap_sessions s ON s.id=p.session_id WHERE s.night='2026-09-10'", "SELECT count(*) FROM cpap_events WHERE night='2026-09-10'",
+                    "SELECT count(*) FROM cpap_waveforms w JOIN cpap_sessions s ON s.id=w.session_id WHERE s.night='2026-09-10'", 'SELECT count(*) FROM cpap_pld', 'SELECT count(*) FROM cpap_events'):
+            self.assertEqual(self.db(two).execute(sql).fetchone(), self.db(one).execute(sql).fetchone(), sql)
+        self.assertEqual(self.cpap(two)['nights2'], self.cpap(one)['nights2'])
+
+    def test_older_card_after_newer(self):
+        two = self.person((self.N, {}), (self.N[:10], {})); one = self.person((self.N, {}))
+        self.assertEqual(self.cpap(two), self.cpap(one))
+        self.assertEqual(self.db(two).execute('SELECT DISTINCT file FROM cpap_str').fetchall(), [(f'STR-{self.N[12]}.edf',)])
+        self.assertEqual(self.db(two).execute("SELECT count(*) FROM loads").fetchone()[0], 1)   # the older card added nothing, so it left no load
+
+    def test_same_card_twice(self):
+        two = self.person((self.N[:5], {}), (self.N[:5], {})); one = self.person((self.N[:5], {}))
+        self.assertEqual(self.cpap(two), self.cpap(one))
+        self.assertEqual(self.db(two).execute("SELECT count(*) FROM loads").fetchone()[0], 1)
+
+    def test_settings_change_keeps_the_old_file(self):
+        p = self.person((self.N[:5], dict(settings='MaxPress=10\n')), (self.N[:8], dict(settings='MaxPress=14\n')))
+        files = dict(self.db(p).execute("SELECT path, text FROM cpap_files WHERE path LIKE '%RGL.tgt'"))
+        self.assertEqual(files, {'SETTINGS/RGL.tgt': 'MaxPress=14\n', f'cpap-earlier/SETTINGS-{self.N[4]}/RGL.tgt': 'MaxPress=10\n'})
+
+    def test_older_summary_fills_days(self):
+        """The machine keeps about 13 months of daily summaries: an older copy holds days the newest no longer does. Those days are added;
+        the older copy's last day, still in progress when it was read, is not, and no day from the newer copy is replaced."""
+        late = ['2026-11-%02d' % d for d in range(10, 15)]   # its summary starts on 11 October
+        p = self.person((late, {}), (self.N[:3], dict(copied='2026-10-20')))
+        files = dict(self.db(p).execute("SELECT file, min(date) || ' ' || max(date) FROM cpap_str GROUP BY file"))
+        self.assertEqual(files, {'STR-2026-11-14.edf': '2026-10-11 2026-11-14', 'STR-2026-10-20.edf': '2026-08-02 2026-10-10'})
+        self.assertEqual(self.db(p).execute('SELECT count(DISTINCT night) FROM cpap_sessions').fetchone()[0], 8)   # the older card's three nights came in too
+        self.assertEqual(len(self.cpap(p)['str']), 35)   # the summary file lists the newest copy's days only, as the record reads settings by position
+
+
 class BloodOxygen(unittest.TestCase):
     """pipeline/spo2/agg.py: every blood oxygen reading in the export, matched to watch sleep (ah/all.json) and CPAP mask time (cpap/nights2.json)."""
 

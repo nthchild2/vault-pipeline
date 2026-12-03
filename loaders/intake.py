@@ -216,12 +216,20 @@ def intake(person, paths, tz=None, quiet=False, to_stderr=False):
         else:
             left_out.append(f'{os.path.basename(p)}: {NOT_ONE}')
     take_cpap(home, src, cards, copies, read, left_out)
+    # the cards as folders the loader can read, oldest first: a card given as a folder is read where it is, one given as a zip from where
+    # take_cpap unpacked the newest (an older zipped card gives only its daily summary, which take_cpap put with the earlier copies)
+    given_cards = [(os.path.join(p, top) if top else p) if os.path.isdir(p) else os.path.join(home, f'cpap-{last}')
+                   for p, top, (first, last) in cards if os.path.isdir(p) or os.path.isdir(os.path.join(home, f'cpap-{last}'))]
+    if len(cards) > 1: copies = copies or [home]   # an older card's summary is among the earlier copies
     src['home_time_zone'] = tz or src.get('home_time_zone') or zone
     if not src['home_time_zone']:
         raise NoZone('No time zone could be read from the exports. Give the home time zone with --tz, for example --tz America/Mexico_City')
     json.dump(src, open(sp, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
     env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB')}
     env['VAULT_HOME'] = person
+    # what this run was given, for the loaders: each card (oldest first), and the folder of earlier summary copies if any came with them
+    env['VAULT_GIVEN_CPAP'] = os.pathsep.join(given_cards)
+    env['VAULT_GIVEN_CPAP_EARLIER'] = os.path.join(home, 'cpap-earlier') if copies and os.path.isdir(os.path.join(home, 'cpap-earlier')) else ''
     out = subprocess.DEVNULL if quiet else (sys.stderr if to_stderr else None)
     for script, *args in STEPS:
         if not quiet: print(f'Running {script}', *args, file=sys.stderr if to_stderr else sys.stdout, flush=True)

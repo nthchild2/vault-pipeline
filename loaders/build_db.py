@@ -277,87 +277,48 @@ def str_rows(path):
                 rows.append((date, l, h['dim'][i], j, sig[i][r * c + j] * g + off))
     return rows
 
-def load_cpap_earlier():
-    """The machine's daily summary keeps about 13 months, so an older copy of STR.edf holds days the latest one has dropped.
-    Adds only the days cpap_str doesn't have yet. Needs no card folder, so it also runs on its own: build_db.py cpap_earlier"""
-    cols = [r[1] for r in con.execute('PRAGMA table_info(cpap_str)')]
-    if not cols: return
-    if 'file' not in cols:
-        con.execute('ALTER TABLE cpap_str ADD COLUMN file TEXT'); con.execute("UPDATE cpap_str SET file='STR.edf'")
-    con.execute("DELETE FROM cpap_str WHERE file <> 'STR.edf'")
-    for p in sorted(glob.glob(os.path.join(CPAP_EARLIER, 'STR*.edf')), reverse=True) if CPAP_EARLIER else []:   # newest copy first; most people keep none
-        have = {r[0] for r in con.execute('SELECT DISTINCT date FROM cpap_str')}
-        rows = str_rows(p); last = max(r[0] for r in rows)   # a copy's last day was still in progress when the card was read
-        add = [r + (os.path.basename(p),) for r in rows if r[0] not in have and r[0] != last]
-        con.executemany('INSERT INTO cpap_str VALUES (?,?,?,?,?,?)', add)
-        days = sorted({r[0] for r in add})
-        log('cpap earlier', os.path.basename(p), len(days), 'days added', (days[0] + ' to ' + days[-1]) if days else '')
-    # settings files and logs as they stood when an earlier copy was made (only the ones that differ from the latest card copy are kept)
-    if con.execute("SELECT 1 FROM sqlite_master WHERE name='cpap_files'").fetchone():
-        con.execute("DELETE FROM cpap_files WHERE path LIKE 'cpap-earlier/%'")
-        for p in sorted(glob.glob(os.path.join(CPAP_EARLIER, 'SETTINGS-*', '*'))) if CPAP_EARLIER else []:
-            b = open(p, 'rb').read(); rel = os.path.relpath(p, HOME)
-            try: txt = b.decode('ascii')
-            except UnicodeDecodeError: txt = None
-            kind = 'log' if rel.endswith('.log') else 'checksum' if rel.endswith('.crc') else 'settings'
-            con.execute('INSERT INTO cpap_files VALUES (?,?,?,?,?)', (rel, kind, len(b), txt, None if txt is not None else b))
+# ---- what has been loaded. A person's exports are read once, when they are given; the vault then holds them and the originals are only a backup.
+def load_tables():
+    con.execute('CREATE TABLE IF NOT EXISTS loads (id INTEGER PRIMARY KEY, kind TEXT, name TEXT, bytes INTEGER, sha256 TEXT, loaded TEXT, first TEXT, last TEXT, added INTEGER)')
+    con.execute('CREATE TABLE IF NOT EXISTS loaded_files (kind TEXT, path TEXT, bytes INTEGER, load_id INTEGER, PRIMARY KEY (kind, path))')
+def seen(kind, path):
+    """The size of a file of an export when it was loaded, or None for one never loaded."""
+    r = con.execute('SELECT bytes FROM loaded_files WHERE kind=? AND path=?', (kind, path)).fetchone(); return r[0] if r else None
+def new_load(kind, name, size, sha):
+    """A load's row, written before its files so that they can name it; a load that adds nothing is forgotten again (see end_load)."""
+    return con.execute('INSERT INTO loads (kind, name, bytes, sha256, loaded) VALUES (?,?,?,?,?)', (kind, name, size, sha, dt.datetime.now().isoformat(timespec='seconds'))).lastrowid
+def end_load(load, first, last, added):
+    if not added: con.execute('DELETE FROM loads WHERE id=?', (load,)); return
+    con.execute('UPDATE loads SET first=?, last=?, added=? WHERE id=?', (first, last, added, load))
+def given(key):
+    """The files given to this build for one kind of export (VAULT_GIVEN_CPAP and the like, set by loaders/intake.py), oldest first."""
+    return [p for p in os.environ.get(key, '').split(os.pathsep) if p]
+def sha_file(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
+    return h.hexdigest()
 
-def load_cpap():
-    drop('cpap_sessions', 'cpap_pld', 'cpap_waveforms', 'cpap_events', 'cpap_str', 'cpap_nights', 'cpap_files')
-    PLDCOLS = ['MaskPress', 'Press', 'EprPress', 'Leak', 'RespRate', 'TidVol', 'MinVent', 'Snore', 'FlowLim']
-    con.executescript(f'''
-    CREATE TABLE cpap_sessions (id INTEGER PRIMARY KEY, night TEXT, file TEXT, kind TEXT, start TEXT, duration_s REAL);
-    CREATE TABLE cpap_pld (session_id INTEGER, t REAL, time TEXT, {', '.join(c + ' REAL' for c in PLDCOLS)});
-    CREATE TABLE cpap_waveforms (session_id INTEGER, signal TEXT, unit TEXT, start TEXT, rate_hz REAL, n INTEGER, gain REAL, offset REAL, data BLOB);
-    CREATE TABLE cpap_events (night TEXT, session_file TEXT, time TEXT, onset_s REAL, duration_s REAL, type TEXT);
-    CREATE TABLE cpap_str (date TEXT, signal TEXT, unit TEXT, idx INTEGER, value REAL, file TEXT);
-    CREATE TABLE cpap_files (path TEXT PRIMARY KEY, kind TEXT, bytes INTEGER, text TEXT, data BLOB);
-    ''')
-    sid = 0
-    days = sorted(d for d in os.listdir(os.path.join(CPAP, 'DATALOG')) if os.path.isdir(os.path.join(CPAP, 'DATALOG', d)))
-    for k, day in enumerate(days):
-        night = f'{day[:4]}-{day[4:6]}-{day[6:]}'
-        for p in sorted(glob.glob(os.path.join(CPAP, 'DATALOG', day, '*.edf'))):
-            kind = p[-7:-4]; b = open(p, 'rb').read(); h = edf_head(b); name = os.path.basename(p)
-            if kind == 'EVE' or kind == 'CSL':
-                txt = b[h['o']:].decode('latin1')
-                rows = [(night, name, (h['t'] + dt.timedelta(seconds=float(m.group(1)))).strftime('%Y-%m-%d %H:%M:%S'), float(m.group(1)), float(m.group(2) or 0), m.group(3).strip())
-                        for m in TAL.finditer(txt) if m.group(3).strip()]
-                con.executemany('INSERT INTO cpap_events VALUES (?,?,?,?,?,?)', rows); continue
-            sid += 1; dur = h['nrec'] * h['drec']
-            con.execute('INSERT INTO cpap_sessions VALUES (?,?,?,?,?,?)', (sid, night, name, kind, h['t'].strftime('%Y-%m-%d %H:%M:%S'), dur))
-            sig, nr = edf_digital(b, h)
-            if kind == 'PLD':
-                labs = [l.split('.')[0] for l in h['lab']]; spr = h['spr']; rate = spr[0] / h['drec'] if spr[0] else 0.5
-                idx = {c: labs.index(c) for c in PLDCOLS if c in labs}
-                n = min(len(sig[i]) for i in idx.values()) if idx else 0
-                gs = {c: gain(h, i) for c, i in idx.items()}
-                rows = []
-                for j in range(n):
-                    t = j / rate
-                    rows.append((sid, t, (h['t'] + dt.timedelta(seconds=t)).strftime('%Y-%m-%d %H:%M:%S'), *[(sig[idx[c]][j] * gs[c][0] + gs[c][1]) if c in idx else None for c in PLDCOLS]))
-                con.executemany(f'INSERT INTO cpap_pld VALUES ({",".join("?" * (3 + len(PLDCOLS)))})', rows)
-            else:  # BRP flow/pressure at 25 Hz, SAD oximetry at 1 Hz: stored as compressed raw samples
-                for i, l in enumerate(h['lab']):
-                    if l.startswith('Crc') or not sig[i]: continue
-                    if kind == 'SAD' and max(sig[i]) * gain(h, i)[0] + gain(h, i)[1] <= 0: continue   # no oximeter attached: all samples invalid
-                    g, off = gain(h, i)
-                    con.execute('INSERT INTO cpap_waveforms VALUES (?,?,?,?,?,?,?,?,?)', (sid, l.split('.')[0], h['dim'][i], h['t'].strftime('%Y-%m-%d %H:%M:%S'), h['spr'][i] / h['drec'], len(sig[i]), g, off,
-                                zlib.compress(struct.pack('<%dh' % len(sig[i]), *sig[i]), 6)))
-        if k % 50 == 0: log('cpap', night, 'sessions', sid); con.commit()
-    # device identity, settings history and logs: small files kept whole (text where readable)
-    for p in sorted(glob.glob(os.path.join(CPAP, '*.tgt')) + glob.glob(os.path.join(CPAP, 'SETTINGS', '*'))):
-        b = open(p, 'rb').read(); rel = os.path.relpath(p, CPAP)
-        try: txt = b.decode('ascii')
-        except UnicodeDecodeError: txt = None
-        kind = 'identification' if 'Identification' in rel else 'log' if rel.endswith('.log') else 'checksum' if rel.endswith('.crc') else 'settings'
-        con.execute('INSERT INTO cpap_files VALUES (?,?,?,?,?)', (rel, kind, len(b), txt, None if txt is not None else b))
-    # STR.edf: one record per day, every summary and setting signal
-    con.executemany('INSERT INTO cpap_str VALUES (?,?,?,?,?,?)', [r + ('STR.edf',) for r in str_rows(os.path.join(CPAP, 'STR.edf'))])
-    con.executescript('''
-    CREATE INDEX ix_pld ON cpap_pld(session_id, t);
-    CREATE INDEX ix_cev ON cpap_events(night, type);
-    CREATE INDEX ix_str ON cpap_str(date, signal);
+# ---- the CPAP card. Every copy of the card adds what the vault lacks: session files by their name and size, the daily summary day by day,
+# settings files by their content. Nothing of an earlier copy needs to be on disk.
+PLDCOLS = ['MaskPress', 'Press', 'EprPress', 'Leak', 'RespRate', 'TidVol', 'MinVent', 'Snore', 'FlowLim']
+STR_NAME = re.compile(r'STR-(\d{4}-\d{2}-\d{2})\.edf$')
+def cpap_tables():
+    con.executescript(f"""
+    CREATE TABLE IF NOT EXISTS cpap_sessions (id INTEGER PRIMARY KEY, night TEXT, file TEXT, kind TEXT, start TEXT, duration_s REAL);
+    CREATE TABLE IF NOT EXISTS cpap_pld (session_id INTEGER, t REAL, time TEXT, {', '.join(c + ' REAL' for c in PLDCOLS)});
+    CREATE TABLE IF NOT EXISTS cpap_waveforms (session_id INTEGER, signal TEXT, unit TEXT, start TEXT, rate_hz REAL, n INTEGER, gain REAL, offset REAL, data BLOB);
+    CREATE TABLE IF NOT EXISTS cpap_events (night TEXT, session_file TEXT, time TEXT, onset_s REAL, duration_s REAL, type TEXT);
+    CREATE TABLE IF NOT EXISTS cpap_str (date TEXT, signal TEXT, unit TEXT, idx INTEGER, value REAL, file TEXT);
+    CREATE TABLE IF NOT EXISTS cpap_files (path TEXT PRIMARY KEY, kind TEXT, bytes INTEGER, text TEXT, data BLOB);
+    CREATE INDEX IF NOT EXISTS ix_pld ON cpap_pld(session_id, t);
+    CREATE INDEX IF NOT EXISTS ix_cev ON cpap_events(night, type);
+    CREATE INDEX IF NOT EXISTS ix_str ON cpap_str(date, signal);
+    CREATE INDEX IF NOT EXISTS ix_csess_file ON cpap_sessions(file);
+    CREATE INDEX IF NOT EXISTS ix_cwave ON cpap_waveforms(session_id);
+    CREATE INDEX IF NOT EXISTS ix_cev_file ON cpap_events(session_file);
+    DROP VIEW IF EXISTS cpap_nights;
     CREATE VIEW cpap_nights AS
       SELECT s.night, round(sum(s.duration_s)/60.0) AS mask_minutes, count(*) AS sessions,
         (SELECT count(*) FROM cpap_events e WHERE e.night=s.night AND e.type='Central Apnea') AS central,
@@ -365,10 +326,133 @@ def load_cpap():
         (SELECT count(*) FROM cpap_events e WHERE e.night=s.night AND e.type='Hypopnea') AS hypopnea,
         (SELECT count(*) FROM cpap_events e WHERE e.night=s.night AND e.type='Apnea') AS apnea_unclassified
       FROM cpap_sessions s WHERE s.kind='PLD' GROUP BY s.night;
-    ''')
-    meta('cpap_card', CPAP)
-    log('cpap done', sid, 'files')
-    load_cpap_earlier()
+    """)
+    if 'file' not in cols_of('cpap_str'):   # a vault from before copies of the summary were told apart
+        con.execute('ALTER TABLE cpap_str ADD COLUMN file TEXT'); con.execute("UPDATE cpap_str SET file='STR.edf'")
+
+def copy_last(file):
+    """The last day a copy of the daily summary reached: its name says so (STR-<day>.edf), and for a vault built before copies were named
+    by their last day, the rows it gave do."""
+    m = STR_NAME.search(file or '')
+    return m.group(1) if m else (con.execute('SELECT max(date) FROM cpap_str WHERE file=?', (file,)).fetchone()[0] or '')
+
+def add_summary(path):
+    """One copy of STR.edf, day by day. A day the vault lacks is added; a day it has is replaced when this copy is the later one, since a
+    copy's last day was still in progress when the card was read. For the same reason a copy that is not the latest never adds its own last day.
+    Returns (the name the copy is known by, the days added or replaced)."""
+    rows = str_rows(path); last = max(r[0] for r in rows); name = f'STR-{last}.edf'
+    have = dict(con.execute('SELECT date, file FROM cpap_str GROUP BY date'))
+    lasts = {f: copy_last(f) for f in set(have.values())}; newest = max(lasts.values(), default='')
+    take = set()
+    for day in {r[0] for r in rows}:
+        if day not in have: ok = not (day == last and last < newest)
+        else: ok = last > lasts[have[day]]
+        if ok: take.add(day)
+    if take:
+        con.executemany('DELETE FROM cpap_str WHERE date=?', [(d,) for d in take if d in have])
+        con.executemany('INSERT INTO cpap_str (date, signal, unit, idx, value, file) VALUES (?,?,?,?,?,?)', [r + (name,) for r in rows if r[0] in take])
+    log('cpap summary', os.path.basename(path), 'to', last, '-', len(take), 'days added or replaced')
+    return name, sorted(take)
+
+def add_file(rel, b, copy_day, newest_day):
+    """A settings or identification file, by its content. One that differs from the vault's takes its place when this copy is the later one, and
+    the one it replaces is kept under cpap-earlier/SETTINGS-<last day of the copy it came from>/; from an older copy it goes straight there."""
+    try: txt = b.decode('ascii')
+    except UnicodeDecodeError: txt = None
+    kind = 'identification' if 'Identification' in rel else 'log' if rel.endswith('.log') else 'checksum' if rel.endswith('.crc') else 'settings'
+    row = (kind, len(b), txt, None if txt is not None else b)
+    old = con.execute('SELECT kind, bytes, text, data FROM cpap_files WHERE path=?', (rel,)).fetchone()
+    if old == row: return 0
+    aside = lambda day: f'cpap-earlier/SETTINGS-{day}/{os.path.basename(rel)}'
+    if old and copy_day < newest_day:   # an older copy's version of a file the vault has from a newer one
+        return con.execute('INSERT OR IGNORE INTO cpap_files VALUES (?,?,?,?,?)', (aside(copy_day), *row)).rowcount
+    if old: con.execute('INSERT OR REPLACE INTO cpap_files VALUES (?,?,?,?,?)', (aside(newest_day), *old))
+    con.execute('INSERT OR REPLACE INTO cpap_files VALUES (?,?,?,?,?)', (rel, *row)); return 1
+
+def drop_session_file(name):
+    for (i,) in con.execute('SELECT id FROM cpap_sessions WHERE file=?', (name,)).fetchall():
+        con.execute('DELETE FROM cpap_pld WHERE session_id=?', (i,)); con.execute('DELETE FROM cpap_waveforms WHERE session_id=?', (i,))
+    con.execute('DELETE FROM cpap_sessions WHERE file=?', (name,)); con.execute('DELETE FROM cpap_events WHERE session_file=?', (name,))
+
+def add_session_file(p, night, sid):
+    """One file of a night: events (EVE, CSL), the detail every 2 seconds (PLD), or raw samples (BRP flow and pressure, SAD oximetry).
+    Returns the next free session id. A file whose header cannot be read stops the load by name."""
+    kind = p[-7:-4]; b = open(p, 'rb').read(); name = os.path.basename(p)
+    try: h = edf_head(b)
+    except (ValueError, IndexError, UnicodeDecodeError) as e: raise SystemExit(f'cpap: {name} cannot be read as a session file ({e}). Nothing was loaded from this card.')
+    if kind == 'EVE' or kind == 'CSL':
+        txt = b[h['o']:].decode('latin1')
+        rows = [(night, name, (h['t'] + dt.timedelta(seconds=float(m.group(1)))).strftime('%Y-%m-%d %H:%M:%S'), float(m.group(1)), float(m.group(2) or 0), m.group(3).strip())
+                for m in TAL.finditer(txt) if m.group(3).strip()]
+        con.executemany('INSERT INTO cpap_events (night, session_file, time, onset_s, duration_s, type) VALUES (?,?,?,?,?,?)', rows); return sid
+    dur = h['nrec'] * h['drec']
+    con.execute('INSERT INTO cpap_sessions (id, night, file, kind, start, duration_s) VALUES (?,?,?,?,?,?)', (sid, night, name, kind, h['t'].strftime('%Y-%m-%d %H:%M:%S'), dur))
+    sig, nr = edf_digital(b, h)
+    if kind == 'PLD':
+        labs = [l.split('.')[0] for l in h['lab']]; spr = h['spr']; rate = spr[0] / h['drec'] if spr[0] else 0.5
+        idx = {c: labs.index(c) for c in PLDCOLS if c in labs}
+        n = min(len(sig[i]) for i in idx.values()) if idx else 0
+        gs = {c: gain(h, i) for c, i in idx.items()}
+        rows = []
+        for j in range(n):
+            t = j / rate
+            rows.append((sid, t, (h['t'] + dt.timedelta(seconds=t)).strftime('%Y-%m-%d %H:%M:%S'), *[(sig[idx[c]][j] * gs[c][0] + gs[c][1]) if c in idx else None for c in PLDCOLS]))
+        con.executemany(f'INSERT INTO cpap_pld (session_id, t, time, {", ".join(PLDCOLS)}) VALUES ({",".join("?" * (3 + len(PLDCOLS)))})', rows)
+    else:  # BRP flow/pressure at 25 Hz, SAD oximetry at 1 Hz: stored as compressed raw samples
+        for i, l in enumerate(h['lab']):
+            if l.startswith('Crc') or not sig[i]: continue
+            if kind == 'SAD' and max(sig[i]) * gain(h, i)[0] + gain(h, i)[1] <= 0: continue   # no oximeter attached: all samples invalid
+            g, off = gain(h, i)
+            con.execute('INSERT INTO cpap_waveforms (session_id, signal, unit, start, rate_hz, n, gain, offset, data) VALUES (?,?,?,?,?,?,?,?,?)',
+                        (sid, l.split('.')[0], h['dim'][i], h['t'].strftime('%Y-%m-%d %H:%M:%S'), h['spr'][i] / h['drec'], len(sig[i]), g, off,
+                         zlib.compress(struct.pack('<%dh' % len(sig[i]), *sig[i]), 6)))
+    return sid + 1
+
+def add_card(card):
+    """One copy of the card. Session files the vault has under the same name and size are skipped; a file that has grown since (the card was
+    copied while its session was still being written) is loaded again in place of the shorter one."""
+    summary = os.path.join(card, 'STR.edf'); size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(card) for f in fs)
+    load = new_load('cpap', os.path.basename(os.path.normpath(card)), size, sha_file(summary))
+    newest = max((copy_last(r[0]) for r in con.execute('SELECT DISTINCT file FROM cpap_str').fetchall()), default='')   # before this copy
+    sid = (con.execute('SELECT max(id) FROM cpap_sessions').fetchone()[0] or 0) + 1; nights = set(); added = 0
+    root = os.path.join(card, 'DATALOG')
+    for k, day in enumerate(sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))) if os.path.isdir(root) else []):
+        night = f'{day[:4]}-{day[4:6]}-{day[6:]}'
+        for p in sorted(glob.glob(os.path.join(root, day, '*.edf'))):
+            rel = f'DATALOG/{day}/{os.path.basename(p)}'; b = os.path.getsize(p); had = seen('cpap', rel)
+            if had == b: continue
+            if had is not None: drop_session_file(os.path.basename(p)); log('cpap', rel, 'has grown from', had, 'to', b, 'bytes: loaded again')
+            sid = add_session_file(p, night, sid)
+            con.execute('INSERT OR REPLACE INTO loaded_files VALUES (?,?,?,?)', ('cpap', rel, b, load)); nights.add(night); added += 1
+        if k % 50 == 0: log('cpap', night)
+    name, days = add_summary(summary); added += len(days)
+    for p in sorted(glob.glob(os.path.join(card, '*.tgt')) + glob.glob(os.path.join(card, 'SETTINGS', '*'))):   # device identity, settings history and logs: small files kept whole
+        added += add_file(os.path.relpath(p, card), open(p, 'rb').read(), copy_last(name), newest)
+    span = sorted(nights) or days
+    end_load(load, span[0] if span else None, span[-1] if span else None, added)
+    meta('cpap_card', card)
+    log('cpap card', card, '-', len(nights), 'nights with new files,', len(days), 'days of summary')
+
+def add_summary_copies(folder):
+    """Copies of the daily summary kept from earlier readings of a card (STR*.edf), with the settings files kept beside them (SETTINGS-<date>/)."""
+    for p in sorted(glob.glob(os.path.join(folder, 'STR*.edf'))):
+        load = new_load('cpap_earlier', os.path.basename(p), os.path.getsize(p), sha_file(p)); name, days = add_summary(p)
+        end_load(load, days[0] if days else None, days[-1] if days else None, len(days))
+    for p in sorted(glob.glob(os.path.join(folder, 'SETTINGS-*', '*'))):
+        b = open(p, 'rb').read(); rel = 'cpap-earlier/' + '/'.join(p.split(os.sep)[-2:])
+        try: txt = b.decode('ascii')
+        except UnicodeDecodeError: txt = None
+        kind = 'log' if rel.endswith('.log') else 'checksum' if rel.endswith('.crc') else 'settings'
+        con.execute('INSERT OR IGNORE INTO cpap_files VALUES (?,?,?,?,?)', (rel, kind, len(b), txt, None if txt is not None else b))
+
+def load_cpap():
+    load_tables(); cpap_tables()
+    for card in given('VAULT_GIVEN_CPAP'): add_card(card)
+    for folder in given('VAULT_GIVEN_CPAP_EARLIER'): add_summary_copies(folder)
+
+def load_cpap_earlier():   # the stage on its own: copies of the daily summary given without a card
+    load_tables(); cpap_tables()
+    for folder in given('VAULT_GIVEN_CPAP_EARLIER'): add_summary_copies(folder)
 
 # ---------------------------------------------------------------- records built by the dashboard pipeline
 def load_record():
@@ -1300,12 +1384,13 @@ def name_modules():
         held = [t for t in tables if is_table(t) and con.execute(f'SELECT 1 FROM "{t}" LIMIT 1').fetchone()]   # a module counts when it holds something
         if held: con.execute('INSERT INTO modules VALUES (?,?,?,?)', (name, title, ', '.join(held), about))
 
-NEEDS = {'apple': AH if AH and os.path.isdir(AH) else AH_ZIP, 'cpap': CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
+GIVEN_CPAP = (given('VAULT_GIVEN_CPAP') + given('VAULT_GIVEN_CPAP_EARLIER') or [None])[0]   # a card, or copies of its summary, given to this build
+NEEDS = {'apple': AH if AH and os.path.isdir(AH) else AH_ZIP, 'cpap': GIVEN_CPAP, 'fit': FIT_ZIP, 'imported': IMPORTED}   # stages that read original files; their tables stay as they are when the originals are not here
 meta('build_state', 'building'); con.commit()   # readers (the app) wait until this says done
 merge_duplicates(); con.commit()   # a vault built before the merge: its tables take the merged shape before any stage writes to them
 for st_ in STAGES:
     if st_ in NEEDS and not (NEEDS[st_] and os.path.exists(NEEDS[st_])):
-        log('skip', st_, '- originals not here (see archive/); keeping the tables already loaded'); continue
+        log('skip', st_, '- nothing of it was given; keeping what the vault holds'); continue
     log('stage', st_); globals()['load_' + st_](); con.commit()
 merge_duplicates(); con.commit()   # a vault built before the merge, or by a run that skipped a stage, gets the merged shape
 if 'times' not in STAGES: log('stage', 'times'); load_times(); con.commit()   # every build ends by giving each time its universal form
