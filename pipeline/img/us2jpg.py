@@ -115,6 +115,26 @@ def picture(p, r):
     elif r.get('photo') == 'MONOCHROME1': px = bytes(255 - v for v in px)
     return cols, rows, spp, bytes(px)
 
+def images(sid, paths, out_root=None):
+    """Previews of a study made of single pictures (ultrasound, X-ray), from its files: <out_root>/<sid>/images/NNNN.jpg in the order the
+    pictures were taken, and how many there are (0 when no file holds one). A preview already there is kept as it is."""
+    items = []
+    for p in paths:
+        try: r = dcmscan.parse(p)
+        except Exception: continue
+        if r.get('rows'): items.append((int(r.get('inst') or 0), p, r))
+    items.sort(key=lambda x: (x[0], x[1])); out = os.path.join(out_root or OUT, sid, 'images')
+    if items: os.makedirs(out, exist_ok=True)
+    for i, (_, p, r) in enumerate(items):
+        dst = os.path.join(out, f'{i:04d}.jpg')
+        if os.path.exists(dst): continue
+        w, h, ch, data = picture(p, r)
+        with tempfile.TemporaryDirectory() as t:
+            tmp = os.path.join(t, 'a.png'); png(tmp, w, h, ch, data)
+            fit = ['-Z', '1600'] if max(w, h) > 1600 else []   # only ever made smaller, never enlarged
+            subprocess.run(['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', '88'] + fit + [tmp, '--out', dst], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return len(items)
+
 def main():
     meta = []
     for top, date in originals.scan_folders():

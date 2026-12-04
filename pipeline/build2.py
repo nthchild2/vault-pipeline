@@ -20,7 +20,6 @@ PERSON=rec('person',dict(today=dt.date.today().isoformat(),profile={},sleep_stud
 LABCFG=rec('labs',dict(add_results=[],curated_only=[],homa_glucose={},derived=[]))
 RECORD=rec('record',dict(edits=[],reconcile=[],answers_mark_reported=[]))
 DOCCFG=rec('documents',dict(exclude=[],invoice_names=[],insurance_names=[],clinical_note_names=[]))
-IMGCFG=rec('imaging',dict(studies=[],show=[],single=[],sliced=[]))
 # the record as it first stood; record.json's edits are applied on top of it. A new record has none and builds everything from its edits
 O=rec('base',dict(analytes=[],single=[],catechol=[],serology=[],followup=[],timeline=[],studies=[],conditions=[],meds=[],confirm=[],sources=dict(included=[],excluded=[],imaging=[])))
 ALL={**dict(daily={},bp=[],workouts=[]),**work('ah/all.json',{})}; DAILY=collections.defaultdict(dict,ALL['daily'])
@@ -331,59 +330,21 @@ for x in docs:
     if n in ALIAS and 'copyof' not in x: x['copyof']=ALIAS[n]
 DOCALIAS={k:v for k,v in ALIAS.items() if k!=v}
 print('docs',len(docs),'excluded',excl,collections.Counter(x['k'] for x in docs),'undated',sum(1 for x in docs if not x['d']))
-# ---------- imaging manifest
-meta_=work('img/p_all.json.meta.json',[])
-def lab(desc,study):
-    d=desc.upper()
-    M=[('FLAIR','FLAIR','Water-sensitive, with fluid dark'),('DWI','Diffusion','Sensitive to recent injury'),('ADC','ADC map','Companion to the diffusion images'),('TOF','Arteries (3D TOF)','Blood flow in arteries'),('PJN','Arteries (projection)','Arteries seen as a projection'),('ANGIO','Arteries (rotating)','Projection of the arteries from different angles'),('VENOSA','Veins (rotating)','Projection of the veins from different angles'),('SWAN','Blood-sensitive (SWAN)','Sensitive to blood products and iron'),('FIESTA','High detail fluid (FIESTA)','Thin slices with bright fluid'),('T1 SE AR+C','T1 with contrast','Anatomy after contrast'),('T1','T1','Anatomy, with fluid dark'),('T2','T2','Fluid bright'),('STIR','STIR','Fluid bright, fat dark'),('PD','Proton density, fat suppressed','Joint detail, with fat dark')]
-    for k,a,b in M:
-        if k in d:
-            if k=='T1' and ('+C' in d): return 'T1 with contrast','Anatomy after contrast'
-            return a,b
-    if study=='abdomen':
-        ph={'SIMPLE':('No contrast','Before contrast'),'ART':('Arterial phase','Contrast in the arteries'),'VENOSO':('Venous phase','Contrast in the veins and organs'),'TARDIA':('Delayed phase','About 15 minutes after contrast')}
-        for k,v in ph.items():
-            if k in d: return v
-    return desc,''
-_BASE=('id','title','d','mod','file','summary','report')
-ST={s['id']:{k:s[k] for k in _BASE} for s in IMGCFG['studies']}
-_CFG={s['id']:s for s in IMGCFG['studies']}
-for s in ST.values(): s['series']=[]
-for m in meta_:
-    a,b=lab(m['desc'],m['study'] if not _CFG[m['study']].get('ct_phases') else 'abdomen')
-    plane=m['plane']
-    if _CFG[m['study']].get('ct_phases') and 'CORONAL' in m['desc'].upper(): plane='Coronal'
-    if _CFG[m['study']].get('ct_phases') and 'SAGITAL' in m['desc'].upper(): plane='Sagittal'
-    extra=''
-    if _CFG[m['study']].get('ct_phases') and 'SUPR' in m['desc'].upper(): extra=' (adrenal zoom)'
-    ST[m['study']]['series'].append(dict(dir=m['dir'],name=f"{plane} {a}{extra}".strip(),what=b,plane=plane,n=m['n'],orig=m['orig'],thick=m['thick']))
-pri={'Axial':0,'Coronal':1,'Sagittal':2}
-for s in ST.values(): s['series'].sort(key=lambda x:(pri.get(x['plane'],3),x['name']))
-for s in IMGCFG['studies']:
-    if 'fixed_series' in s: ST[s['id']]['series']=s['fixed_series']
-for s in IMGCFG['studies']:
-    if 'rot' in s: ST[s['id']]['rot']=s['rot']
-# studies that are single images, not slices: ultrasound and plain X-ray (previews made by img/us2jpg.py)
-SINGLE={x['d']:(x['title'],x['file'],x['summary']) for x in IMGCFG['single']}
-US=[]
-if os.path.exists(WK+'/img/us_meta.json'):
-    for m in json.load(open(WK+'/img/us_meta.json')):
-        t=SINGLE.get(m['date'])
-        US.append(dict(id=m['id'],title=t[0] if t else m['study'].capitalize(),d=m['date'],mod=m['mod'],file=t[1] if t else None,summary=t[2] if t else None,report=bool(t),
-                       series=[dict(dir=m['dir'],name='Images as taken',what=None,plane=None,n=m['n'],orig=m['n'],thick=None)]))
-# studies made of slices whose previews come straight from their DICOM folder (img/slices2jpg.py)
-SLICED={x['id']:dict(x,series=[(y['dir'],y['name'],y['what'],y['plane']) for y in x['series']]) for x in IMGCFG['sliced']}
-SL=[]
-if os.path.exists(WK+'/img/slices_meta.json'):
-    _sm=json.load(open(WK+'/img/slices_meta.json'))
-    for sid,c in SLICED.items():
-        got={m['dir']:m for m in _sm if m['study']==sid}
-        if not got: continue
-        d=next(iter(got.values()))['date']; known=[x[0] for x in c['series']]
-        ser=[dict(dir=k,name=n,what=w or None,plane=pl,n=got[k]['n'],orig=got[k]['orig'],thick=got[k]['thick']) for k,n,w,pl in c['series'] if k in got]
-        ser+=[dict(dir=k,name=m['desc'] or k,what=None,plane=m['plane'],n=m['n'],orig=m['orig'],thick=m['thick']) for k,m in got.items() if k not in known]   # a series not named above still shows, under its own name
-        SL.append(dict(id=sid,title=c['title'],d=f"{d[:4]}-{d[4:6]}-{d[6:8]}",mod=c['mod'],file=c['file'],summary=c['summary'],report=c['report'],series=ser))
-IMG=dict(studies=[ST[k] for k in IMGCFG['show']]+US+SL)
+# ---------- scans: the studies worked out from the vault's scan files (img/scans.py), with what the person confirmed about each put on top
+# (record/confirmed.json, its `scans`: a study's title, summary, report, its own list of series, and the pictures that go with the scans)
+CONFIRMED=rec('confirmed',dict(scans=[]))
+SCANFIX=collections.defaultdict(dict)
+for e in sorted(CONFIRMED.get('scans') or [],key=lambda e:e.get('seq') or 0):
+    if e.get('kind')=='study': SCANFIX[(e['folder'],e['date'])].update(e.get('set') or {})
+IMG=dict(studies=[],pictures=[e for e in sorted(CONFIRMED.get('scans') or [],key=lambda e:e.get('seq') or 0) if e.get('kind')=='picture'])
+for s in work('img/scans.json',[]):
+    k=s.pop('key',None) or {}; fix=SCANFIX.get((k.get('folder'),k.get('date')),{})
+    scan={**s,**{f:v for f,v in fix.items() if f!='order'}}
+    for se in scan['series']: se.pop('desc',None)
+    scan['_order']=fix.get('order')
+    IMG['studies'].append(scan)
+IMG['studies'].sort(key=lambda s:(s['_order'] is None,s['_order'] if s['_order'] is not None else 0,s['d'],s['id']))
+for s in IMG['studies']: s.pop('_order')
 DENTAL=rec('dental',None)
 # ---------- corrections shown in the app
 core=dict(today=PERSON['today'],spo2=SPO,bystage=work('watch/bystage.json',None),profile=PERSON['profile'],

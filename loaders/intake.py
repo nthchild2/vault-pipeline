@@ -31,7 +31,7 @@ CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # in order. The exports go into the vault first; the summaries are worked out from the vault (spo2/agg.py matches the blood oxygen
 # readings to what ah/all.py and cpap/full.py wrote); then the record is built from the summaries and loaded
 STEPS = [('loaders/build_db.py', 'load'), ('pipeline/ah/all.py',), ('pipeline/ah/ecg.py',), ('pipeline/ah/routes.py',), ('pipeline/cpap/str.py',), ('pipeline/cpap/full.py',),
-         ('pipeline/spo2/agg.py',), ('pipeline/img/us2jpg.py',), ('pipeline/build2.py',), ('loaders/build_db.py', 'record')]
+         ('pipeline/spo2/agg.py',), ('pipeline/img/scans.py',), ('pipeline/build2.py',), ('loaders/build_db.py', 'record')]
 
 
 def members(path):
@@ -53,6 +53,7 @@ def recognise(path):
             top = n[:-len('STR.edf')].rstrip('/')
             if any(m.startswith((top + '/' if top else '') + 'DATALOG/') for m in names): return 'cpap', top
     if any('/Fit/' in n or n.startswith('Fit/') for n in names): return 'fit', ''
+    if os.path.isdir(path) and is_dicom_folder(path): return 'scans', ''
     if any(STR_COPY.search(n) for n in names): return 'cpap_earlier', ''
     return None, None
 
@@ -61,6 +62,22 @@ def recognise(path):
 # and the settings files kept beside one (SETTINGS-<date>/…)
 STR_COPY = re.compile(r'(?:^|/)STR[^/]*\.edf$', re.I)
 SETTINGS_COPY = re.compile(r'(?:^|/)(SETTINGS-[^/]+/[^/]+)$')
+
+
+def is_dicom_folder(path, look=400):
+    """Whether a folder holds DICOM files (a scan as a clinic's viewer hands it over): one of the first files found carries DICM at byte 128."""
+    seen = 0
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if not d.startswith('.')]
+        for f in files:
+            if f.startswith('.'): continue
+            seen += 1
+            try:
+                with open(os.path.join(root, f), 'rb') as h: h.seek(128); head = h.read(4)
+            except OSError: continue
+            if head == b'DICM': return True
+            if seen >= look: return False
+    return False
 
 
 def inner_bytes(path, inner, n=None):
@@ -111,7 +128,7 @@ def home_zone(path, top):
     return seen.most_common(1)[0][0] if seen else None
 
 
-NOT_ONE = 'not an Apple Health export, a CPAP card or a Google Takeout'
+NOT_ONE = 'not an Apple Health export, a CPAP card, a Google Takeout or a folder of scans (DICOM)'
 
 
 def describe(path):
@@ -129,6 +146,7 @@ def describe(path):
         if not strs: return dict(file=name, kind=None, reason='holds CPAP summary files that could not be read')
         first, last = min(s[1][0] for s in strs), max(s[1][1] for s in strs)
         return dict(file=name, kind=kind, label=f'Earlier CPAP summaries ({len(strs)} {"copy" if len(strs) == 1 else "copies"}), nights {first} to {last}')
+    if kind == 'scans': return dict(file=name, kind=kind, label='Scans (DICOM)')
     if kind == 'fit':
         if os.path.isdir(path): return dict(file=name, kind=None, reason='a Google Takeout folder; give it as the zip Takeout made')
         return dict(file=name, kind=kind, label='Google Fit, from a Google Takeout')
@@ -235,7 +253,7 @@ def _intake(person, home, rec, pipe, paths, tz, quiet, to_stderr):
         try: held_export = (con.execute("SELECT value FROM _about WHERE key='apple_export_date'").fetchone() or [None])[0]
         except sqlite3.OperationalError: pass
         con.close()
-    apples, cards, copies, fits = [], [], [], []
+    apples, cards, copies, fits, scans = [], [], [], [], []
     for p in paths:
         p = os.path.abspath(p); kind, top = recognise(p)
         if kind == 'apple':
@@ -249,6 +267,8 @@ def _intake(person, home, rec, pipe, paths, tz, quiet, to_stderr):
             cards.append((p, top, card_nights(p, top) or (None, dt.date.today().isoformat())))
         elif kind == 'cpap_earlier':
             copies.append(p)
+        elif kind == 'scans':
+            scans.append(p); read.append(f'Scans, {os.path.basename(os.path.normpath(p))}')
         elif kind == 'fit':
             if os.path.isdir(p):
                 left_out.append(f'{os.path.basename(p)}: a Google Takeout folder; give it as the zip Takeout made'); continue
@@ -291,7 +311,20 @@ def _intake(person, home, rec, pipe, paths, tz, quiet, to_stderr):
                    VAULT_GIVEN_CPAP=json.dumps([unpacked(p, top, work, f'card{i}') for i, (p, top, _) in enumerate(cards)]),
                    VAULT_GIVEN_CPAP_EARLIER=json.dumps([d for i, p in enumerate(copies) for d in copy_folders(p, work, f'copies{i}')]))
         saved = os.path.join(work, 'pipeline-before'); existed = snapshot(pipe, saved)
+        fresh = []   # scan folders copied into the person's originals by this run, taken away again if it stops
         try:
+            # a folder of scans is kept in the person's originals before anything reads it: the vault lists its files by their place there, and
+            # previews and the 3D viewer read them from it later. One already there (the same files under that name) is used as it is
+            imaging = os.path.join(home, 'imaging'); placed = []
+            for p in scans:
+                if os.path.commonpath([os.path.abspath(p), imaging]) == imaging: placed.append(os.path.abspath(p)); continue
+                name = os.path.basename(os.path.normpath(p)); dst = os.path.join(imaging, name); k = 1
+                while os.path.exists(dst) and not same_content(p, dst): k += 1; dst = os.path.join(imaging, f'{name}-{k}')
+                if not os.path.exists(dst):
+                    os.makedirs(imaging, exist_ok=True); shutil.copytree(p, dst, ignore=shutil.ignore_patterns('.DS_Store')); fresh.append(dst)
+                placed.append(dst)
+            env['VAULT_GIVEN_SCANS'] = json.dumps(placed)
+            archived += [('scans', d, today) for d in placed]
             for script, *args in STEPS:
                 if (script, *args) == STEPS[-1] and src.get('originals_zip'):   # the vault's copy holds what was given: into the zip, so the record stage lists it
                     con = sqlite3.connect(loading); latest = dict(con.execute('SELECT kind, max(id) FROM loads GROUP BY kind')); con.close()
@@ -309,6 +342,7 @@ def _intake(person, home, rec, pipe, paths, tz, quiet, to_stderr):
             added = {k: dict(first=a, last=b, rows=n) for k, a, b, n in con.execute('SELECT kind, min(first), max(last), sum(added) FROM loads WHERE id > ? AND sha256 IS NOT NULL GROUP BY kind', (known,))}   # (a load with no hash was written for what the vault already held)
             con.execute('PRAGMA wal_checkpoint(TRUNCATE)'); con.close()
         except BaseException:   # the vault was never touched; the working copy and the summaries the run rewrote go back to what they were
+            for d in fresh: shutil.rmtree(d, ignore_errors=True)   # the copies this run made of scan folders given from elsewhere
             for f in (loading, loading + '-wal', loading + '-shm'):
                 if os.path.exists(f): os.remove(f)
             restore(pipe, saved, existed)
@@ -325,6 +359,7 @@ def _intake(person, home, rec, pipe, paths, tz, quiet, to_stderr):
             if os.path.exists(f): os.remove(f)
         if src.get('originals_zip'):   # in the zip and verified there: what lies inside the person's folder goes to the Trash
             for kind, path, day in archived:
+                if kind == 'scans': continue   # the scans stay in the person's originals: previews and the 3D viewer read them
                 subprocess.run([sys.executable, '-I', os.path.join(CODE, 'loaders', 'archive.py'), 'trash', path], env={k: v for k, v in env.items() if k != 'VAULT_LOADING'}, cwd=person, stdout=subprocess.DEVNULL)
         else: keep_given(home, kept)   # only once the vault holds what was given
     return dict(vault=vault, read=read, left_out=left_out, home_time_zone=src['home_time_zone'], added=added)

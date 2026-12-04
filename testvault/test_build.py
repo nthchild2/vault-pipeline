@@ -11,6 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import make   # noqa: E402
 import card   # noqa: E402
+import scans   # noqa: E402
 
 
 def load(rel):
@@ -282,7 +283,7 @@ class Vaults(unittest.TestCase):
                                             capture_output=True, text=True, check=True).stdout)
             self.assertEqual(got, [dict(file='export.zip', kind='apple', label='Apple Health export of 2026-10-05'),
                                    dict(file='card.zip', kind='cpap', label='CPAP card'),
-                                   dict(file='notes.txt', kind=None, reason='not an Apple Health export, a CPAP card or a Google Takeout'),
+                                   dict(file='notes.txt', kind=None, reason='not an Apple Health export, a CPAP card, a Google Takeout or a folder of scans (DICOM)'),
                                    dict(file='gone.zip', kind=None, reason='not found')])
             # a card alone names no time zone: the JSON answer says what is needed, and nothing is built
             env = {k: v for k, v in os.environ.items() if k not in ('VAULT_RECORD', 'VAULT_DB', 'VAULT_HOME')}
@@ -353,7 +354,7 @@ class Vaults(unittest.TestCase):
         self.assertEqual(self.one('SELECT count(*) FROM modules', self.empty), 0)
         # with no sources, the scripts in pipeline/ wrote their empty files
         pipe = os.path.join(os.path.dirname(self.empty_path), 'pipeline')
-        for f, empty in (('ah/all.json', {}), ('ah/ecg.json', []), ('ah/routes.json', []), ('cpap/str.json', []), ('cpap/nights2.json', {}), ('spo2/agg.json', {}), ('img/us_meta.json', [])):
+        for f, empty in (('ah/all.json', {}), ('ah/ecg.json', []), ('ah/routes.json', []), ('cpap/str.json', []), ('cpap/nights2.json', {}), ('spo2/agg.json', {}), ('img/scans.json', [])):
             with open(os.path.join(pipe, f), encoding='utf-8') as fh: self.assertEqual(json.load(fh), empty, f)
 
 
@@ -918,6 +919,94 @@ class IntakeAppend(unittest.TestCase):
         self.assertEqual(db.execute('SELECT count(DISTINCT night) FROM cpap_sessions').fetchone()[0], 4)
         self.assertEqual(db.execute("SELECT text FROM cpap_files WHERE path='cpap-earlier/SETTINGS-2026-07-20/RGL.tgt'").fetchone(), ('MaxPress=9\n',))
         self.assertEqual(len(json.loads(r.stdout)['read']), 3)
+
+
+class ScansFlow(unittest.TestCase):
+    """A folder of scans (DICOM) given to intake becomes studies with their series and previews, worked out from the files' own headers;
+    what the person confirmed about a study is put on top."""
+    STUDIES = [dict(date='2026-06-02', modality='MR', body='HEAD', series=[dict(desc='AX T1 +C', n=6), dict(desc='SAG T2', n=4), dict(desc='SURVEY', n=2)]),
+               dict(date='2026-07-01', modality='US', series=[dict(desc='', n=3)]),
+               dict(date='2026-08-03', modality='CT', study='', series=[dict(desc='', n=5, dir='serie_0')])]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='vault-test-'); os.environ['QUIET'] = '1'
+        make.copy_code(os.path.join(cls.tmp.name, 'code'))
+        cls.given = os.path.join(cls.tmp.name, 'clinic-viewer'); scans.write(cls.given, cls.STUDIES)
+        cls.person = os.path.join(cls.tmp.name, 'person'); os.makedirs(cls.person)
+        make.run(cls.person, 'loaders/intake.py', cls.person, cls.given, '--tz', make.HOME_TZ, '--quiet')
+
+    @classmethod
+    def tearDownClass(cls): cls.tmp.cleanup()
+
+    def db(self, person=None):
+        con = sqlite3.connect(f'file:{os.path.join(person or self.person, "health.sqlite")}?mode=ro', uri=True); self.addCleanup(con.close); return con
+
+    def test_series_names_are_read_from_the_headers(self):
+        sys.path.insert(0, os.path.join(make.CODE, 'pipeline')); sys.path.insert(0, os.path.join(make.CODE, 'pipeline', 'img'))
+        old = os.environ.get('VAULT_HOME'); os.environ['VAULT_HOME'] = self.person   # the module finds a person's folder when it is loaded
+        try: name = load('pipeline/img/scans.py').series_name
+        finally: os.environ.pop('VAULT_HOME') if old is None else os.environ.__setitem__('VAULT_HOME', old)
+        self.assertEqual(name('AX T1 +C', 'Axial'), 'Axial T1 with contrast')
+        self.assertEqual(name('COR STIR', 'Coronal'), 'Coronal STIR')
+        self.assertEqual(name('SAG T2 FS', None), 'Sagittal T2 fat suppressed')
+        self.assertEqual(name('ART', None), 'Arterial phase')
+        self.assertEqual(name('SIMPLE', 'Axial'), 'Axial no contrast')
+        self.assertEqual(name('T1 CON CONTRASTE', 'Axial'), 'Axial T1 with contrast')
+        self.assertEqual(name('serie_0', 'Axial'), 'Axial Serie 0')
+        self.assertEqual(name('', None), 'Images')
+
+    def test_studies_are_recognised(self):
+        got = self.db().execute('SELECT image_id, image_title, modality, has_report FROM studies WHERE image_id IS NOT NULL ORDER BY date').fetchall()
+        self.assertEqual(got, [('mri-2026-06-02', 'Head MRI', 'MRI', 0), ('ultrasound-2026-07-01', 'Ultrasound', 'Ultrasound', 0), ('ct-2026-08-03', 'CT', 'CT', 0)])
+        series = self.db().execute("SELECT name, plane, n, orig FROM imaging_series WHERE study='mri-2026-06-02' ORDER BY idx").fetchall()
+        self.assertEqual(series, [('Axial T1 with contrast', 'Axial', 6, 6), ('Sagittal T2', 'Sagittal', 4, 4), ('Axial localizer', 'Axial', 2, 2)])
+        self.assertEqual(self.db().execute("SELECT dir, name, n FROM imaging_series WHERE study='ultrasound-2026-07-01'").fetchall(), [('images', 'Images as taken', 3)])
+
+    def test_every_series_has_its_previews(self):
+        root = self.db().execute("SELECT value FROM _about WHERE key='imaging_previews'").fetchone()[0]
+        for study, d, n in self.db().execute('SELECT study, dir, n FROM imaging_series').fetchall():
+            self.assertEqual(len([f for f in os.listdir(os.path.join(root, study, d)) if f.endswith('.jpg')]), n, (study, d))
+
+    def test_the_files_are_kept_and_listed(self):
+        kept = os.path.join(self.person, 'originals', 'imaging', 'clinic-viewer')
+        self.assertTrue(os.path.isdir(kept)); self.assertTrue(os.path.isdir(self.given))   # copied in; what was given is left where it was
+        self.assertEqual(self.db().execute('SELECT count(*) FROM dicom_files').fetchone()[0], 6 + 4 + 2 + 3 + 5)
+        self.assertEqual(self.db().execute("SELECT kind, name, first, last, added FROM loads WHERE kind='scans'").fetchall(), [('scans', 'clinic-viewer', '2026-06-02', '2026-08-03', 20)])
+
+    def test_the_same_folder_twice_adds_nothing(self):
+        person = os.path.join(self.tmp.name, 'twice'); shutil.copytree(self.person, person)
+        before = fingerprint(os.path.join(person, 'health.sqlite'))
+        make.run(person, 'loaders/intake.py', person, self.given, '--quiet')
+        after = fingerprint(os.path.join(person, 'health.sqlite'))
+        for t in ('dicom_files', 'loads', 'imaging_series', 'studies'): self.assertEqual(after[t], before[t], t)
+        self.assertEqual(sorted(os.listdir(os.path.join(person, 'originals', 'imaging'))), ['clinic-viewer'])
+
+    def test_what_the_person_confirmed_is_put_on_top(self):
+        person = os.path.join(self.tmp.name, 'confirmed'); shutil.copytree(self.person, person)
+        folder = 'originals/imaging/clinic-viewer'
+        make.write_json(os.path.join(person, 'record', 'confirmed.json'), dict(schema=1, documents=[], answers=[], scans=[
+            dict(seq=1, kind='study', folder=folder, date='2026-06-02', set=dict(title='Brain MRI', summary='Report: normal.', report=True, file='report.pdf', order=0)),
+            dict(seq=2, kind='study', folder=folder, date='2026-08-03', set=dict(id='jaw', title='Dental cone-beam CT', mod='CBCT', series=[
+                dict(dir='axial', name='Axial', what='Below the jaw to the top of the head', plane='Axial', n=5, orig=5, thick=0.3)])),
+            dict(seq=3, kind='picture', study='jaw', what='panoramic', path='jaw/mip/panoramic.jpg', title='Panoramic view', note='Rebuilt from the CT.'),
+            dict(seq=4, kind='picture', study=None, what='xray', path='xray/chest.jpg', title='Chest X-ray (screenshot)', note='Undated.')]))
+        make.run(person, 'pipeline/img/scans.py'); make.run(person, 'pipeline/build2.py'); make.run(person, 'loaders/build_db.py', 'record', 'sources', 'fts')
+        db = self.db(person)
+        self.assertEqual(db.execute('SELECT image_id, image_title, modality, summary, report_file, has_report FROM studies WHERE image_id IS NOT NULL ORDER BY date').fetchall(),
+                         [('mri-2026-06-02', 'Brain MRI', 'MRI', 'Report: normal.', 'report.pdf', 1), ('ultrasound-2026-07-01', 'Ultrasound', 'Ultrasound', None, None, 0),
+                          ('jaw', 'Dental cone-beam CT', 'CBCT', None, None, 0)])
+        self.assertEqual(db.execute("SELECT dir, name, what FROM imaging_series WHERE study='jaw'").fetchall(), [('axial', 'Axial', 'Below the jaw to the top of the head')])
+        self.assertEqual(db.execute('SELECT study, kind, path, title, note FROM imaging_extras ORDER BY kind').fetchall(),
+                         [('jaw', 'panoramic', 'jaw/mip/panoramic.jpg', 'Panoramic view', 'Rebuilt from the CT.'), (None, 'xray', 'xray/chest.jpg', 'Chest X-ray (screenshot)', 'Undated.')])
+        self.assertFalse(os.path.exists(os.path.join(person, 'previews', 'imaging', 'jaw')))   # its own series name previews it brings; none are made for it
+
+    def test_a_folder_of_scans_is_told_apart(self):
+        intake = load('loaders/intake.py')
+        self.assertEqual(intake.recognise(self.given), ('scans', ''))
+        self.assertEqual(intake.describe(self.given), dict(file='clinic-viewer', kind='scans', label='Scans (DICOM)'))
+        plain = os.path.join(self.tmp.name, 'plain'); os.makedirs(plain); make.write(os.path.join(plain, 'notes.txt'), 'hello')
+        self.assertEqual(intake.recognise(plain), (None, None))
 
 
 class BloodOxygen(unittest.TestCase):

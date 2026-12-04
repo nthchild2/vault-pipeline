@@ -60,17 +60,24 @@ def raw16(p, r):
 
 def one_series(sid, folder, sdir):
     d = os.path.join(HOME, folder, sdir)
+    m = make(sid, [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith('.dcm')], sdir.lower())
+    if not m: return
+    m['folder'] = folder
+    os.makedirs(PARTS, exist_ok=True); json.dump(m, open(os.path.join(PARTS, f'{sid}__{sdir.lower()}.json'), 'w'), ensure_ascii=False)
+    print(sid, sdir, m['n'], 'of', m['orig'], 'window', m['window'], flush=True)
+
+def make(sid, paths, sdir, out_root=None):
+    """The previews of one series, from its files: <out_root>/<sid>/<sdir>/NNNN.jpg, and what they are (a dict), or None when no file
+    holds a picture. A preview already there is kept as it is."""
     items = []
-    for f in os.listdir(d):
-        if not f.lower().endswith('.dcm'): continue
-        p = os.path.join(d, f)
+    for p in paths:
         try: r = dcmscan.parse(p)
         except Exception: continue
         if r.get('rows'): items.append((p, r))
-    if not items: return
+    if not items: return None
     items = ordered(items); orig = len(items); r0 = items[len(items) // 2][1]
     if orig > CAP: items = items[::-(-orig // CAP)]   # every Nth slice, N a whole number
-    out = os.path.join(OUT, sid, sdir.lower()); os.makedirs(out, exist_ok=True)
+    out = os.path.join(out_root or OUT, sid, sdir); os.makedirs(out, exist_ok=True)
     colour = int(r0.get('spp') or 1) == 3; mono16 = not colour and int(r0.get('bits') or 8) > 8
     window = None
     if mono16:
@@ -103,11 +110,8 @@ def one_series(sid, folder, sdir):
         with tempfile.TemporaryDirectory() as tmp:
             png = os.path.join(tmp, 'a.png'); us2jpg.png(png, w, h, ch, data)
             subprocess.run(['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', '85', png, '--out', dst], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    os.makedirs(PARTS, exist_ok=True)
-    json.dump(dict(study=sid, folder=folder, dir=sdir.lower(), desc=(r0.get('series') or '').strip(), mod=r0.get('mod'), plane=plane(r0), n=len(items), orig=orig, thick=num(r0.get('thick')),
-                   rows=int(r0['rows']), cols=int(r0['cols']), date=r0.get('date'), window=window, unit=unit if mono16 else None),
-              open(os.path.join(PARTS, f'{sid}__{sdir.lower()}.json'), 'w'), ensure_ascii=False)
-    print(sid, sdir, len(items), 'of', orig, 'window', window, flush=True)
+    return dict(study=sid, dir=sdir, desc=(r0.get('series') or '').strip(), mod=r0.get('mod'), plane=plane(r0), n=len(items), orig=orig, thick=num(r0.get('thick')),
+                rows=int(r0['rows']), cols=int(r0['cols']), date=r0.get('date'), window=window, unit=unit if mono16 else None)
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['merge']:

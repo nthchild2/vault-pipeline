@@ -44,7 +44,7 @@ def work(*path, empty):   # a file the pipeline worked out; one that isn't there
 HOME_TZ = SRC['home_time_zone']   # the home time zone: local clock times are in it, and sources that keep clock time only (CPAP, photos) are read with it
 IMPORTED = in_originals('personal_database_import')   # the checked copy of what the personal database prepared
 CPAP_EARLIER = in_originals('cpap_earlier')   # older copies of the card's daily summary file, named STR-<date copied>.edf
-LOAD, RECORD = ['apple', 'cpap', 'fit'], ['record', 'docfacts', 'kept', 'imported', 'archive', 'sources', 'fts']
+LOAD, RECORD = ['apple', 'cpap', 'fit', 'scans'], ['record', 'docfacts', 'kept', 'imported', 'archive', 'sources', 'fts']
 # one part of a build, or (None) the stages named, or all of them. 'record' alone is the second part; followed by other stages it is the stage of that name
 PART = 'load' if sys.argv[1:2] == ['load'] else 'record' if sys.argv[1:] == ['record'] else None
 STAGES = (sys.argv[2:] or LOAD) if PART == 'load' else RECORD if PART == 'record' else (sys.argv[1:] or LOAD + RECORD)
@@ -586,6 +586,44 @@ def load_cpap():
     for card in given('VAULT_GIVEN_CPAP'): add_card(card)
     for folder in given('VAULT_GIVEN_CPAP_EARLIER'): add_summary_copies(folder)
 
+# ---- scans. A folder of DICOM files given to intake is kept in the person's originals (the files are read again for previews and the 3D
+# viewer); its files' headers are listed in dicom_files, adding to what the vault lists and never taking away
+DICOM_COLS = '(path TEXT PRIMARY KEY, study TEXT, series TEXT, series_number TEXT, instance INTEGER, date TEXT, modality TEXT, body_part TEXT, rows INTEGER, cols INTEGER, pixel_spacing TEXT, slice_thickness TEXT, frames TEXT, transfer_syntax TEXT)'
+SKIP_FILES = ('.json', '.txt', '.html', '.exe', '.dll', '.ini', '.xml', '.pdf', '.jpg', '.png', '.zip', '.msi')
+def add_scan_folder(top):
+    """Every DICOM file under a folder, listed by its path inside the person's folder. Returns (files added, first date, last date)."""
+    sys.path.insert(0, os.path.join(HD, 'pipeline', 'img')); import dcmscan
+    added = 0; dates = []
+    for root, dirs, files in os.walk(top):
+        dirs[:] = sorted(x for x in dirs if not x.startswith('.'))   # never enter .meta (viewer link)
+        for f in sorted(files):
+            if f.startswith('.') or f.lower().endswith(SKIP_FILES): continue
+            p = os.path.join(root, f)
+            try: r = dcmscan.parse(p)
+            except Exception: continue
+            if not r.get('mod') and not r.get('rows'): continue
+            try: inst = int(r.get('inst') or 0)
+            except ValueError: inst = None
+            cur = con.execute('INSERT OR IGNORE INTO dicom_files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (os.path.relpath(p, ME), r.get('study'), r.get('series'), r.get('snum'), inst, r.get('date'), r.get('mod'),
+                              r.get('body'), r.get('rows'), r.get('cols'), r.get('ps'), r.get('thick'), str(r.get('frames') or ''), r.get('ts')))
+            added += cur.rowcount
+            if cur.rowcount and r.get('date'): dates.append(r['date'])
+    d = lambda x: f'{x[:4]}-{x[4:6]}-{x[6:8]}' if x else None
+    return added, d(min(dates) if dates else None), d(max(dates) if dates else None)
+
+def load_scans():
+    load_tables(); had = is_table('dicom_files')
+    con.execute('CREATE TABLE IF NOT EXISTS dicom_files ' + DICOM_COLS)
+    folders = given('VAULT_GIVEN_SCANS')
+    if not had:   # a vault from before scans were loaded this way: the scan folders its record names, read once
+        folders = [os.path.join(HOME, t) for t in SRC.get('scan_folders', []) + [x for x, _ in originals.scan_folders()]] + folders
+    for top in folders:
+        if not os.path.isdir(top): continue
+        load = new_load('scans', os.path.basename(os.path.normpath(top)), None, None)
+        n, first, last = add_scan_folder(top); end_load(load, first, last, n)
+        log('scans', os.path.basename(os.path.normpath(top)), n, 'files added')
+    con.execute('CREATE INDEX IF NOT EXISTS ix_dicom_date ON dicom_files(date, series_number)')
+
 def load_cpap_earlier():   # the stage on its own: copies of the daily summary given without a card
     load_tables(); cpap_tables()
     for folder in given('VAULT_GIVEN_CPAP_EARLIER'): add_summary_copies(folder)
@@ -594,7 +632,7 @@ def load_cpap_earlier():   # the stage on its own: copies of the daily summary g
 def load_record():
     # what the person wrote, as the vault holds it: a note whose file has gone to the zip of originals is kept (see notes, below)
     held_notes = dict(con.execute('SELECT file, text FROM notes').fetchall()) if is_table('notes') else {}
-    drop('results', 'lab_reports', 'timeline', 'labs', 'events', 'conditions', 'treatments', 'treatment_effects', 'symptoms', 'reported_lists', 'followups', 'to_confirm', 'profile', 'studies', 'serology', 'catecholamines', 'documents', 'dicom_files', 'notes',
+    drop('results', 'lab_reports', 'timeline', 'labs', 'events', 'conditions', 'treatments', 'treatment_effects', 'symptoms', 'reported_lists', 'followups', 'to_confirm', 'profile', 'studies', 'serology', 'catecholamines', 'documents', 'notes',
          'imaging_studies', 'imaging_series', 'imaging_extras', 'dental', 'vault_notes', 'care_team', 'profile_devices', 'surgeries',
          'import_items', 'purchases', 'own_words', 'record_conflicts', 'record_corrections', 'orders', 'confirmed_conflicts')
     C = json.load(open(os.path.join(PIPE, 'core_built.json')))
@@ -625,8 +663,8 @@ def load_record():
         for i, se in enumerate(st['series']):
             con.execute('INSERT INTO imaging_series VALUES (?,?,?,?,?,?,?,?,?)', (st['id'], i, se['dir'], se['name'], se.get('what'), se.get('plane'), se['n'], se.get('orig'), se.get('thick')))
     # pictures that belong with the scans and are not a series of slices: a view rebuilt from one, or a loose image. The record lists them
-    ip = os.path.join(REC, 'imaging.json'); extras = json.load(open(ip, encoding='utf-8')).get('extras', []) if os.path.exists(ip) else []
-    con.executemany('INSERT INTO imaging_extras VALUES (?,?,?,?,?)', [(x.get('study'), x['kind'], x['path'], x['title'], x.get('note')) for x in extras])
+    # (what the person confirmed: record/confirmed.json's `scans` pictures, which build2.py passes on)
+    con.executemany('INSERT INTO imaging_extras VALUES (?,?,?,?,?)', [(x.get('study'), x['what'], x['path'], x['title'], x.get('note')) for x in C['img'].get('pictures', [])])
     meta('imaging_previews', os.path.join(ME, 'previews', 'imaging'))
     dn = C.get('dental') or {}
     con.execute('CREATE TABLE dental (tooth TEXT, finding TEXT, treatment TEXT, kind TEXT, source_file TEXT, source_title TEXT)')
@@ -721,24 +759,6 @@ def load_record():
         if d['k'] == 'Invoice': txt = ''; src = 'withheld (amounts and tax IDs)'
         elif d.get('w'): txt = ''; src = f"withheld ({d['w']})"   # insurer letters that are mostly amounts, and policy pages
         con.execute('INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?,?)', (unicodedata.normalize('NFC', d['f']), d['k'], d.get('d'), d['t'], d.get('p'), d.get('dup'), txt, src))
-    # DICOM headers (pixels stay in the original files)
-    sys.path.insert(0, os.path.join(HD, 'pipeline', 'img')); import dcmscan
-    con.execute('CREATE TABLE dicom_files (path TEXT PRIMARY KEY, study TEXT, series TEXT, series_number TEXT, instance INTEGER, date TEXT, modality TEXT, body_part TEXT, rows INTEGER, cols INTEGER, pixel_spacing TEXT, slice_thickness TEXT, frames TEXT, transfer_syntax TEXT)')
-    n = 0
-    # every scan folder: those named in the record's sources, and each one whose name fits its pattern (one per study downloaded from a results viewer)
-    for top in SRC.get('scan_folders', []) + [d for d, _ in originals.scan_folders()]:
-        for root, dirs, files in os.walk(os.path.join(HOME, top)):
-            dirs[:] = [x for x in dirs if not x.startswith('.')]   # never enter .meta (viewer link)
-            for f in files:
-                if f.startswith('.') or f.lower().endswith(('.json', '.txt', '.html', '.exe', '.dll', '.ini', '.xml', '.pdf', '.jpg', '.png', '.zip', '.msi')): continue
-                p = os.path.join(root, f)
-                try: r = dcmscan.parse(p)
-                except Exception: continue
-                if not r.get('mod') and not r.get('rows'): continue
-                try: inst = int(r.get('inst') or 0)
-                except ValueError: inst = None
-                con.execute('INSERT OR REPLACE INTO dicom_files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (os.path.relpath(p, ME), r.get('study'), r.get('series'), r.get('snum'), inst, r.get('date'), r.get('mod'), r.get('body'), r.get('rows'), r.get('cols'), r.get('ps'), r.get('thick'), str(r.get('frames') or ''), r.get('ts'))); n += 1
-    log('dicom files', n)
     con.execute('CREATE TABLE notes (file TEXT PRIMARY KEY, text TEXT)')
     for f in SRC.get('notes', []):   # what the person wrote or said about their own history
         p = os.path.join(HOME, f)

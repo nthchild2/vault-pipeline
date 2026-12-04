@@ -116,7 +116,7 @@ def verify():
 ZIP = os.path.expanduser(SRC['originals_zip']) if SRC.get('originals_zip') else None
 COPY = os.path.join(os.environ.get('VAULT_RECORD') or os.path.join(ME, 'record'), 'originals-manifest.json')
 # where a given export's files go inside the zip, and the collection they are listed under
-PLACE = {'cpap': ('cpap/card/', 'cpap-card'), 'cpap_earlier': ('cpap/earlier/', 'cpap-earlier'), 'fit': ('google-fit/', 'google-fit'), 'apple': (None, 'apple-health')}
+PLACE = {'scans': (None, 'imaging'), 'cpap': ('cpap/card/', 'cpap-card'), 'cpap_earlier': ('cpap/earlier/', 'cpap-earlier'), 'fit': ('google-fit/', 'google-fit'), 'apple': (None, 'apple-health')}
 
 
 def manifest():
@@ -131,7 +131,7 @@ def manifest():
 def given_files(path, kind, day):
     """(path inside the zip, a function that opens the file, modified time) for every file of a given export. A folder is taken as it is; an
     Apple Health export and a Google Takeout given as a zip are unpacked, so that the zip of originals holds files and not zips."""
-    base = PLACE[kind][0] if PLACE[kind][0] is not None else f'apple_health_export_{day}/'
+    base = PLACE[kind][0] if PLACE[kind][0] is not None else f'imaging/{os.path.basename(os.path.normpath(path))}/' if kind == 'scans' else f'apple_health_export_{day}/'
     if kind == 'cpap_earlier':   # a copy of the daily summary, or a settings file in its SETTINGS-<date> folder, wherever in the given file it lies
         import re
         inner = lambda n: (re.search(r'((?:SETTINGS-[^/]+/)?[^/]+)$', n.replace(os.sep, '/')) or [None, os.path.basename(n)])[1]
@@ -223,7 +223,7 @@ def add(path, kind, load, day, keep=False):
     return new
 
 
-WHAT = {'cpap': 'CPAP card copies', 'cpap_earlier': 'Earlier copies of the CPAP daily summary and settings', 'fit': 'Google Fit, from Google Takeouts', 'apple': 'Apple Health exports'}
+WHAT = {'scans': 'Scans as delivered (DICOM)', 'cpap': 'CPAP card copies', 'cpap_earlier': 'Earlier copies of the CPAP daily summary and settings', 'fit': 'Google Fit, from Google Takeouts', 'apple': 'Apple Health exports'}
 
 
 def read_back(z, e):
@@ -252,7 +252,7 @@ def restore(load, folder):
     This is how a vault is built from nothing: each load restored in order and given to intake again."""
     man = manifest(); mine = next((l for l in man.get('loads', []) if l['id'] == load), None)
     if not mine: raise SystemExit(f'archive: the manifest lists no load {load}')
-    col = PLACE[mine['kind']][1]; base = PLACE[mine['kind']][0] or f"apple_health_export_{mine['day']}/"; latest = {}
+    col = PLACE[mine['kind']][1]; base = PLACE[mine['kind']][0] or (f"imaging/{mine['name']}/" if mine['kind'] == 'scans' else f"apple_health_export_{mine['day']}/"); latest = {}
     for e in man['entries']:
         if e.get('collection', col) != col or e.get('load', 0) > load or not (e.get('as') or e['path']).startswith(base): continue   # a member listed with no collection is told by where it lies
         was = e.get('as') or e['path']
